@@ -58,13 +58,15 @@ a release. Merge the Version Packages PR only when you mean to ship.
 
 ## Supported Go versions
 
-The floor is **Go 1.26.9**, and both parts of that are forced:
+The floor is **Go 1.26.11**, and both parts of that are forced:
 
 - the minor version by `golang.org/x/net` v0.60.0, which requires 1.26 and
   carries the HTTP/2 fixes the patch release below depends on
-- the patch version by `govulncheck`, which found nine reachable standard-library
-  vulnerabilities in 1.25.14 - HTTP/2 and CONNECT handling in `net/http`, plus
-  `crypto/tls` and `net/textproto` - fixed only in 1.26.9, with no 1.25 backport
+- the patch version by `govulncheck`, which found reachable standard-library
+  vulnerabilities in earlier 1.26 releases - including `GO-2026-6859` in
+  `net/http` (fixed in 1.26.11) and `GO-2026-6809` in `crypto/x509` (fixed in
+  1.26.10), on top of the 1.26.9 HTTP/2, CONNECT, `crypto/tls` and
+  `net/textproto` fixes that had no 1.25 backport
 
 The previous floor was 1.25.13, set the same way after ten reachable
 vulnerabilities in 1.25.0.

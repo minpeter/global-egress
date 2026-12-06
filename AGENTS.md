@@ -131,7 +131,7 @@ darwin/arm64), `vulncheck` (pinned govulncheck, never `@latest`).
 
 ## NOTES
 
-- Go floor is **1.26.9** and both parts are forced: minor by `golang.org/x/net`
+- Go floor is **1.26.11** and both parts are forced: minor by `golang.org/x/net`
   v0.60.0, patch by reachable stdlib vulnerabilities with no 1.25 backport.
   `vulncheck` runs against the `go.mod` toolchain on purpose.
 - Directives ride in the proxy username, so a client must send a non-empty
