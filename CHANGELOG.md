@@ -1,3 +1,12 @@
+## github.com/minpeter/global-egress@0.1.2
+
+### Require Go 1.26.12
+
+Raise the minimum Go version from 1.26.11 to 1.26.12. govulncheck reported three
+reachable standard-library vulnerabilities in Go 1.26.11 (`GO-2026-7052`,
+`GO-2026-7051` and `GO-2026-7049` in `net/http`), all fixed in Go 1.26.12. The
+oldest CI test toolchain and container build image now use Go 1.26.12.
+
 ## github.com/minpeter/global-egress@0.1.1
 
 ### Require Go 1.26.11
