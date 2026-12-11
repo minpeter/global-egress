@@ -211,12 +211,18 @@ func runServe(ctx context.Context, args []string) error {
 				serveCtx,
 				ticker.C,
 				func(ctx context.Context) (pool.RelayReconcileResult, error) {
-					return refreshRelaySlots(
+					return refreshRelaySlotsWithEntries(
 						ctx,
 						egressPool,
 						cfg.Relays.URL,
 						cachePath,
 						mullvad.Fetch,
+						&entryRefreshConfig{
+							bundle: bundle,
+							slots:  cfg.Entries.Slots,
+							auto:   cfg.Entries.Auto,
+							logger: logger,
+						},
 					)
 				},
 				logger,
@@ -306,6 +312,7 @@ func buildSlots(ctx context.Context, cfg config.Config, bundle *catalog.Bundle, 
 	providers := cfg.Providers()
 	var specs []pool.Spec
 	var entrySlots []catalog.Slot
+	var mullvadList *mullvad.List
 	mullvadEnabled := false
 	for _, provider := range providers {
 		if provider.Type() == config.ProviderMullvad && provider.Enabled() {
@@ -319,6 +326,7 @@ func buildSlots(ctx context.Context, cfg config.Config, bundle *catalog.Bundle, 
 			if len(relays) == 0 {
 				return nil, nil, fmt.Errorf("relay list contains no usable relays")
 			}
+			mullvadList = list
 			specs = append(specs, pool.SpecsFromExits(exitsFromRelays(relays))...)
 			logger.Info("Mullvad relay slots loaded",
 				slog.Int("exits", len(relays)),
@@ -336,7 +344,7 @@ func buildSlots(ctx context.Context, cfg config.Config, bundle *catalog.Bundle, 
 	}
 	if mullvadEnabled {
 		var err error
-		entrySlots, err = resolveEntries(bundle, cfg.Entries.Slots, cfg.Entries.Auto)
+		entrySlots, err = resolveActiveEntries(bundle, cfg.Entries.Slots, cfg.Entries.Auto, mullvadList, logger)
 		if err != nil {
 			return nil, nil, err
 		}

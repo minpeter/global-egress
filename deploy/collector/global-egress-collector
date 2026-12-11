@@ -129,11 +129,11 @@ emit() {
         n = gsub(/\{/, "{"); depth += n
         n = gsub(/\}/, "}"); depth -= n
       }
-      /"id":/             { id = $0; sub(/.*"id": *"/, "", id); sub(/".*/, "", id) }
-      /"region":/         { region = $0; sub(/.*"region": *"/, "", region); sub(/".*/, "", region) }
-      /"open":/           { open = ($0 ~ /true/) ? 1 : 0 }
-      /"bytes_sent":/     { sent = $0; gsub(/[^0-9]/, "", sent) }
-      /"bytes_received":/ { recv = $0; gsub(/[^0-9]/, "", recv) }
+      depth == 2 && /"id": *"/             { id = $0; sub(/.*"id": *"/, "", id); sub(/".*/, "", id) }
+      depth == 2 && /"region": *"/         { region = $0; sub(/.*"region": *"/, "", region); sub(/".*/, "", region) }
+      depth == 2 && /"open":/              { open = ($0 ~ /true/) ? 1 : 0 }
+      depth == 2 && /"bytes_sent":/        { sent = $0; gsub(/[^0-9]/, "", sent) }
+      depth == 2 && /"bytes_received":/    { recv = $0; gsub(/[^0-9]/, "", recv) }
       before == 2 && depth == 1 && id != "" {
         printf "global_egress_entry_open{entry=\"%s\",region=\"%s\"} %d\n", id, region, open
         printf "global_egress_entry_bytes_sent_total{entry=\"%s\",region=\"%s\"} %s\n", id, region, (sent == "" ? "0" : sent)

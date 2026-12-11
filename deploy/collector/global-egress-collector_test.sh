@@ -380,3 +380,36 @@ if [ -n "$left" ]; then
   echo "collector left files behind after SIGTERM: $left" >&2
   exit 1
 fi
+
+# Nested latency_ms/latency_samples country keys (notably Indonesia "id") must
+# never overwrite the top-level entry "id" label.
+mkdir -p "$TMP/nested-id/api/v1" "$TMP/nested-id-metrics"
+cp "$TMP/api/v1/stats" "$TMP/api/v1/country-acquisitions" "$TMP/api/v1/metrics" "$TMP/nested-id/api/v1/"
+cat >"$TMP/nested-id/api/v1/entries" <<'JSON'
+{
+  "count": 1,
+  "entries": [
+    {
+      "id": "jp-tyo-wg-001",
+      "country": "jp",
+      "region": "east-asia",
+      "open": true,
+      "latency_ms": {
+        "id": 997,
+        "jp": 519
+      },
+      "latency_samples": {
+        "id": 4,
+        "jp": 12
+      },
+      "bytes_sent": 1000,
+      "bytes_received": 2000
+    }
+  ]
+}
+JSON
+CONTROL="file://$TMP/nested-id/api" OUT_DIR="$TMP/nested-id-metrics" \
+  sh "$ROOT/deploy/collector/global-egress-collector" once
+grep -Fx 'global_egress_entry_open{entry="jp-tyo-wg-001",region="east-asia"} 1' "$TMP/nested-id-metrics/global_egress.prom"
+grep -Fx 'global_egress_entry_bytes_sent_total{entry="jp-tyo-wg-001",region="east-asia"} 1000' "$TMP/nested-id-metrics/global_egress.prom"
+grep -Fx 'global_egress_entry_bytes_received_total{entry="jp-tyo-wg-001",region="east-asia"} 2000' "$TMP/nested-id-metrics/global_egress.prom"

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/minpeter/global-egress/internal/catalog"
 	"github.com/minpeter/global-egress/internal/mullvad"
 	"github.com/minpeter/global-egress/internal/pool"
 )
@@ -16,12 +17,30 @@ type (
 	relayRefresher   func(context.Context) (pool.RelayReconcileResult, error)
 )
 
+type entryRefreshConfig struct {
+	bundle *catalog.Bundle
+	slots  []string
+	auto   int
+	logger *slog.Logger
+}
+
 func refreshRelaySlots(
 	ctx context.Context,
 	egressPool *pool.Pool,
 	url string,
 	cachePath string,
 	fetch relayListFetcher,
+) (pool.RelayReconcileResult, error) {
+	return refreshRelaySlotsWithEntries(ctx, egressPool, url, cachePath, fetch, nil)
+}
+
+func refreshRelaySlotsWithEntries(
+	ctx context.Context,
+	egressPool *pool.Pool,
+	url string,
+	cachePath string,
+	fetch relayListFetcher,
+	entriesCfg *entryRefreshConfig,
 ) (pool.RelayReconcileResult, error) {
 	list, err := fetch(ctx, url)
 	if err != nil {
@@ -40,6 +59,29 @@ func refreshRelaySlots(
 	)
 	if err != nil {
 		return pool.RelayReconcileResult{}, err
+	}
+	if entriesCfg != nil && entriesCfg.bundle != nil && len(entriesCfg.bundle.Slots) > 0 {
+		nextEntries, err := resolveActiveEntries(
+			entriesCfg.bundle,
+			entriesCfg.slots,
+			entriesCfg.auto,
+			list,
+			entriesCfg.logger,
+		)
+		if err != nil {
+			if entriesCfg.logger != nil {
+				entriesCfg.logger.Warn("entry tunnel resolution skipped during relay refresh", slog.Any("error", err))
+			}
+		} else if entryResult, err := egressPool.ReconcileEntries(nextEntries); err != nil {
+			if entriesCfg.logger != nil {
+				entriesCfg.logger.Warn("entry tunnel reconcile failed", slog.Any("error", err))
+			}
+		} else if (entryResult.Added > 0 || entryResult.Removed > 0) && entriesCfg.logger != nil {
+			entriesCfg.logger.Info("entry tunnels reconciled",
+				slog.Int("added", entryResult.Added),
+				slog.Int("removed", entryResult.Removed),
+				slog.Int("retained", entryResult.Retained))
+		}
 	}
 	if cachePath != "" {
 		if err := list.Save(cachePath); err != nil {
