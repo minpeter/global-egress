@@ -69,9 +69,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The oldest supported toolchain is the floor declared in go.mod, which is
-        # itself set by what golang.org/x/net and x/crypto require. "stable" catches
-        # regressions from new releases before they reach users.
+        # The oldest supported toolchain is the floor declared in go.mod: the minor
+        # version is set by golang.org/x/net and x/crypto, and the patch version by
+        # reachable standard-library vulnerabilities. "stable" catches regressions
+        # from new releases before they reach users.
         go: ["1.26.12", "stable"]
     name: test (go ${{ matrix.go }})
     steps:
