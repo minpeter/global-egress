@@ -466,7 +466,7 @@ measurements behind the design.
 
 ## Requirements
 
-- Go 1.26.11 or newer (the minor version comes from `golang.org/x/net`; the patch
+- Go 1.26.12 or newer (the minor version comes from `golang.org/x/net`; the patch
   version from reachable stdlib vulnerabilities that have no Go 1.25 fix)
 - Linux for deployment; the code also compiles for darwin/arm64
 - A Mullvad account and its WireGuard configuration bundle, for the default
