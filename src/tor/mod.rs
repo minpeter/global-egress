@@ -114,8 +114,16 @@ impl TorBackend {
                     TorClient::create_bootstrapped(arti_cfg),
                 )
                 .await
-                .map_err(|_| TorError(format!("tor({}): bootstrap timed out", self.id)))?
-                .map_err(|e| TorError(format!("tor({}): bootstrap failed: {e}", self.id)))?;
+                .map_err(|_| {
+                    let msg = format!("tor({}): bootstrap timed out", self.id);
+                    tracing::warn!(provider = %self.id, "{msg}");
+                    TorError(msg)
+                })?
+                .map_err(|e| {
+                    let msg = format!("tor({}): bootstrap failed: {e}", self.id);
+                    tracing::warn!(provider = %self.id, error = %e, "embedded arti-client Tor bootstrap failed");
+                    TorError(msg)
+                })?;
 
                 tracing::info!(
                     provider = %self.id,
@@ -259,6 +267,14 @@ impl TorBackend {
 }
 
 fn ensure_private_dir(path: &Path) -> Result<(), TorError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| TorError(format!("tor: create parent dir {}: {e}", parent.display())))?;
+        #[cfg(unix)]
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
     fs::create_dir_all(path)
         .map_err(|e| TorError(format!("tor: create dir {}: {e}", path.display())))?;
     #[cfg(unix)]
