@@ -23,7 +23,7 @@ ENV GLOBAL_EGRESS_VERSION=${VERSION}
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     touch src/main.rs src/lib.rs && \
     cargo build --release --locked && \
-    install -m 0755 target/release/global-egress /out/global-egress
+    install -D -m 0755 target/release/global-egress /out/global-egress
 
 # Empty state tree owned by distroless nonroot (uid 65532) so a named volume
 # seeded from the image is writable on first start (inventory, relay cache, arti Tor state).
