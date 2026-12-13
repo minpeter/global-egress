@@ -5,7 +5,8 @@
 #                    binaries (+ .sha256) uploaded to that Release
 #                    multi-arch image pushed only after binaries succeed
 #
-# workflow_dispatch pushes an "edge" image only (no version / no Release).
+# workflow_dispatch pushes an "edge" image by default, or builds/publishes the
+# multi-arch image for an existing release tag when `inputs.tag` is supplied.
 
 name: release
 
@@ -13,6 +14,12 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build/publish multi-arch GHCR image for (e.g. v0.2.0; leave blank for edge)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -124,20 +131,33 @@ jobs:
         run: gh release upload "${TAG}" dist/* --clobber
 
   # Multi-arch image only after binaries are on the Release (one version, one set).
-  image:
+  # Built natively on amd64 + arm64 runners (avoids ~45m+ QEMU Rust builds) and merged by digest.
+  image-build:
     needs: [release, binaries]
-    if: needs.release.outputs.tag != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    if: >-
+      !cancelled() && (
+        (github.event_name == 'push' && needs.release.result == 'success' && needs.binaries.result == 'success' && needs.release.outputs.tag != '') ||
+        (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+      )
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux/amd64
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            platform: linux/arm64
+            arch: arm64
+    runs-on: ${{ matrix.os }}
     env:
-      TAG: ${{ needs.release.outputs.tag }}
+      TAG: ${{ needs.release.outputs.tag || inputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.TAG }}
 
-      - uses: docker/setup-qemu-action@v3
-
       - uses: docker/setup-buildx-action@v3
 
       - uses: docker/login-action@v3
@@ -150,33 +170,92 @@ jobs:
         id: meta
         run: |
           echo "image=${REGISTRY}/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/build-push-action@v6
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.version }}
-            ${{ steps.meta.outputs.image }}:${{ env.TAG }}
-            ${{ steps.meta.outputs.image }}:latest
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           build-args: |
             VERSION=${{ env.TAG }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=image-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=image-${{ matrix.arch }}
+
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          test -n "$digest"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  image:
+    needs: [release, image-build]
+    if: >-
+      !cancelled() && needs.image-build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TAG: ${{ needs.release.outputs.tag || inputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifest
+        run: |
+          image="${REGISTRY}/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          version="${TAG#v}"
+          digests=()
+          for f in /tmp/digests/*; do
+            digests+=("${image}@sha256:$(basename "$f")")
+          done
+          echo "Merging ${#digests[@]} manifests: ${digests[*]}"
+          test "${#digests[@]}" -eq 2
+          docker buildx imagetools create \
+            -t "${image}:${version}" \
+            -t "${image}:${TAG}" \
+            -t "${image}:latest" \
+            "${digests[@]}"
+          docker buildx imagetools inspect "${image}:${version}"
 
   # Manual smoke: multi-arch "edge" image, no GitHub Release.
-  edge:
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+  edge-build:
+    if: github.event_name == 'workflow_dispatch' && inputs.tag == ''
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux/amd64
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            platform: linux/arm64
+            arch: arm64
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
-      - uses: docker/setup-qemu-action@v3
-
       - uses: docker/setup-buildx-action@v3
 
       - uses: docker/login-action@v3
@@ -190,14 +269,62 @@ jobs:
         run: |
           echo "image=${REGISTRY}/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/build-push-action@v6
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.image }}:edge
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           build-args: |
             VERSION=edge
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=image-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=image-${{ matrix.arch }}
+
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          test -n "$digest"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: edge-digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  edge:
+    needs: [edge-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: edge-digests-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifest
+        run: |
+          image="${REGISTRY}/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          digests=()
+          for f in /tmp/digests/*; do
+            digests+=("${image}@sha256:$(basename "$f")")
+          done
+          echo "Merging ${#digests[@]} manifests: ${digests[*]}"
+          test "${#digests[@]}" -eq 2
+          docker buildx imagetools create \
+            -t "${image}:edge" \
+            "${digests[@]}"
+          docker buildx imagetools inspect "${image}:edge"
