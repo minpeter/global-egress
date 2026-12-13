@@ -7,6 +7,7 @@
 .local-state
 bin
 dist
+target
 *.local.toml
 config.toml
 *.local.yaml
