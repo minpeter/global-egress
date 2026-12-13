@@ -22,6 +22,7 @@ pub const DEFAULT_DENIED_CIDRS: &[&str] = &[
     "224.0.0.0/4",
     "240.0.0.0/4",
     "255.255.255.255/32",
+    "::/128",
     "::1/128",
     "fc00::/7",
     "fe80::/10",
@@ -116,16 +117,34 @@ impl Guard {
     /// Validates a destination given as a literal IP or hostname.
     pub fn check_host(&self, host: &str) -> Result<(), GuardError> {
         let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
-        if let Ok(ip) = trimmed.parse::<IpAddr>() {
-            return self.check_addr(ip);
-        }
         if trimmed.is_empty() {
             return Err(GuardError("netguard: empty destination host".to_string()));
         }
-        let lower = trimmed.to_ascii_lowercase();
-        if lower == "localhost" || lower.ends_with(".localhost") {
+        if trimmed.contains('%') {
+            return Err(GuardError(format!(
+                "netguard: destination {trimmed:?} with zone ID is not allowed"
+            )));
+        }
+        if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            return self.check_addr(ip);
+        }
+        if trimmed.contains(':') {
+            return Err(GuardError(format!(
+                "netguard: destination {trimmed:?} is not a valid IPv6 literal"
+            )));
+        }
+        let normalized = trimmed.trim_end_matches('.').to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Err(GuardError("netguard: empty destination host".to_string()));
+        }
+        if normalized == "localhost" || normalized.ends_with(".localhost") {
             return Err(GuardError(format!(
                 "netguard: destination {trimmed:?} is not allowed"
+            )));
+        }
+        if is_legacy_numeric_ipv4(&normalized) {
+            return Err(GuardError(format!(
+                "netguard: non-canonical IPv4 destination {trimmed:?} is not allowed"
             )));
         }
         Ok(())
@@ -151,6 +170,26 @@ pub fn unmap_ip(addr: IpAddr) -> IpAddr {
     }
 }
 
+/// Reports whether a non-canonical host looks like a legacy numeric/octal/hex
+/// IPv4 literal (e.g. `2130706433`, `0x7f000001`, `0177.0.0.1`, `127.1`).
+fn is_legacy_numeric_ipv4(host: &str) -> bool {
+    let mut has_label = false;
+    for label in host.split('.') {
+        has_label = true;
+        if label.is_empty() {
+            return false;
+        }
+        let is_hex = label
+            .strip_prefix("0x")
+            .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        let is_dec_or_oct = label.bytes().all(|b| b.is_ascii_digit());
+        if !is_hex && !is_dec_or_oct {
+            return false;
+        }
+    }
+    has_label
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,10 +202,25 @@ mod tests {
         assert!(g.check_host("100.64.0.1").is_err());
         assert!(g.check_host("169.254.169.254").is_err());
         assert!(g.check_host("::ffff:127.0.0.1").is_err());
+        assert!(g.check_host("::").is_err());
+        assert!(g.check_host("[::]").is_err());
         assert!(g.check_host("localhost").is_err());
+        assert!(g.check_host("localhost.").is_err());
         assert!(g.check_host("foo.localhost").is_err());
+        assert!(g.check_host("foo.localhost.").is_err());
+        assert!(g.check_host("fe80::1%eth0").is_err());
+        assert!(g.check_host("[fe80::1%eth0]").is_err());
+        assert!(g.check_host("2130706433").is_err());
+        assert!(g.check_host("0x7f000001").is_err());
+        assert!(g.check_host("0X7F000001").is_err());
+        assert!(g.check_host("0177.0.0.1").is_err());
+        assert!(g.check_host("0x7f.0.0.1").is_err());
+        assert!(g.check_host("127.1").is_err());
         assert!(g.check_host("1.1.1.1").is_ok());
+        assert!(g.check_host("2606:4700:4700::1111").is_ok());
         assert!(g.check_host("example.com").is_ok());
+        assert!(g.check_host("0x0.st").is_ok());
+        assert!(g.check_host("123.example.com").is_ok());
     }
 
     #[test]

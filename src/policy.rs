@@ -130,8 +130,8 @@ impl Policy {
 
             match key.as_str() {
                 "any" => p.any_exit = parse_bool(&key, value)?,
-                "cc" | "country" => append_lower(&mut p.countries, value),
-                "city" => append_lower(&mut p.cities, value),
+                "cc" | "country" => append_lower(&mut p.countries, &key, value)?,
+                "city" => append_lower(&mut p.cities, &key, value)?,
                 "slot" => p.slot = value.to_string(),
                 "provider" => p.provider = value.to_string(),
                 "sess" | "session" => p.session = value.to_string(),
@@ -147,11 +147,24 @@ impl Policy {
                 }
                 "health" => p.health_scope = value.to_string(),
                 "not" | "exclude" => {
+                    let mut added = 0usize;
                     for item in value.split('|') {
-                        let addr: IpAddr = item.trim().parse().map_err(|_| {
+                        let item = item.trim();
+                        if item.is_empty() {
+                            return Err(PolicyError(format!(
+                                "policy: directive {key:?} contains an empty value"
+                            )));
+                        }
+                        let addr: IpAddr = item.parse().map_err(|_| {
                             PolicyError(format!("policy: not={item:?} is not an IP address"))
                         })?;
                         p.exclude_ips.push(addr);
+                        added += 1;
+                    }
+                    if added == 0 {
+                        return Err(PolicyError(format!(
+                            "policy: directive {key:?} has an empty value"
+                        )));
                     }
                 }
                 _ => {
@@ -296,13 +309,21 @@ fn parse_bool(key: &str, value: &str) -> Result<bool, PolicyError> {
     }
 }
 
-fn append_lower(dst: &mut Vec<String>, value: &str) {
+fn append_lower(dst: &mut Vec<String>, key: &str, value: &str) -> Result<(), PolicyError> {
+    let mut added = 0usize;
     for item in value.split('|') {
         let item = item.trim().to_ascii_lowercase();
         if !item.is_empty() {
             dst.push(item);
+            added += 1;
         }
     }
+    if added == 0 {
+        return Err(PolicyError(format!(
+            "policy: directive {key:?} has an empty value"
+        )));
+    }
+    Ok(())
 }
 
 fn parse_ttl(name: &str, value: &str) -> Result<Duration, PolicyError> {
@@ -466,6 +487,21 @@ mod tests {
         assert!(Policy::parse("cc=usa").is_err());
         assert!(Policy::parse("city=tokyo").is_err());
         assert!(Policy::parse("sess=bad/name").is_err());
+    }
+
+    #[test]
+    fn rejects_separator_only_list_values() {
+        assert!(Policy::parse("cc=|").is_err());
+        assert!(Policy::parse("cc=||").is_err());
+        assert!(Policy::parse("country= | ").is_err());
+        assert!(Policy::parse("cc=jp;cc=|").is_err());
+        assert!(Policy::parse("city=|").is_err());
+        assert!(Policy::parse("city=||").is_err());
+        assert!(Policy::parse("city= | | ").is_err());
+        assert!(Policy::parse("not=|").is_err());
+        assert!(Policy::parse("not=||").is_err());
+        assert!(Policy::parse("exclude= | ").is_err());
+        assert!(Policy::parse("not=1.2.3.4|").is_err());
     }
 
     #[test]

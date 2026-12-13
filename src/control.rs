@@ -11,7 +11,7 @@ use crate::pool::metrics::render_prometheus;
 use crate::pool::{Pool, PoolError, PreferInput, ReportInput};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -47,10 +48,13 @@ pub async fn serve_listener(
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let opts = Arc::new(opts);
+    if *shutdown.borrow() {
+        return Ok(());
+    }
     loop {
         tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
                     return Ok(());
                 }
             }
@@ -59,6 +63,7 @@ pub async fn serve_listener(
                     Ok(pair) => pair,
                     Err(e) => {
                         tracing::debug!(error = %e, "control accept error");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
                     }
                 };
@@ -169,21 +174,26 @@ async fn handle_request(
         (Method::POST, "/v1/report") => handle_report(req, &opts.pool).await,
         (Method::POST, "/v1/prefer") => handle_prefer(req, &opts.pool).await,
         (Method::GET, p) if p.starts_with("/v1/sessions/") => {
-            let name = &p["/v1/sessions/".len()..];
+            let name = p.strip_prefix("/v1/sessions/").unwrap_or("");
             if name.is_empty() || name.contains('/') {
                 return json_error(StatusCode::NOT_FOUND, "not found");
             }
             render_session(&opts.pool, name)
         }
         (Method::POST, p) if p.starts_with("/v1/sessions/") && p.ends_with("/rotate") => {
-            let inner = &p["/v1/sessions/".len()..p.len() - "/rotate".len()];
+            let Some(inner) = p
+                .strip_prefix("/v1/sessions/")
+                .and_then(|s| s.strip_suffix("/rotate"))
+            else {
+                return json_error(StatusCode::BAD_REQUEST, "session name is required");
+            };
             if inner.is_empty() || inner.contains('/') {
                 return json_error(StatusCode::BAD_REQUEST, "session name is required");
             }
             handle_rotate(&opts.pool, inner)
         }
         (Method::DELETE, p) if p.starts_with("/v1/sessions/") => {
-            let name = &p["/v1/sessions/".len()..];
+            let name = p.strip_prefix("/v1/sessions/").unwrap_or("");
             if name.is_empty() || name.contains('/') {
                 return json_error(StatusCode::BAD_REQUEST, "session name is required");
             }
@@ -393,11 +403,17 @@ async fn handle_prefer(req: Request<Incoming>, pool: &Pool) -> Response<Full<Byt
 }
 
 async fn read_limited_body(req: Request<Incoming>) -> Result<Bytes, (StatusCode, String)> {
-    let collected = req
-        .into_body()
-        .collect()
-        .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("read body: {e}")))?;
+    let limited = Limited::new(req.into_body(), MAX_BODY_BYTES);
+    let collected = limited.collect().await.map_err(|e| {
+        if e.is::<LengthLimitError>() {
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body exceeds 64 KiB limit".into(),
+            )
+        } else {
+            (StatusCode::BAD_REQUEST, format!("read body: {e}"))
+        }
+    })?;
     let bytes = collected.to_bytes();
     if bytes.len() > MAX_BODY_BYTES {
         return Err((

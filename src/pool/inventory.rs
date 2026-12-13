@@ -5,7 +5,7 @@
 use crate::config::ProviderCapabilities;
 use crate::pool::spec::Dialer;
 use chrono::{DateTime, Utc};
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Empty, LengthLimitError, Limited};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use rustls::ClientConfig;
@@ -278,16 +278,17 @@ where
             resp.status()
         )));
     }
-    let collected = resp
-        .into_body()
+    let collected = Limited::new(resp.into_body(), 64 << 10)
         .collect()
         .await
-        .map_err(|e| io::Error::other(format!("read body: {e}")))?;
-    let bytes = collected.to_bytes();
-    if bytes.len() > (64 << 10) {
-        return Err(io::Error::other("ip check: body too large"));
-    }
-    Ok(bytes.to_vec())
+        .map_err(|e| {
+            if e.downcast_ref::<LengthLimitError>().is_some() {
+                io::Error::other("ip check: body too large")
+            } else {
+                io::Error::other(format!("read body: {e}"))
+            }
+        })?;
+    Ok(collected.to_bytes().to_vec())
 }
 
 /// Parses either plain IP text or `{"ip": "..."}` JSON.
@@ -328,5 +329,36 @@ mod tests {
             "203.0.113.9".parse::<IpAddr>().unwrap()
         );
         assert!(parse_ip_body(b"not an ip").is_err());
+    }
+
+    #[tokio::test]
+    async fn send_http1_get_rejects_oversized_body_before_buffering() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client, mut server) = tokio::io::duplex(8192);
+        let server_task = tokio::spawn(async move {
+            let mut req_buf = [0u8; 512];
+            let _ = server.read(&mut req_buf).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                128 * 1024
+            );
+            let _ = server.write_all(header.as_bytes()).await;
+            let chunk = vec![b'a'; 8192];
+            for _ in 0..16 {
+                if server.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let err = send_http1_get(client, "example.test", "/ip")
+            .await
+            .expect_err("oversized body must be rejected");
+        assert!(
+            err.to_string().contains("body too large"),
+            "unexpected error: {err}"
+        );
+        let _ = server_task.await;
     }
 }

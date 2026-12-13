@@ -35,6 +35,26 @@ pub struct ProxyDeps {
     pub idle_timeout: Duration,
 }
 
+/// Failure returned by [`ProxyDeps::parse_policy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsePolicyError {
+    /// Username contained syntactically invalid or conflicting directives.
+    Invalid(String),
+    /// `require_policy` is enabled and no selection directives were supplied.
+    Required,
+}
+
+impl std::fmt::Display for ParsePolicyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(msg) => f.write_str(msg),
+            Self::Required => f.write_str(
+                "no selection policy supplied: put the directives in the proxy username and give a non-empty password, e.g. \"cc=jp:x\" (or \"any=1:x\")",
+            ),
+        }
+    }
+}
+
 impl ProxyDeps {
     pub fn check_client(&self, peer: SocketAddr) -> Result<(), &'static str> {
         if self.allowed_clients.is_empty() {
@@ -56,12 +76,10 @@ impl ProxyDeps {
         bool::from(presented.as_bytes().ct_eq(self.password.as_bytes()))
     }
 
-    pub fn parse_policy(&self, username: &str) -> Result<Policy, String> {
-        let pol = Policy::parse(username).map_err(|e| e.to_string())?;
+    pub fn parse_policy(&self, username: &str) -> Result<Policy, ParsePolicyError> {
+        let pol = Policy::parse(username).map_err(|e| ParsePolicyError::Invalid(e.to_string()))?;
         if self.require_policy && pol.is_zero() {
-            return Err(
-                "explicit egress policy required (e.g. cc=us, provider=tor, or any=1)".into(),
-            );
+            return Err(ParsePolicyError::Required);
         }
         Ok(pol)
     }
@@ -235,15 +253,19 @@ impl UpstreamError {
             UpstreamError::Pool(PoolError::Policy(_) | PoolError::InvalidInput(_)) => {
                 (400, "invalid egress policy")
             }
-            UpstreamError::Pool(PoolError::NoCandidate) => (503, "no matching egress slot"),
+            UpstreamError::Pool(PoolError::NoCandidate) => (409, "no matching egress slot"),
+            UpstreamError::Pool(PoolError::BatchFull) => {
+                (409, "unique-IP batch exhausted all known matching exits")
+            }
+            UpstreamError::Pool(PoolError::Exhausted) => {
+                (502, "all matching egress slots temporarily unavailable")
+            }
             UpstreamError::Pool(
                 PoolError::Busy
                 | PoolError::Capacity
                 | PoolError::TunnelBudget
-                | PoolError::Exhausted
-                | PoolError::BatchFull
                 | PoolError::SessionFull,
-            ) => (503, "egress pool temporarily busy or exhausted"),
+            ) => (503, "egress pool temporarily busy"),
             UpstreamError::Pool(_) => (502, "egress pool error"),
             UpstreamError::Dial(e) if e.kind() == io::ErrorKind::TimedOut => {
                 (504, "upstream gateway timeout")
@@ -311,7 +333,23 @@ where
         match read_res {
             Ok(0) => break,
             Ok(n) => {
-                if writer.write_all(&buf[..n]).await.is_err() || writer.flush().await.is_err() {
+                let write_res = if !idle.is_zero() {
+                    match tokio::time::timeout(idle, async {
+                        writer.write_all(&buf[..n]).await?;
+                        writer.flush().await
+                    })
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(_) => break,
+                    }
+                } else {
+                    match writer.write_all(&buf[..n]).await {
+                        Ok(()) => writer.flush().await,
+                        Err(e) => Err(e),
+                    }
+                };
+                if write_res.is_err() {
                     break;
                 }
                 total = total.saturating_add(n as u64);
@@ -319,8 +357,35 @@ where
             Err(_) => break,
         }
     }
-    let _ = writer.shutdown().await;
+    if !idle.is_zero() {
+        let _ = tokio::time::timeout(idle, writer.shutdown()).await;
+    } else {
+        let _ = writer.shutdown().await;
+    }
     total
+}
+
+/// Logs a redacted operational summary when a proxied session finishes.
+/// Never logs client IP, destination host/IP, excluded IPs, or health scope.
+pub(crate) fn log_session_finished(
+    proto: &'static str,
+    lease: &Lease,
+    pol: &Policy,
+    sent: u64,
+    received: u64,
+    duration: Duration,
+) {
+    tracing::info!(
+        proto,
+        slot = %lease.slot.id,
+        provider = %lease.slot.provider,
+        egress_ip_measured = lease.public_ip.is_some(),
+        policy = %pol.log_string(),
+        sent,
+        received,
+        duration_ms = duration.as_millis() as u64,
+        "session finished"
+    );
 }
 
 /// Checks whether a header value is free of CR/LF and control characters so
@@ -334,5 +399,71 @@ pub(crate) fn bind_addr_or_zero(addr: Option<SocketAddr>) -> (IpAddr, u16) {
     match addr {
         Some(sa) => (netguard::unmap_ip(sa.ip()), sa.port()),
         None => (IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct StalledWriter;
+
+    impl AsyncWrite for StalledWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    #[test]
+    fn http_status_maps_pool_errors_correctly() {
+        assert_eq!(
+            UpstreamError::Pool(PoolError::NoCandidate).http_status().0,
+            409
+        );
+        assert_eq!(
+            UpstreamError::Pool(PoolError::BatchFull).http_status().0,
+            409
+        );
+        assert_eq!(
+            UpstreamError::Pool(PoolError::Exhausted).http_status().0,
+            502
+        );
+        assert_eq!(UpstreamError::Pool(PoolError::Busy).http_status().0, 503);
+        assert_eq!(
+            UpstreamError::Pool(PoolError::Capacity).http_status().0,
+            503
+        );
+        assert_eq!(
+            UpstreamError::Pool(PoolError::TunnelBudget).http_status().0,
+            503
+        );
+        assert_eq!(
+            UpstreamError::Pool(PoolError::SessionFull).http_status().0,
+            503
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_with_idle_times_out_on_stalled_writer() {
+        let mut reader = io::Cursor::new(vec![b'x'; 1024]);
+        let mut writer = StalledWriter;
+        let started = Instant::now();
+        let copied = copy_with_idle(&mut reader, &mut writer, Duration::from_millis(40)).await;
+        assert_eq!(copied, 0);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

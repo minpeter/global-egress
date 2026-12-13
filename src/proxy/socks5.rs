@@ -1,10 +1,12 @@
 //! Async RFC 1928 / RFC 1929 SOCKS5 proxy listener.
 
-use crate::proxy::{ProxyDeps, bind_addr_or_zero, relay_bidirectional};
+use crate::proxy::{
+    ParsePolicyError, ProxyDeps, bind_addr_or_zero, log_session_finished, relay_bidirectional,
+};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -26,10 +28,13 @@ pub async fn serve_listener(
     deps: Arc<ProxyDeps>,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
+    if *shutdown.borrow() {
+        return Ok(());
+    }
     loop {
         tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
                     return Ok(());
                 }
             }
@@ -38,6 +43,7 @@ pub async fn serve_listener(
                     Ok(pair) => pair,
                     Err(e) => {
                         tracing::debug!(error = %e, "socks5 accept error");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
                     }
                 };
@@ -74,7 +80,12 @@ async fn handle_conn(mut stream: TcpStream, peer: SocketAddr, deps: Arc<ProxyDep
 
     let pol = match deps.parse_policy(&username) {
         Ok(p) => p,
-        Err(_) => {
+        Err(ParsePolicyError::Required) => {
+            tracing::warn!(proto = "socks5", "rejected: no selection policy supplied");
+            let _ = write_reply(&mut stream, 0x02, None).await;
+            return;
+        }
+        Err(ParsePolicyError::Invalid(_)) => {
             let _ = write_reply(&mut stream, 0x02, None).await;
             return;
         }
@@ -96,8 +107,10 @@ async fn handle_conn(mut stream: TcpStream, peer: SocketAddr, deps: Arc<ProxyDep
         return;
     }
 
+    let started = Instant::now();
     let (sent, received) = relay_bidirectional(stream, dialed.stream, deps.idle_timeout).await;
     deps.pool.record_traffic(&lease, sent, received);
+    log_session_finished("socks5", &lease, &pol, sent, received, started.elapsed());
     lease.release();
 }
 

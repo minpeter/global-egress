@@ -17,16 +17,19 @@ const MANIFEST_HEADER: &str = "global-egress-provider=nordvpn";
 /// Renders `slots` into an owned NordVPN catalog directory atomically.
 pub fn write_catalog(dir: &Path, slots: &[Slot]) -> io::Result<usize> {
     let mut names = Vec::with_capacity(slots.len());
+    let mut rendered = Vec::with_capacity(slots.len());
     for slot in slots {
         names.push(catalog_file_name(slot)?);
+        rendered.push(render_conf(slot)?);
     }
     validate_catalog_ownership(dir)?;
 
     let clean_dir = clean_path(dir);
-    let parent = clean_dir.parent().unwrap_or_else(|| Path::new("."));
+    let parent = clean_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    #[cfg(unix)]
-    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
 
     let base = clean_dir
         .file_name()
@@ -38,8 +41,8 @@ pub fn write_catalog(dir: &Path, slots: &[Slot]) -> io::Result<usize> {
     #[cfg(unix)]
     fs::set_permissions(stage.path(), fs::Permissions::from_mode(0o700))?;
 
-    for (slot, name) in slots.iter().zip(&names) {
-        write_private_file(&stage.path().join(name), &render_conf(slot))?;
+    for (name, conf) in names.iter().zip(&rendered) {
+        write_private_file(&stage.path().join(name), conf)?;
     }
     let mut sorted_names = names;
     sorted_names.sort();
@@ -119,7 +122,13 @@ fn replace_catalog_snapshot(dir: &Path, stage: &Path) -> io::Result<()> {
         let _ = fs::rename(&backup, dir);
         return Err(err);
     }
-    let _ = fs::remove_dir_all(&backup);
+    if let Err(err) = fs::remove_dir_all(&backup) {
+        tracing::warn!(
+            backup = %backup.display(),
+            error = %err,
+            "nordvpn: failed to remove old catalog backup directory"
+        );
+    }
     Ok(())
 }
 
@@ -128,6 +137,7 @@ fn catalog_file_name(slot: &Slot) -> io::Result<String> {
         || slot.id.contains('/')
         || slot.id.contains('\\')
         || slot.id.contains("..")
+        || contains_forbidden_control_chars(&slot.id)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -137,7 +147,28 @@ fn catalog_file_name(slot: &Slot) -> io::Result<String> {
     Ok(format!("{}.conf", slot.id))
 }
 
-fn render_conf(slot: &Slot) -> String {
+fn contains_forbidden_control_chars(value: &str) -> bool {
+    value.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+}
+
+fn validate_conf_field(slot_id: &str, field: &str, value: &str) -> io::Result<()> {
+    if contains_forbidden_control_chars(value) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("nordvpn: slot {slot_id:?} contains forbidden control characters in {field}"),
+        ));
+    }
+    Ok(())
+}
+
+fn render_conf(slot: &Slot) -> io::Result<String> {
+    validate_conf_field(&slot.id, "private_key", &slot.private_key)?;
+    validate_conf_field(&slot.id, "peer_public_key", &slot.peer_public_key)?;
+    if let Some(ref psk) = slot.peer_preshared_key {
+        validate_conf_field(&slot.id, "peer_preshared_key", psk)?;
+    }
+    validate_conf_field(&slot.id, "endpoint", &slot.endpoint)?;
+
     let addrs: Vec<String> = slot
         .addresses
         .iter()
@@ -168,7 +199,7 @@ fn render_conf(slot: &Slot) -> String {
     }
     out.push_str(&format!("AllowedIPs = {}\n", allowed.join(", ")));
     out.push_str(&format!("Endpoint = {}\n", slot.endpoint));
-    out
+    Ok(out)
 }
 
 fn write_private_file(path: &Path, content: &str) -> io::Result<()> {
@@ -235,5 +266,53 @@ mod tests {
         // Dropping an unowned file causes ownership validation to refuse overwriting.
         fs::write(cat.join("foreign.txt"), "do not touch").unwrap();
         assert!(write_catalog(&cat, &[sample_slot("us-nyc-wg-001")]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_preexisting_parent_permissions_and_locks_catalog_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("shared-parent");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cat = parent.join("nordvpn-wg");
+        write_catalog(&cat, &[sample_slot("us-nyc-wg-001")]).unwrap();
+
+        let parent_mode = fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(parent_mode, 0o755);
+        let cat_mode = fs::metadata(&cat).unwrap().permissions().mode() & 0o777;
+        assert_eq!(cat_mode, 0o700);
+        let conf_mode = fs::metadata(cat.join("us-nyc-wg-001.conf"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(conf_mode, 0o600);
+    }
+
+    #[test]
+    fn rejects_control_characters_in_interpolated_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let cat = dir.path().join("nordvpn-wg");
+
+        for bad in ["val\nInjected = 1", "val\rInjected = 1", "val\0null"] {
+            let mut s1 = sample_slot("us-nyc-wg-001");
+            s1.private_key = bad.into();
+            assert!(write_catalog(&cat, &[s1]).is_err());
+
+            let mut s2 = sample_slot("us-nyc-wg-001");
+            s2.peer_public_key = bad.into();
+            assert!(write_catalog(&cat, &[s2]).is_err());
+
+            let mut s3 = sample_slot("us-nyc-wg-001");
+            s3.peer_preshared_key = Some(bad.into());
+            assert!(write_catalog(&cat, &[s3]).is_err());
+
+            let mut s4 = sample_slot("us-nyc-wg-001");
+            s4.endpoint = bad.into();
+            assert!(write_catalog(&cat, &[s4]).is_err());
+        }
+        assert!(!cat.exists());
     }
 }

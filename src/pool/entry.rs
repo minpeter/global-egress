@@ -71,6 +71,8 @@ impl EntryState {
     }
 
     pub fn record_latency(&mut self, exit_country: &str, observed: Duration) {
+        self.failures = 0;
+        self.last_error.clear();
         if exit_country.is_empty() || observed.is_zero() {
             return;
         }
@@ -84,8 +86,6 @@ impl EntryState {
         };
         self.latency.insert(exit_country.to_string(), next);
         *self.samples.entry(exit_country.to_string()).or_default() += 1;
-        self.failures = 0;
-        self.last_error.clear();
     }
 
     pub fn to_info(&self) -> EntryInfo {
@@ -143,4 +143,47 @@ pub struct EntryInfo {
 
 fn is_zero_usize(v: &usize) -> bool {
     *v == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn test_slot() -> Slot {
+        Slot {
+            id: "de-entry".into(),
+            country: "de".into(),
+            city: "fra".into(),
+            private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+            addresses: vec![IpAddr::V4(Ipv4Addr::new(10, 64, 0, 2))],
+            dns: vec![IpAddr::V4(Ipv4Addr::new(10, 64, 0, 1))],
+            mtu: 1420,
+            peer_public_key: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=".into(),
+            peer_preshared_key: None,
+            endpoint: "198.51.100.1:51820".into(),
+            allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+            device: String::new(),
+            source: "test.conf".into(),
+        }
+    }
+
+    #[test]
+    fn record_latency_clears_failure_streak_even_without_country_or_duration() {
+        let mut entry = EntryState::new(test_slot());
+        entry.failures = 2;
+        entry.last_error = "transient error".into();
+
+        entry.record_latency("", Duration::from_millis(40));
+        assert_eq!(entry.failures, 0);
+        assert!(entry.last_error.is_empty());
+        assert!(entry.latency.is_empty());
+
+        entry.failures = 1;
+        entry.last_error = "another error".into();
+        entry.record_latency("de", Duration::ZERO);
+        assert_eq!(entry.failures, 0);
+        assert!(entry.last_error.is_empty());
+        assert!(entry.latency.is_empty());
+    }
 }

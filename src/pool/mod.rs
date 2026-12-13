@@ -60,7 +60,7 @@ pub enum PoolError {
     Busy,
     #[error("pool: unique-IP batch exhausted all known matching exits")]
     BatchFull,
-    #[error("pool: policy requires a unique-IP batch or session")]
+    #[error("pool: policy: {0}")]
     Policy(String),
     #[error("pool: sticky session table full")]
     SessionFull,
@@ -103,14 +103,18 @@ pub struct PoolOptions {
     pub failure_threshold: usize,
     pub failure_cooldown: Duration,
     pub session_ttl: Duration,
+    pub max_session_ttl: Duration,
     pub max_sessions: usize,
     pub batch_ttl: Duration,
+    pub max_batch_ttl: Duration,
     pub max_batches: usize,
     pub default_report_cooldown: Duration,
     pub max_report_cooldown: Duration,
+    pub preferred_ttl: Duration,
     pub max_preferred_per_target: usize,
     pub ip_check_url: String,
     pub ip_check_timeout: Duration,
+    pub ip_refresh_interval: Duration,
     pub max_conns_per_exit: usize,
     pub max_concurrent_conns: usize,
     pub new_tunnel_budget: usize,
@@ -130,14 +134,18 @@ impl Default for PoolOptions {
             failure_threshold: 3,
             failure_cooldown: Duration::from_secs(60),
             session_ttl: Duration::from_secs(30 * 60),
+            max_session_ttl: Duration::from_secs(24 * 60 * 60),
             max_sessions: 10_000,
             batch_ttl: Duration::from_secs(30 * 60),
+            max_batch_ttl: Duration::from_secs(24 * 60 * 60),
             max_batches: 4_096,
             default_report_cooldown: Duration::from_secs(10 * 60),
             max_report_cooldown: Duration::from_secs(24 * 60 * 60),
+            preferred_ttl: Duration::from_secs(30 * 60),
             max_preferred_per_target: 16,
             ip_check_url: "https://am.i.mullvad.net/ip".into(),
             ip_check_timeout: Duration::from_secs(8),
+            ip_refresh_interval: Duration::ZERO,
             max_conns_per_exit: 0,
             max_concurrent_conns: 0,
             new_tunnel_budget: 0,
@@ -655,9 +663,25 @@ impl Pool {
         PoolError,
     > {
         let now = Instant::now();
+        let wall_now = Utc::now();
         let mut st = self.inner.state.lock().unwrap();
         if st.closing {
             return Err(PoolError::Closed);
+        }
+        if !self.inner.opts.max_session_ttl.is_zero() && pol.ttl > self.inner.opts.max_session_ttl {
+            return Err(PoolError::Policy(format!(
+                "session ttl {} exceeds maximum {}",
+                crate::policy::format_go_duration(pol.ttl),
+                crate::policy::format_go_duration(self.inner.opts.max_session_ttl),
+            )));
+        }
+        if !self.inner.opts.max_batch_ttl.is_zero() && pol.batch_ttl > self.inner.opts.max_batch_ttl
+        {
+            return Err(PoolError::Policy(format!(
+                "batch ttl {} exceeds maximum {}",
+                crate::policy::format_go_duration(pol.batch_ttl),
+                crate::policy::format_go_duration(self.inner.opts.max_batch_ttl),
+            )));
         }
         self.expire_locked(&mut st, now);
 
@@ -671,12 +695,13 @@ impl Pool {
             let matches_policy = st
                 .slots
                 .get(&sid)
-                .is_some_and(|slot| self.slot_matches_filters(slot, pol));
+                .is_some_and(|slot| self.slot_matches_filters(slot, pol, wall_now));
             let healthy = st.slots.get(&sid).is_some_and(|slot| {
                 slot.disabled_until.is_none_or(|u| now >= u)
                     && !slot.cooling_down(target, now)
                     && !slot
                         .public_ip
+                        .filter(|_| !slot.spec.rotating)
                         .is_some_and(|ip| ip_cooling_down_locked(&st, target, ip, now))
             });
             if matches_policy && healthy {
@@ -685,7 +710,8 @@ impl Pool {
                 let (spec, public_ip, selected_cc) = {
                     let slot = st.slots.get(&sid).unwrap();
                     let cc = effective_country(&slot.spec, pol, None);
-                    (slot.spec.clone(), slot.public_ip, cc)
+                    let ip = (!slot.spec.rotating).then_some(slot.public_ip).flatten();
+                    (slot.spec.clone(), ip, cc)
                 };
                 if spec.kind == Kind::WireGuard && !st.slots[&sid].is_open() {
                     self.ensure_open_slot_capacity_locked(&mut st, now)?;
@@ -694,7 +720,9 @@ impl Pool {
                 return Ok((spec, reservation, public_ip, selected_cc, tor_key));
             }
             // Session expired or slot unhealthy/no longer matches policy -> drop and pick fresh.
-            st.sessions.remove(&pol.session);
+            if let Some(removed) = st.sessions.remove(&pol.session) {
+                evict_dynamic_tor_session(&st.slots, &removed);
+            }
         }
 
         // 2. Explicit slot override (`slot=...`)
@@ -703,7 +731,7 @@ impl Pool {
             let Some(slot) = st.slots.get(&sid) else {
                 return Err(PoolError::NoCandidate);
             };
-            if !self.slot_matches_filters(slot, pol) {
+            if !self.slot_matches_filters(slot, pol, wall_now) {
                 return Err(PoolError::NoCandidate);
             }
             if !self.slot_available_locked(&st, slot, pol, target, now, true) {
@@ -712,7 +740,7 @@ impl Pool {
             self.check_capacity_locked(&st, &sid)?;
             let needs_wg = slot.spec.kind == Kind::WireGuard && !slot.is_open();
             let spec = slot.spec.clone();
-            let public_ip = slot.public_ip;
+            let public_ip = (!slot.spec.rotating).then_some(slot.public_ip).flatten();
             if needs_wg {
                 self.ensure_open_slot_capacity_locked(&mut st, now)?;
             }
@@ -725,7 +753,7 @@ impl Pool {
         // 3. Target preferred ring (when target/health_scope is non-empty and not `uniq=`)
         if !target.is_empty()
             && pol.unique_batch.is_empty()
-            && let Some(pref_sid) = self.pick_preferred_locked(&mut st, pol, target, now)
+            && let Some(pref_sid) = self.pick_preferred_locked(&mut st, pol, target, now, wall_now)
             && self.check_capacity_locked(&st, &pref_sid).is_ok()
         {
             let needs_wg =
@@ -738,7 +766,7 @@ impl Pool {
                 };
                 let slot = &st.slots[&pref_sid];
                 let spec = slot.spec.clone();
-                let public_ip = slot.public_ip;
+                let public_ip = (!slot.spec.rotating).then_some(slot.public_ip).flatten();
                 let selected_cc = effective_country(&spec, pol, pick_idx);
                 let tor_key = compute_tor_session_key(&spec, pol);
                 let reservation =
@@ -759,10 +787,7 @@ impl Pool {
 
         for sid in &st.order {
             let slot = &st.slots[sid];
-            if !self.slot_matches_filters(slot, pol) {
-                continue;
-            }
-            if !pol.unique_batch.is_empty() && slot.spec.rotating {
+            if !self.slot_matches_filters(slot, pol, wall_now) {
                 continue;
             }
             matched_any = true;
@@ -797,7 +822,7 @@ impl Pool {
             && pol.recycle_batch
             && !pol.unique_batch.is_empty()
             && let Some((recycled_sid, prev_used_at)) =
-                self.pick_oldest_batch_recycle_locked(&st, pol, target, now)
+                self.pick_oldest_batch_recycle_locked(&st, pol, target, now, wall_now)
         {
             if st.slots[&recycled_sid].spec.kind == Kind::WireGuard
                 && !st.slots[&recycled_sid].is_open()
@@ -806,7 +831,7 @@ impl Pool {
             }
             let slot = &st.slots[&recycled_sid];
             let spec = slot.spec.clone();
-            let public_ip = slot.public_ip;
+            let public_ip = (!slot.spec.rotating).then_some(slot.public_ip).flatten();
             let selected_cc = effective_country(&spec, pol, None);
             let tor_key = compute_tor_session_key(&spec, pol);
             let reservation =
@@ -854,14 +879,33 @@ impl Pool {
         };
         let slot = &st.slots[&chosen_sid];
         let spec = slot.spec.clone();
-        let public_ip = slot.public_ip;
+        let public_ip = (!slot.spec.rotating).then_some(slot.public_ip).flatten();
         let selected_cc = effective_country(&spec, pol, pick_idx);
         let tor_key = compute_tor_session_key(&spec, pol);
         let reservation = self.reserve_acquisition_locked(&mut st, &chosen_sid, pol, None, now)?;
         Ok((spec, reservation, public_ip, selected_cc, tor_key))
     }
 
-    fn slot_matches_filters(&self, slot: &SlotState, pol: &Policy) -> bool {
+    fn slot_has_fresh_ip(&self, slot: &SlotState, wall_now: DateTime<Utc>) -> bool {
+        if slot.spec.rotating || slot.public_ip.is_none() {
+            return false;
+        }
+        let Some(checked_at) = slot.ip_checked_at else {
+            return false;
+        };
+        match (wall_now - checked_at).to_std() {
+            Ok(age) => age <= self.inner.opts.ip_refresh_interval,
+            // Treat slightly future timestamps (clock skew) as fresh.
+            Err(_) => true,
+        }
+    }
+
+    fn slot_matches_filters(
+        &self,
+        slot: &SlotState,
+        pol: &Policy,
+        wall_now: DateTime<Utc>,
+    ) -> bool {
         if !pol.provider.is_empty() && !slot.spec.provider.eq_ignore_ascii_case(&pol.provider) {
             return false;
         }
@@ -886,7 +930,16 @@ impl Pool {
         {
             return false;
         }
+        if !pol.unique_batch.is_empty() && slot.spec.rotating {
+            return false;
+        }
+        let needs_fresh_ip = !self.inner.opts.ip_refresh_interval.is_zero()
+            && (!pol.unique_batch.is_empty() || !pol.exclude_ips.is_empty());
+        if needs_fresh_ip && !self.slot_has_fresh_ip(slot, wall_now) {
+            return false;
+        }
         if !pol.exclude_ips.is_empty()
+            && !slot.spec.rotating
             && let Some(ip) = slot.public_ip
             && pol.exclude_ips.contains(&ip)
         {
@@ -970,6 +1023,7 @@ impl Pool {
         pol: &Policy,
         target: &str,
         now: Instant,
+        wall_now: DateTime<Utc>,
     ) -> Option<String> {
         let pset = st.preferred.get_mut(target)?;
         pset.prune(now);
@@ -978,7 +1032,7 @@ impl Pool {
             let Some(slot) = st.slots.get(&sid) else {
                 continue;
             };
-            if self.slot_matches_filters(slot, pol)
+            if self.slot_matches_filters(slot, pol, wall_now)
                 && self.slot_healthy_locked(st, slot, pol, target, now)
                 && self.slot_under_cap(st, &sid)
             {
@@ -994,6 +1048,7 @@ impl Pool {
         pol: &Policy,
         target: &str,
         now: Instant,
+        wall_now: DateTime<Utc>,
     ) -> Option<(String, Option<(IpAddr, Instant)>)> {
         let batch = st.batches.get(&pol.unique_batch)?;
         type RecycleCandidate = (String, Instant, Option<(IpAddr, Instant)>);
@@ -1001,7 +1056,7 @@ impl Pool {
         for sid in &st.order {
             let slot = &st.slots[sid];
             if slot.spec.rotating
-                || !self.slot_matches_filters(slot, pol)
+                || !self.slot_matches_filters(slot, pol, wall_now)
                 || !self.slot_healthy_locked(st, slot, pol, target, now)
                 || !self.slot_under_cap(st, sid)
             {
@@ -1143,15 +1198,31 @@ impl Pool {
         if !pol.session.is_empty() {
             let ttl = self.session_ttl(pol);
             let wall_exp = wall_now + chrono::Duration::from_std(ttl).unwrap_or_default();
-            st.sessions.insert(
+            let prev = st.sessions.insert(
                 pol.session.clone(),
                 SessionBinding {
                     slot_id: res.slot_id.clone(),
                     expires_at: now + ttl,
                     expires_at_wall: wall_exp,
-                    tor_session_key,
+                    tor_session_key: tor_session_key.clone(),
                 },
             );
+            if let Some(old) = prev {
+                let same_backend = old.slot_id == res.slot_id
+                    || st
+                        .slots
+                        .get(&old.slot_id)
+                        .and_then(|s| s.spec.tor_backend.as_ref())
+                        .zip(
+                            st.slots
+                                .get(&res.slot_id)
+                                .and_then(|s| s.spec.tor_backend.as_ref()),
+                        )
+                        .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
+                if old.tor_session_key != tor_session_key || !same_backend {
+                    evict_dynamic_tor_session(&st.slots, &old);
+                }
+            }
         }
         st.acquisitions += 1;
         if let Some(slot) = st.slots.get(&res.slot_id) {
@@ -1683,7 +1754,11 @@ impl Pool {
             provider: slot.spec.provider.clone(),
             country: slot.spec.country.clone(),
             city: slot.spec.city.clone(),
-            public_ip: slot.public_ip.map(|ip| ip.to_string()).unwrap_or_default(),
+            public_ip: (!slot.spec.rotating)
+                .then_some(slot.public_ip)
+                .flatten()
+                .map(|ip| ip.to_string())
+                .unwrap_or_default(),
             open: slot.is_open(),
             expires_at: binding.expires_at_wall,
         })
@@ -1724,7 +1799,8 @@ impl Pool {
             let Some(slot) = st.slots.get(&slot_id) else {
                 return Err(PoolError::NotFound);
             };
-            if let (Some(rep_ip), Some(known_ip)) = (input.public_ip, slot.public_ip)
+            let known_ip = (!slot.spec.rotating).then_some(slot.public_ip).flatten();
+            if let (Some(rep_ip), Some(known_ip)) = (input.public_ip, known_ip)
                 && rep_ip != known_ip
             {
                 return Err(PoolError::IdentityMismatch);
@@ -1737,7 +1813,12 @@ impl Pool {
 
         let resolved_ip = input.public_ip.or_else(|| {
             (!slot_id.is_empty())
-                .then(|| st.slots.get(&slot_id).and_then(|s| s.public_ip))
+                .then(|| {
+                    st.slots
+                        .get(&slot_id)
+                        .filter(|s| !s.spec.rotating)
+                        .and_then(|s| s.public_ip)
+                })
                 .flatten()
         });
 
@@ -1807,7 +1888,7 @@ impl Pool {
                 }
                 // Also cool down sibling slots sharing the same public IP.
                 for (id, slot) in st.slots.iter_mut() {
-                    if slot.public_ip == Some(ip) && id != &slot_id {
+                    if !slot.spec.rotating && slot.public_ip == Some(ip) && id != &slot_id {
                         if target.is_empty() {
                             slot.disabled_until = Some(until);
                             slot.disabled_until_wall = Some(until_wall);
@@ -1830,8 +1911,9 @@ impl Pool {
         let mut session_rotated = false;
         if input.rotate_session
             && !input.session.is_empty()
-            && st.sessions.remove(&input.session).is_some()
+            && let Some(binding) = st.sessions.remove(&input.session)
         {
+            evict_dynamic_tor_session(&st.slots, &binding);
             st.rotations += 1;
             session_rotated = true;
         }
@@ -1872,7 +1954,10 @@ impl Pool {
             slot_id = st
                 .order
                 .iter()
-                .find(|id| st.slots[*id].public_ip == Some(ip))
+                .find(|id| {
+                    let s = &st.slots[*id];
+                    !s.spec.rotating && s.public_ip == Some(ip)
+                })
                 .cloned()
                 .unwrap_or_default();
         }
@@ -1882,16 +1967,24 @@ impl Pool {
         let Some(slot) = st.slots.get(&slot_id) else {
             return Err(PoolError::NotFound);
         };
-        if let (Some(rep_ip), Some(known_ip)) = (input.public_ip, slot.public_ip)
+        let known_ip = (!slot.spec.rotating).then_some(slot.public_ip).flatten();
+        if let (Some(rep_ip), Some(known_ip)) = (input.public_ip, known_ip)
             && rep_ip != known_ip
         {
             return Err(PoolError::IdentityMismatch);
         }
-        let public_ip = input.public_ip.or(slot.public_ip);
-        let ttl = input
-            .ttl
-            .unwrap_or(self.inner.opts.default_report_cooldown)
-            .min(self.inner.opts.max_report_cooldown);
+        let public_ip = input.public_ip.or(known_ip);
+        let default_ttl = if !self.inner.opts.preferred_ttl.is_zero() {
+            self.inner.opts.preferred_ttl
+        } else {
+            self.inner.opts.default_report_cooldown
+        };
+        let ttl = input.ttl.unwrap_or(default_ttl);
+        let ttl = if !self.inner.opts.max_report_cooldown.is_zero() {
+            ttl.min(self.inner.opts.max_report_cooldown)
+        } else {
+            ttl
+        };
         let until = now + ttl;
         let until_wall = wall_now + chrono::Duration::from_std(ttl).unwrap_or_default();
 
@@ -1933,7 +2026,12 @@ impl Pool {
             if filter.open_only && !slot.is_open() {
                 continue;
             }
-            if filter.with_ip && slot.public_ip.is_none() {
+            let (public_ip, ip_checked_at) = if slot.spec.rotating {
+                (None, None)
+            } else {
+                (slot.public_ip, slot.ip_checked_at)
+            };
+            if filter.with_ip && public_ip.is_none() {
                 continue;
             }
             let active_cooldowns = slot.cooldowns.values().filter(|&&u| now < u).count();
@@ -1947,8 +2045,8 @@ impl Pool {
                 rotating: slot.spec.rotating,
                 open: slot.is_open(),
                 leases: slot.leases,
-                public_ip: slot.public_ip.map(|ip| ip.to_string()).unwrap_or_default(),
-                ip_checked_at: slot.ip_checked_at,
+                public_ip: public_ip.map(|ip| ip.to_string()).unwrap_or_default(),
+                ip_checked_at,
                 failures: slot.failures,
                 bytes_sent: slot.bytes_sent,
                 bytes_received: slot.bytes_received,
@@ -1982,7 +2080,9 @@ impl Pool {
                 .entry(slot.spec.provider.clone())
                 .or_insert_with(|| (slot.spec.kind, slot.spec.capabilities, 0, 0, HashSet::new()));
             entry.2 += 1;
-            if let Some(ip) = slot.public_ip {
+            if !slot.spec.rotating
+                && let Some(ip) = slot.public_ip
+            {
                 entry.3 += 1;
                 entry.4.insert(ip);
             }
@@ -2007,7 +2107,9 @@ impl Pool {
         let st = self.inner.state.lock().unwrap();
         let mut set: BTreeSet<IpAddr> = BTreeSet::new();
         for slot in st.slots.values() {
-            if let Some(ip) = slot.public_ip {
+            if !slot.spec.rotating
+                && let Some(ip) = slot.public_ip
+            {
                 set.insert(ip);
             }
         }
@@ -2057,7 +2159,9 @@ impl Pool {
             if slot.disabled_until.is_some_and(|u| now < u) {
                 disabled_slots += 1;
             }
-            if let Some(ip) = slot.public_ip {
+            if !slot.spec.rotating
+                && let Some(ip) = slot.public_ip
+            {
                 slots_with_known_ip += 1;
                 unique_ips.insert(ip);
             }
@@ -2320,8 +2424,13 @@ impl Pool {
             Ok(ip) => {
                 let mut st = self.inner.state.lock().unwrap();
                 if let Some(slot) = st.slots.get_mut(&spec.id) {
-                    slot.public_ip = Some(ip);
-                    slot.ip_checked_at = Some(Utc::now());
+                    if !slot.spec.rotating {
+                        slot.public_ip = Some(ip);
+                        slot.ip_checked_at = Some(Utc::now());
+                    } else {
+                        slot.public_ip = None;
+                        slot.ip_checked_at = None;
+                    }
                     slot.last_error.clear();
                 }
                 ProbeResult {
@@ -2349,7 +2458,9 @@ impl Pool {
     /// Sets a slot's known public IP (used by inventory loader and tests).
     pub fn set_known_ip(&self, slot_id: &str, ip: IpAddr, checked_at: DateTime<Utc>) {
         let mut st = self.inner.state.lock().unwrap();
-        if let Some(slot) = st.slots.get_mut(slot_id) {
+        if let Some(slot) = st.slots.get_mut(slot_id)
+            && !slot.spec.rotating
+        {
             slot.public_ip = Some(ip);
             slot.ip_checked_at = Some(checked_at);
         }
@@ -2413,7 +2524,9 @@ impl Pool {
 
             let mut slots = BTreeMap::new();
             for (id, slot) in &st.slots {
-                if let Some(ip) = slot.public_ip {
+                if !slot.spec.rotating
+                    && let Some(ip) = slot.public_ip
+                {
                     slots.insert(
                         id.clone(),
                         InventoryIp {
@@ -2496,6 +2609,7 @@ impl Pool {
         for (id, item) in inv.slots {
             if let Ok(ip) = item.public_ip.parse::<IpAddr>()
                 && let Some(slot) = st.slots.get_mut(&id)
+                && !slot.spec.rotating
             {
                 slot.public_ip = Some(ip);
                 slot.ip_checked_at = Some(item.checked_at);
@@ -2580,6 +2694,16 @@ impl Pool {
             return Err(PoolError::Closed);
         }
 
+        for id in next_specs.keys() {
+            if let Some(existing) = st.slots.get(id)
+                && existing.spec.kind != Kind::RelaySocks
+            {
+                return Err(PoolError::InvalidInput(format!(
+                    "relay slot collides with non-relay slot {id:?}"
+                )));
+            }
+        }
+
         let old_relay_count = st
             .slots
             .values()
@@ -2589,6 +2713,7 @@ impl Pool {
         let mut retained = 0usize;
         let mut added = 0usize;
         let mut next_slots: HashMap<String, SlotState> = HashMap::new();
+        let mut removed_slots: HashMap<String, SlotState> = HashMap::new();
 
         for (id, slot) in st.slots.drain() {
             if slot.spec.kind != Kind::RelaySocks {
@@ -2598,14 +2723,11 @@ impl Pool {
                 kept.spec = updated;
                 next_slots.insert(id, kept);
                 retained += 1;
+            } else {
+                removed_slots.insert(id, slot);
             }
         }
         for (id, spec) in next_specs {
-            if next_slots.contains_key(&id) {
-                return Err(PoolError::InvalidInput(format!(
-                    "relay slot collides with non-relay slot {id:?}"
-                )));
-            }
             next_slots.insert(id, SlotState::new(spec));
             added += 1;
         }
@@ -2616,7 +2738,17 @@ impl Pool {
         st.slots = next_slots;
         st.order = order;
         let valid_ids: HashSet<String> = st.slots.keys().cloned().collect();
-        st.sessions.retain(|_, s| valid_ids.contains(&s.slot_id));
+        let dropped_sessions: Vec<String> = st
+            .sessions
+            .iter()
+            .filter(|(_, s)| !valid_ids.contains(&s.slot_id))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in dropped_sessions {
+            if let Some(binding) = st.sessions.remove(&key) {
+                evict_dynamic_tor_session_from(&st.slots, Some(&removed_slots), &binding);
+            }
+        }
 
         Ok(RelayReconcileResult {
             added,
@@ -2760,7 +2892,17 @@ impl Pool {
     }
 
     fn expire_locked(&self, st: &mut PoolState, now: Instant) {
-        st.sessions.retain(|_, s| now < s.expires_at);
+        let expired_sessions: Vec<String> = st
+            .sessions
+            .iter()
+            .filter(|(_, s)| now >= s.expires_at)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in expired_sessions {
+            if let Some(binding) = st.sessions.remove(&key) {
+                evict_dynamic_tor_session(&st.slots, &binding);
+            }
+        }
         st.batches.retain(|_, b| now < b.expires_at);
         for slot in st.slots.values_mut() {
             slot.prune_cooldowns(now);
@@ -2848,6 +2990,32 @@ fn compute_tor_session_key(spec: &Spec, pol: &Policy) -> Option<String> {
         return Some(format!("sess:{}", pol.session));
     }
     None
+}
+
+fn evict_dynamic_tor_session(slots: &HashMap<String, SlotState>, binding: &SessionBinding) {
+    evict_dynamic_tor_session_from(slots, None, binding);
+}
+
+fn evict_dynamic_tor_session_from(
+    slots: &HashMap<String, SlotState>,
+    removed_slots: Option<&HashMap<String, SlotState>>,
+    binding: &SessionBinding,
+) {
+    let Some(ref tor_key) = binding.tor_session_key else {
+        return;
+    };
+    let slot = slots
+        .get(&binding.slot_id)
+        .or_else(|| removed_slots.and_then(|m| m.get(&binding.slot_id)));
+    let Some(slot) = slot else {
+        return;
+    };
+    if slot.spec.tor_session.as_deref() == Some(tor_key.as_str()) {
+        return;
+    }
+    if let Some(ref backend) = slot.spec.tor_backend {
+        backend.rotate_session(tor_key);
+    }
 }
 
 fn penalize_entry(entry: &mut EntryState, err: &str, base_cooldown: Duration) {
@@ -3321,5 +3489,334 @@ mod tests {
                 retained: 1
             }
         );
+    }
+
+    #[tokio::test]
+    async fn enforces_max_session_ttl_max_batch_ttl_and_preferred_ttl_default() {
+        let mut opts = test_opts();
+        opts.max_session_ttl = Duration::from_secs(600);
+        opts.max_batch_ttl = Duration::from_secs(300);
+        opts.preferred_ttl = Duration::from_secs(120);
+        opts.default_report_cooldown = Duration::from_secs(900);
+
+        let pool =
+            Pool::new_with_specs(relay_specs(), vec![dummy_entry("de-entry", "de")], opts).unwrap();
+
+        // Session TTL above max_session_ttl is rejected with PoolError::Policy.
+        let bad_sess = Policy::parse("cc=de;sess=s1;ttl=601s").unwrap();
+        assert!(matches!(
+            pool.acquire(&bad_sess, "").await,
+            Err(PoolError::Policy(_))
+        ));
+        let ok_sess = Policy::parse("cc=de;sess=s1;ttl=600s").unwrap();
+        pool.acquire(&ok_sess, "").await.unwrap().release();
+
+        // Batch TTL above max_batch_ttl is rejected with PoolError::Policy.
+        let bad_batch = Policy::parse("cc=de;uniq=b1;bttl=301s").unwrap();
+        assert!(matches!(
+            pool.acquire(&bad_batch, "").await,
+            Err(PoolError::Policy(_))
+        ));
+        let ok_batch = Policy::parse("cc=de;uniq=b1;bttl=300s").unwrap();
+        pool.acquire(&ok_batch, "").await.unwrap().release();
+
+        // Pool::prefer defaults to opts.preferred_ttl (120s), not default_report_cooldown (900s).
+        let before = Utc::now();
+        let pref = pool
+            .prefer(PreferInput {
+                slot: "de-fra-001".into(),
+                target: "api.example".into(),
+                ttl: None,
+                ..Default::default()
+            })
+            .unwrap();
+        let delta = (pref.expires_at - before).num_seconds();
+        assert!(
+            (115..=125).contains(&delta),
+            "expected ~120s preferred_ttl, got {delta}s"
+        );
+    }
+
+    #[tokio::test]
+    async fn enforces_ip_refresh_interval_on_uniq_and_not() {
+        let mut opts = test_opts();
+        opts.ip_refresh_interval = Duration::from_secs(300);
+
+        let pool =
+            Pool::new_with_specs(relay_specs(), vec![dummy_entry("de-entry", "de")], opts).unwrap();
+
+        // Without any known IPs, uniq= and not= have no eligible slots.
+        let pol_uniq = Policy::parse("cc=de;uniq=fresh-job").unwrap();
+        assert!(matches!(
+            pool.acquire(&pol_uniq, "").await,
+            Err(PoolError::NoCandidate)
+        ));
+        let pol_not = Policy::parse("cc=de;not=198.51.100.99").unwrap();
+        assert!(matches!(
+            pool.acquire(&pol_not, "").await,
+            Err(PoolError::NoCandidate)
+        ));
+
+        // Give de-fra-001 a fresh IP and de-fra-002 a stale IP (10m old > 5m interval).
+        let fresh_ts = Utc::now() - chrono::Duration::seconds(30);
+        let stale_ts = Utc::now() - chrono::Duration::seconds(600);
+        pool.set_known_ip("de-fra-001", "198.51.100.10".parse().unwrap(), fresh_ts);
+        pool.set_known_ip("de-fra-002", "198.51.100.20".parse().unwrap(), stale_ts);
+
+        // uniq= picks only the fresh slot, then reports BatchFull (stale slot is ineligible).
+        let l1 = pool.acquire(&pol_uniq, "").await.unwrap();
+        assert_eq!(l1.slot.id, "de-fra-001");
+        l1.release();
+        assert!(matches!(
+            pool.acquire(&pol_uniq, "").await,
+            Err(PoolError::BatchFull)
+        ));
+
+        // not=198.51.100.10 excludes de-fra-001 and rejects stale de-fra-002.
+        let pol_not_fresh = Policy::parse("cc=de;not=198.51.100.10").unwrap();
+        assert!(matches!(
+            pool.acquire(&pol_not_fresh, "").await,
+            Err(PoolError::NoCandidate)
+        ));
+
+        // Refreshing de-fra-002 makes it eligible for both uniq= and not=.
+        pool.set_known_ip("de-fra-002", "198.51.100.20".parse().unwrap(), Utc::now());
+        let l2 = pool.acquire(&pol_uniq, "").await.unwrap();
+        assert_eq!(l2.slot.id, "de-fra-002");
+        l2.release();
+        let l3 = pool.acquire(&pol_not_fresh, "").await.unwrap();
+        assert_eq!(l3.slot.id, "de-fra-002");
+        l3.release();
+    }
+
+    #[tokio::test]
+    async fn tor_dynamic_session_keys_are_evicted_on_expiry_drop_overwrite_and_report() {
+        let rotating_backend = Arc::new(TorBackend::new(
+            "tor-rot".into(),
+            TorConfig {
+                state_dir: "/tmp/ge-test-tor-exp-s".into(),
+                cache_dir: "/tmp/ge-test-tor-exp-c".into(),
+                sessions: 0,
+                country: String::new(),
+                bootstrap_timeout: Duration::from_secs(30),
+            },
+        ));
+        let sticky_backend = Arc::new(TorBackend::new(
+            "tor-fixed".into(),
+            TorConfig {
+                state_dir: "/tmp/ge-test-tor-fix-s".into(),
+                cache_dir: "/tmp/ge-test-tor-fix-c".into(),
+                sessions: 1,
+                country: String::new(),
+                bootstrap_timeout: Duration::from_secs(30),
+            },
+        ));
+
+        let mut specs = relay_specs();
+        specs.extend(specs_from_tor("tor-rot", Arc::clone(&rotating_backend)));
+        specs.extend(specs_from_tor("tor-fixed", Arc::clone(&sticky_backend)));
+
+        let pool =
+            Pool::new_with_specs(specs, vec![dummy_entry("de-entry", "de")], test_opts()).unwrap();
+
+        // 1. Dynamic sess:* key is evicted when expired in expire_locked / maintain().
+        let pol_exp = Policy::parse("provider=tor-rot;sess=ephemeral;ttl=10ms").unwrap();
+        pool.acquire(&pol_exp, "").await.unwrap().release();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        pool.maintain();
+        assert_eq!(
+            rotating_backend.take_rotated_sessions(),
+            vec!["sess:ephemeral".to_string()]
+        );
+
+        // 2. Permanent slot spec.tor_session is NOT rotated when a user session expires.
+        let pol_fixed = Policy::parse("provider=tor-fixed;sess=fixed-user;ttl=10ms").unwrap();
+        pool.acquire(&pol_fixed, "").await.unwrap().release();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        pool.maintain();
+        assert!(sticky_backend.take_rotated_sessions().is_empty());
+
+        // 3. Stale/mismatched session removed in pick() evicts dynamic sess:* key.
+        let pol_tor = Policy::parse("provider=tor-rot;sess=rebind;ttl=60s").unwrap();
+        pool.acquire(&pol_tor, "").await.unwrap().release();
+        let pol_mullvad = Policy::parse("provider=mullvad;cc=de;sess=rebind;ttl=60s").unwrap();
+        pool.acquire(&pol_mullvad, "").await.unwrap().release();
+        assert_eq!(
+            rotating_backend.take_rotated_sessions(),
+            vec!["sess:rebind".to_string()]
+        );
+
+        // 4. report(..., rotate_session: true) evicts dynamic sess:* key.
+        let pol_rep = Policy::parse("provider=tor-rot;sess=reported;ttl=60s").unwrap();
+        pool.acquire(&pol_rep, "example.com")
+            .await
+            .unwrap()
+            .release();
+        let rep = pool
+            .report(ReportInput {
+                session: "reported".into(),
+                target: "example.com".into(),
+                status: "blocked".into(),
+                rotate_session: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(rep.session_rotated);
+        assert_eq!(
+            rotating_backend.take_rotated_sessions(),
+            vec!["sess:reported".to_string()]
+        );
+
+        // 5. Overwriting an existing binding in commit_acquisition_locked with a different key
+        //    evicts the old dynamic sess:* key.
+        let pol_ow = Policy::parse("provider=tor-rot;sess=raced;ttl=60s").unwrap();
+        pool.acquire(&pol_ow, "").await.unwrap().release();
+        {
+            let mut st = pool.inner.state.lock().unwrap();
+            let res = AcquisitionReservation {
+                slot_id: "de-fra-001".into(),
+                pending_session: None,
+                batch: None,
+            };
+            pool.commit_acquisition_locked(&mut st, &res, &pol_ow, None);
+        }
+        assert_eq!(
+            rotating_backend.take_rotated_sessions(),
+            vec!["sess:raced".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn rotating_slots_never_store_expose_or_persist_cached_public_ips() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct FixedIpHttpDialer(&'static str);
+        impl Dialer for FixedIpHttpDialer {
+            fn dial<'a>(
+                &'a self,
+                _host: &'a str,
+                _port: u16,
+                _timeout: Duration,
+            ) -> DialFuture<'a> {
+                let ip = self.0;
+                Box::pin(async move {
+                    let (client, mut server) = tokio::io::duplex(4096);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 512];
+                        let _ = server.read(&mut buf).await;
+                        let body = format!("{ip}\n");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = server.write_all(resp.as_bytes()).await;
+                    });
+                    Ok(DialedConn {
+                        stream: Box::pin(client),
+                        peer_addr: None,
+                        local_addr: None,
+                    })
+                })
+            }
+        }
+
+        let tor_backend = Arc::new(TorBackend::new(
+            "tor".into(),
+            TorConfig {
+                state_dir: "/tmp/ge-test-tor-rot-s".into(),
+                cache_dir: "/tmp/ge-test-tor-rot-c".into(),
+                sessions: 0,
+                country: String::new(),
+                bootstrap_timeout: Duration::from_secs(30),
+            },
+        ));
+        let mut specs = relay_specs();
+        specs.extend(specs_from_tor("tor", tor_backend));
+
+        let mut opts = test_opts();
+        opts.ip_check_url = "http://ip-check.test/ip".into();
+        opts.dialer_factory = Some(Arc::new(|spec| {
+            if spec.rotating {
+                Ok(Arc::new(FixedIpHttpDialer("198.51.100.77")))
+            } else {
+                Ok(Arc::new(FixedIpHttpDialer("203.0.113.11")))
+            }
+        }));
+
+        let pool = Pool::new_with_specs(
+            specs.clone(),
+            vec![dummy_entry("de-entry", "de")],
+            opts.clone(),
+        )
+        .unwrap();
+
+        // Probing a rotating slot returns the live observed IP in ProbeResult,
+        // but must NOT store it on the slot.
+        let rot_probe = pool.probe("tor").await;
+        assert!(rot_probe.error.is_empty(), "probe err: {}", rot_probe.error);
+        assert_eq!(rot_probe.public_ip, "198.51.100.77");
+
+        let fixed_probe = pool.probe("de-fra-001").await;
+        assert!(fixed_probe.error.is_empty());
+        assert_eq!(fixed_probe.public_ip, "203.0.113.11");
+
+        // Even if internal state were somehow populated on the rotating slot,
+        // slots(), unique_public_ips(), and save_inventory() must hide/skip it.
+        {
+            let mut st = pool.inner.state.lock().unwrap();
+            let tor_slot = st.slots.get_mut("tor").unwrap();
+            assert!(tor_slot.public_ip.is_none());
+            assert!(tor_slot.ip_checked_at.is_none());
+            tor_slot.public_ip = Some("198.51.100.77".parse().unwrap());
+            tor_slot.ip_checked_at = Some(Utc::now());
+        }
+
+        let tor_info = pool
+            .slots(&SlotFilter {
+                provider: "tor".into(),
+                ..Default::default()
+            })
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(tor_info.public_ip.is_empty());
+        assert!(tor_info.ip_checked_at.is_none());
+        assert!(
+            pool.slots(&SlotFilter {
+                provider: "tor".into(),
+                with_ip: true,
+                ..Default::default()
+            })
+            .is_empty()
+        );
+        assert_eq!(pool.unique_public_ips(), vec!["203.0.113.11".to_string()]);
+
+        // save_inventory() must not persist rotating slots.
+        let dir = tempfile::tempdir().unwrap();
+        let inv_path = dir.path().join("inventory.json");
+        pool.save_inventory(&inv_path).unwrap();
+        let raw = std::fs::read_to_string(&inv_path).unwrap();
+        assert!(!raw.contains("198.51.100.77"));
+        assert!(raw.contains("203.0.113.11"));
+
+        // load_inventory() must ignore any rotating slot entry present in JSON on disk.
+        let manual_inv = serde_json::json!({
+            "version": 2,
+            "saved_at": Utc::now(),
+            "slots": {
+                "tor": { "public_ip": "198.51.100.77", "checked_at": Utc::now() },
+                "de-fra-001": { "public_ip": "203.0.113.11", "checked_at": Utc::now() }
+            }
+        });
+        std::fs::write(&inv_path, serde_json::to_vec(&manual_inv).unwrap()).unwrap();
+
+        let pool2 = Pool::new_with_specs(specs, vec![dummy_entry("de-entry", "de")], opts).unwrap();
+        assert_eq!(pool2.load_inventory(&inv_path).unwrap(), 1);
+        assert_eq!(pool2.unique_public_ips(), vec!["203.0.113.11".to_string()]);
+        {
+            let st = pool2.inner.state.lock().unwrap();
+            assert!(st.slots["tor"].public_ip.is_none());
+            assert!(st.slots["tor"].ip_checked_at.is_none());
+        }
     }
 }

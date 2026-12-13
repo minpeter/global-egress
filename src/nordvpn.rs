@@ -25,6 +25,7 @@ const PUBLIC_KEY_META: &str = "public_key";
 const GROUP_DEDICATED_IP: &str = "Dedicated IP";
 const GROUP_STANDARD: &str = "Standard VPN servers";
 const TUNNEL_ADDRESS: &str = "10.5.0.2";
+const MAX_RESPONSE_BYTES: usize = 32 << 20;
 
 #[derive(Debug, Error)]
 #[error("{0}")]
@@ -318,11 +319,16 @@ impl ServerList {
     /// Saves cache file with mode `0600`.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), NordVpnError> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let existed = parent.exists();
             fs::create_dir_all(parent)
                 .map_err(|e| NordVpnError(format!("nordvpn: create cache dir: {e}")))?;
             #[cfg(unix)]
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            if !existed {
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
         }
         let raw: Vec<ServerJson> = self.servers.iter().map(Server::to_json).collect();
         let blob = serde_json::to_vec_pretty(&raw)
@@ -383,13 +389,36 @@ pub async fn fetch(url: &str) -> Result<ServerList, NordVpnError> {
             resp.status().as_u16()
         )));
     }
-    let blob = resp.bytes().await.map_err(|_| {
-        NordVpnError("nordvpn: server response read failed (reqwest::Error)".into())
-    })?;
-    if blob.len() > (32 << 20) {
+    let blob = read_response_limited(resp, MAX_RESPONSE_BYTES).await?;
+    parse_blob(&blob)
+}
+
+async fn read_response_limited(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, NordVpnError> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
         return Err(NordVpnError("nordvpn: server list too large".into()));
     }
-    parse_blob(&blob)
+    let initial_cap = resp
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map(|n| n.min(64 << 10))
+        .unwrap_or(0);
+    let mut blob = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| NordVpnError("nordvpn: server response read failed (reqwest::Error)".into()))?
+    {
+        if blob.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(NordVpnError("nordvpn: server list too large".into()));
+        }
+        blob.extend_from_slice(&chunk);
+    }
+    Ok(blob)
 }
 
 pub fn parse_blob(blob: &[u8]) -> Result<ServerList, NordVpnError> {
@@ -448,5 +477,93 @@ pub async fn load_or_fetch(opts: &LoadOptions) -> Result<(ServerList, bool), Nor
             }
             Err(fetch_err)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_list() -> ServerList {
+        ServerList {
+            servers: vec![Server {
+                hostname: "us100.nordvpn.com".into(),
+                station: "198.51.100.10".into(),
+                status: "online".into(),
+                load: 10,
+                public_key: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=".into(),
+                country: "us".into(),
+                city_name: "new-york".into(),
+                groups: vec![GROUP_STANDARD.into()],
+            }],
+            fetched_at: Utc::now(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_does_not_chmod_preexisting_parent_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing_parent = dir.path().join("shared");
+        fs::create_dir(&existing_parent).unwrap();
+        fs::set_permissions(&existing_parent, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cache = existing_parent.join("nordvpn.json");
+        sample_list().save(&cache).unwrap();
+
+        let parent_mode = fs::metadata(&existing_parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(parent_mode, 0o755);
+        let file_mode = fs::metadata(&cache).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+
+        // Newly created parent directory receives 0700.
+        let new_parent = dir.path().join("fresh-dir");
+        let cache2 = new_parent.join("nordvpn.json");
+        sample_list().save(&cache2).unwrap();
+        let new_parent_mode = fs::metadata(&new_parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(new_parent_mode, 0o700);
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_content_length_and_streaming_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_RESPONSE_BYTES + 1
+            );
+            let _ = sock.write_all(hdr.as_bytes()).await;
+        });
+        let err = fetch(&format!("http://{addr}/servers")).await.unwrap_err();
+        assert!(err.to_string().contains("too large"), "unexpected: {err}");
+        let _ = srv.await;
+
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2 = tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n14\r\n01234567890123456789\r\n0\r\n\r\n",
+                )
+                .await;
+        });
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr2}/servers"))
+            .send()
+            .await
+            .unwrap();
+        let err = read_response_limited(resp, 16).await.unwrap_err();
+        assert!(err.to_string().contains("too large"), "unexpected: {err}");
+        let _ = srv2.await;
     }
 }

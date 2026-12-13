@@ -213,9 +213,7 @@ where
         )));
     }
     if header[1] != REPLY_SUCCESS {
-        return Err(SocksDialError::DestinationRefused(
-            reply_message(header[1]).into(),
-        ));
+        return Err(classify_reply_error(header[1]));
     }
     match header[3] {
         ATYP_IPV4 => {
@@ -251,6 +249,14 @@ where
         }
     }
     Ok(())
+}
+
+fn classify_reply_error(code: u8) -> SocksDialError {
+    let msg = reply_message(code).to_string();
+    match code {
+        0x02..=0x06 => SocksDialError::DestinationRefused(msg),
+        _ => SocksDialError::Proxy(msg),
+    }
 }
 
 fn reply_message(code: u8) -> &'static str {
@@ -325,5 +331,77 @@ mod tests {
         .await
         .unwrap();
         srv.await.unwrap();
+    }
+
+    async fn negotiate_with_reply_code(rep: u8) -> SocksDialError {
+        let (mut client, mut server) = duplex(1024);
+        let srv = tokio::spawn(async move {
+            let mut g = [0u8; 3];
+            server.read_exact(&mut g).await.unwrap();
+            assert_eq!(g, [5, 1, 0]);
+            server.write_all(&[5, 0]).await.unwrap();
+
+            let mut req = [0u8; 4];
+            server.read_exact(&mut req).await.unwrap();
+            assert_eq!(req, [5, 1, 0, 3]);
+            let mut dlen = [0u8; 1];
+            server.read_exact(&mut dlen).await.unwrap();
+            let mut rest = vec![0u8; dlen[0] as usize + 2];
+            server.read_exact(&mut rest).await.unwrap();
+
+            server
+                .write_all(&[5, rep, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+        });
+
+        let err = negotiate(
+            &mut client,
+            "example.com",
+            443,
+            None,
+            Some(Duration::from_secs(2)),
+        )
+        .await
+        .unwrap_err();
+        srv.await.unwrap();
+        err
+    }
+
+    #[tokio::test]
+    async fn rep_0x01_maps_to_proxy_error() {
+        let err = negotiate_with_reply_code(0x01).await;
+        assert!(matches!(err, SocksDialError::Proxy(_)), "got {err:?}");
+        assert!(!err.is_destination_refused());
+    }
+
+    #[tokio::test]
+    async fn rep_0x05_maps_to_destination_refused() {
+        let err = negotiate_with_reply_code(0x05).await;
+        assert!(
+            matches!(err, SocksDialError::DestinationRefused(_)),
+            "got {err:?}"
+        );
+        assert!(err.is_destination_refused());
+    }
+
+    #[test]
+    fn classifies_all_reply_codes() {
+        for code in 0x02..=0x06 {
+            let err = classify_reply_error(code);
+            assert!(
+                matches!(err, SocksDialError::DestinationRefused(_)),
+                "code 0x{code:02x} should map to DestinationRefused, got {err:?}"
+            );
+            assert!(err.is_destination_refused());
+        }
+        for code in [0x01, 0x07, 0x08, 0x09, 0xff] {
+            let err = classify_reply_error(code);
+            assert!(
+                matches!(err, SocksDialError::Proxy(_)),
+                "code 0x{code:02x} should map to Proxy, got {err:?}"
+            );
+            assert!(!err.is_destination_refused());
+        }
     }
 }

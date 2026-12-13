@@ -68,6 +68,10 @@ tests/
   per-stream via bundled `tor-geoip-db`, `sticky_session` via isolated `TorClient`
   instances, and `zero_credential = true`.
 
+## ANTI-PATTERNS
+
+- Do not bulk-probe a provider with one WireGuard key unpaced (`-interval` and low `-concurrency` are required; see `docs/capacity.md`).
+
 ## COMMANDS
 
 ```bash

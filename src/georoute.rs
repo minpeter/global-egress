@@ -63,13 +63,23 @@ pub fn cost(entry_country: &str, exit_country: &str) -> u32 {
     use Region::*;
     match (region_of(entry_country), region_of(exit_country)) {
         (Unknown, _) | (_, Unknown) => UNKNOWN_COST,
-        (a, b) if a == b => 0,
+        (EastAsia, EastAsia)
+        | (SouthAsia, SouthAsia)
+        | (Oceania, Oceania)
+        | (Europe, Europe)
+        | (MiddleEast, MiddleEast)
+        | (Africa, Africa)
+        | (NorthAmerica, NorthAmerica)
+        | (SouthAmerica, SouthAmerica) => 0,
         (EastAsia, SouthAsia) | (SouthAsia, EastAsia) => 1,
         (EastAsia, Oceania) | (Oceania, EastAsia) => 2,
         (EastAsia, NorthAmerica) | (NorthAmerica, EastAsia) => 3,
-        (EastAsia, MiddleEast) => 4,
+        (EastAsia, MiddleEast) | (MiddleEast, EastAsia) => 4,
         (EastAsia, Europe) | (Europe, EastAsia) => 5,
-        (EastAsia, SouthAmerica) | (EastAsia, Africa) | (Africa, EastAsia) => 6,
+        (EastAsia, SouthAmerica)
+        | (SouthAmerica, EastAsia)
+        | (EastAsia, Africa)
+        | (Africa, EastAsia) => 6,
         (SouthAsia, Oceania) | (Oceania, SouthAsia) => 2,
         (SouthAsia, MiddleEast) | (MiddleEast, SouthAsia) => 3,
         (SouthAsia, Europe)
@@ -93,13 +103,11 @@ pub fn cost(entry_country: &str, exit_country: &str) -> u32 {
         (MiddleEast, Africa) | (Africa, MiddleEast) => 2,
         (MiddleEast, NorthAmerica) | (NorthAmerica, MiddleEast) => 4,
         (MiddleEast, SouthAmerica) | (SouthAmerica, MiddleEast) => 6,
-        (MiddleEast, EastAsia) => 4,
         (Africa, NorthAmerica)
         | (NorthAmerica, Africa)
         | (Africa, SouthAmerica)
         | (SouthAmerica, Africa) => 5,
         (NorthAmerica, SouthAmerica) | (SouthAmerica, NorthAmerica) => 2,
-        _ => UNKNOWN_COST,
     }
 }
 
@@ -113,5 +121,43 @@ mod tests {
         assert!(cost("jp", "sg") < cost("jp", "de"));
         assert!(cost("nl", "de") < cost("nl", "jp"));
         assert_eq!(cost("xx", "jp"), UNKNOWN_COST);
+        assert_eq!(cost("br", "jp"), 6);
+        assert_eq!(cost("jp", "br"), 6);
+    }
+
+    #[test]
+    fn cost_is_symmetric_for_every_region_pair() {
+        let representatives = [
+            (Region::Unknown, "xx"),
+            (Region::Africa, "za"),
+            (Region::EastAsia, "jp"),
+            (Region::Europe, "de"),
+            (Region::MiddleEast, "ae"),
+            (Region::NorthAmerica, "us"),
+            (Region::Oceania, "au"),
+            (Region::SouthAmerica, "br"),
+            (Region::SouthAsia, "sg"),
+        ];
+
+        for &(region, cc) in &representatives {
+            assert_eq!(region_of(cc), region);
+        }
+
+        for &(ra, ca) in &representatives {
+            for &(rb, cb) in &representatives {
+                assert_eq!(
+                    cost(ca, cb),
+                    cost(cb, ca),
+                    "asymmetric cost between {ra:?} ({ca}) and {rb:?} ({cb})"
+                );
+                if ra == Region::Unknown || rb == Region::Unknown {
+                    assert_eq!(cost(ca, cb), UNKNOWN_COST);
+                } else if ra == rb {
+                    assert_eq!(cost(ca, cb), 0);
+                } else {
+                    assert!(cost(ca, cb) > 0);
+                }
+            }
+        }
     }
 }

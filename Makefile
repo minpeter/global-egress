@@ -12,17 +12,18 @@ DOCKER_IMAGE ?= $(IMAGE)
 all: check build
 
 build:
-	cargo build
+	GLOBAL_EGRESS_VERSION=$(VERSION) cargo build
 	mkdir -p bin
 	cp target/debug/$(BINARY) bin/$(BINARY)
 
 build-release:
-	cargo build --release --locked
+	GLOBAL_EGRESS_VERSION=$(VERSION) cargo build --release --locked
 	mkdir -p dist
 	cp target/release/$(BINARY) dist/$(BINARY)
 
 docker:
 	docker build \
+		--build-arg VERSION=$(VERSION) \
 		-t $(DOCKER_IMAGE):$(VERSION) \
 		-t $(DOCKER_IMAGE):latest \
 		.

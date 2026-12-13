@@ -11,17 +11,20 @@
 
 use crate::catalog::split_host_port;
 use crate::pool::inventory::shared_tls_config;
-use crate::proxy::{ProxyDeps, relay_bidirectional, valid_header_value};
+use crate::proxy::{
+    ParsePolicyError, ProxyDeps, log_session_finished, relay_bidirectional, valid_header_value,
+};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use rustls_pki_types::ServerName;
+use std::collections::HashSet;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -39,10 +42,13 @@ pub async fn serve_listener(
     deps: Arc<ProxyDeps>,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
+    if *shutdown.borrow() {
+        return Ok(());
+    }
     loop {
         tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
                     return Ok(());
                 }
             }
@@ -51,6 +57,7 @@ pub async fn serve_listener(
                     Ok(pair) => pair,
                     Err(e) => {
                         tracing::debug!(error = %e, "http proxy accept error");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
                     }
                 };
@@ -140,7 +147,19 @@ async fn handle_conn(stream: TcpStream, peer: SocketAddr, deps: Arc<ProxyDeps>) 
 
     let pol = match deps.parse_policy(&username) {
         Ok(p) => p,
-        Err(msg) => {
+        Err(ParsePolicyError::Required) => {
+            let mut s = reader.into_inner();
+            let _ = write_http_error(
+                &mut s,
+                407,
+                "Proxy Authentication Required",
+                &ParsePolicyError::Required.to_string(),
+                true,
+            )
+            .await;
+            return;
+        }
+        Err(ParsePolicyError::Invalid(msg)) => {
             let mut s = reader.into_inner();
             let _ = write_http_error(&mut s, 400, "Bad Request", &msg, false).await;
             return;
@@ -205,16 +224,37 @@ async fn handle_connect(
     }
     reply.push_str("\r\n");
 
-    if client.write_all(reply.as_bytes()).await.is_err() {
+    if write_all_with_idle(&mut client, reply.as_bytes(), deps.idle_timeout)
+        .await
+        .is_err()
+    {
         lease.release();
         return;
     }
 
+    let started = Instant::now();
     let mut pre_sent = 0u64;
     if !pipelined.is_empty() {
-        if dialed.stream.write_all(&pipelined).await.is_err()
-            || dialed.stream.flush().await.is_err()
-        {
+        let write_res = if !deps.idle_timeout.is_zero() {
+            match tokio::time::timeout(deps.idle_timeout, async {
+                dialed.stream.write_all(&pipelined).await?;
+                dialed.stream.flush().await
+            })
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "pipelined write timed out",
+                )),
+            }
+        } else {
+            match dialed.stream.write_all(&pipelined).await {
+                Ok(()) => dialed.stream.flush().await,
+                Err(e) => Err(e),
+            }
+        };
+        if write_res.is_err() {
             lease.release();
             return;
         }
@@ -222,8 +262,16 @@ async fn handle_connect(
     }
 
     let (sent, received) = relay_bidirectional(client, dialed.stream, deps.idle_timeout).await;
-    deps.pool
-        .record_traffic(&lease, sent.saturating_add(pre_sent), received);
+    let total_sent = sent.saturating_add(pre_sent);
+    deps.pool.record_traffic(&lease, total_sent, received);
+    log_session_finished(
+        "http-connect",
+        &lease,
+        pol,
+        total_sent,
+        received,
+        started.elapsed(),
+    );
     lease.release();
 }
 
@@ -257,13 +305,59 @@ async fn handle_forward(
     let default_port = if scheme == "https" { 443 } else { 80 };
     let port = parsed_url.port().unwrap_or(default_port);
 
-    // Read request body if Content-Length is present.
-    let content_length: usize = head
+    // Reject Transfer-Encoding (e.g. chunked) request bodies explicitly rather
+    // than silently forwarding an empty body.
+    if head
         .headers
         .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
-        .unwrap_or(0);
+        .any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"))
+    {
+        let mut s = reader.into_inner();
+        let _ = write_http_error(
+            &mut s,
+            501,
+            "Not Implemented",
+            "Transfer-Encoding on forward proxy request bodies is not supported",
+            false,
+        )
+        .await;
+        return;
+    }
+
+    // Parse and validate Content-Length if present.
+    let mut content_length: Option<usize> = None;
+    for (k, v) in &head.headers {
+        if k.eq_ignore_ascii_case("content-length") {
+            let Ok(parsed) = v.trim().parse::<usize>() else {
+                let mut s = reader.into_inner();
+                let _ = write_http_error(
+                    &mut s,
+                    400,
+                    "Bad Request",
+                    "invalid Content-Length header",
+                    false,
+                )
+                .await;
+                return;
+            };
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                let mut s = reader.into_inner();
+                let _ = write_http_error(
+                    &mut s,
+                    400,
+                    "Bad Request",
+                    "conflicting Content-Length headers",
+                    false,
+                )
+                .await;
+                return;
+            }
+            content_length = Some(parsed);
+        }
+    }
+    let content_length = content_length.unwrap_or(0);
     if content_length > MAX_FORWARD_BODY_BYTES {
         let mut s = reader.into_inner();
         let _ = write_http_error(
@@ -276,9 +370,49 @@ async fn handle_forward(
         .await;
         return;
     }
-    let mut req_body = vec![0u8; content_length];
-    if content_length > 0 && reader.read_exact(&mut req_body).await.is_err() {
-        return;
+
+    // Read fixed-length request body incrementally with a per-read timeout
+    // before acquiring any pool lease.
+    let mut req_body = Vec::with_capacity(content_length.min(32 * 1024));
+    if content_length > 0 {
+        let body_timeout = if !deps.idle_timeout.is_zero() {
+            deps.idle_timeout
+        } else {
+            HEADER_READ_TIMEOUT
+        };
+        let mut tmp = [0u8; 16 * 1024];
+        while req_body.len() < content_length {
+            let remaining = content_length - req_body.len();
+            let to_read = remaining.min(tmp.len());
+            match tokio::time::timeout(body_timeout, reader.read(&mut tmp[..to_read])).await {
+                Ok(Ok(0)) => {
+                    let mut s = reader.into_inner();
+                    let _ = write_http_error(
+                        &mut s,
+                        400,
+                        "Bad Request",
+                        "unexpected EOF reading request body",
+                        false,
+                    )
+                    .await;
+                    return;
+                }
+                Ok(Ok(n)) => req_body.extend_from_slice(&tmp[..n]),
+                Ok(Err(_)) => return,
+                Err(_) => {
+                    let mut s = reader.into_inner();
+                    let _ = write_http_error(
+                        &mut s,
+                        408,
+                        "Request Timeout",
+                        "timed out reading request body",
+                        false,
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
     }
     let mut client = reader.into_inner();
 
@@ -291,6 +425,7 @@ async fn handle_forward(
         }
     };
 
+    let started = Instant::now();
     let path_and_query = match parsed_url.query() {
         Some(q) => format!("{}?{q}", parsed_url.path()),
         None => parsed_url.path().to_string(),
@@ -306,9 +441,11 @@ async fn handle_forward(
         .method(head.method.as_str())
         .uri(path_and_query);
 
+    let req_conn_hop = connection_nominated_headers(&head.headers);
     let mut has_host = false;
     for (k, v) in &head.headers {
-        if is_hop_by_hop(k) || is_egress_header(k) {
+        if is_hop_by_hop(k) || req_conn_hop.contains(&k.to_ascii_lowercase()) || is_egress_header(k)
+        {
             continue;
         }
         if k.eq_ignore_ascii_case("host") {
@@ -343,117 +480,304 @@ async fn handle_forward(
                 return;
             }
         };
-        match connector.connect(server_name, dialed.stream).await {
-            Ok(tls) => execute_http1_forward(tls, hyper_req).await,
-            Err(e) => Err(io::Error::other(e)),
+        let tls_res = if !deps.dial_timeout.is_zero() {
+            match tokio::time::timeout(
+                deps.dial_timeout,
+                connector.connect(server_name, dialed.stream),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "upstream TLS handshake timed out",
+                )),
+            }
+        } else {
+            connector.connect(server_name, dialed.stream).await
+        };
+        match tls_res {
+            Ok(tls) => send_http1_forward(tls, hyper_req, deps.idle_timeout).await,
+            Err(e) => Err(e),
         }
     } else {
-        execute_http1_forward(dialed.stream, hyper_req).await
+        send_http1_forward(dialed.stream, hyper_req, deps.idle_timeout).await
     };
 
     match resp_res {
-        Ok((status, headers, body)) => {
+        Ok(resp) => {
+            let status = resp.status();
+            let status_code = status.as_u16();
+            let client_is_http10 = head.version == "HTTP/1.0";
+            let resp_version = if client_is_http10 {
+                "HTTP/1.0"
+            } else {
+                "HTTP/1.1"
+            };
+            let no_body = head.method.eq_ignore_ascii_case("HEAD")
+                || (100..200).contains(&status_code)
+                || status_code == 204
+                || status_code == 304;
+            let resp_conn_hop = connection_nominated_from_map(resp.headers());
+            let known_content_length = if resp
+                .headers()
+                .contains_key(hyper::header::TRANSFER_ENCODING)
+            {
+                None
+            } else {
+                resp.headers()
+                    .get(hyper::header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+            };
+            let use_chunked = !no_body && known_content_length.is_none() && !client_is_http10;
+
             let mut out = format!(
-                "{} {} {}\r\n",
-                if head.version == "HTTP/1.0" {
-                    "HTTP/1.0"
-                } else {
-                    "HTTP/1.1"
-                },
-                status.as_u16(),
+                "{resp_version} {status_code} {}\r\n",
                 status.canonical_reason().unwrap_or("OK")
             );
-            for (k, v) in &headers {
-                // Strip hop-by-hop AND any origin-injected X-Egress-* headers!
-                if is_hop_by_hop(k)
-                    || is_egress_header(k)
-                    || k.eq_ignore_ascii_case("content-length")
+            for (k, v) in resp.headers() {
+                let k_str = k.as_str();
+                // Strip hop-by-hop, Connection-nominated, X-Egress-*, and
+                // Content-Length (re-emitted explicitly below).
+                if is_hop_by_hop(k_str)
+                    || resp_conn_hop.contains(&k_str.to_ascii_lowercase())
+                    || is_egress_header(k_str)
+                    || k == hyper::header::CONTENT_LENGTH
                 {
                     continue;
                 }
-                if valid_header_value(v) {
-                    out.push_str(k);
+                if let Ok(v_str) = v.to_str()
+                    && valid_header_value(v_str)
+                {
+                    out.push_str(k_str);
                     out.push_str(": ");
-                    out.push_str(v);
+                    out.push_str(v_str);
                     out.push_str("\r\n");
                 }
             }
-            out.push_str(&format!("Content-Length: {}\r\n", body.len()));
+            if let Some(len) = known_content_length {
+                if !no_body || head.method.eq_ignore_ascii_case("HEAD") || status_code == 304 {
+                    out.push_str(&format!("Content-Length: {len}\r\n"));
+                }
+            } else if use_chunked {
+                out.push_str("Transfer-Encoding: chunked\r\n");
+            }
             out.push_str("Connection: close\r\n\r\n");
-            let _ = client.write_all(out.as_bytes()).await;
-            let _ = client.write_all(&body).await;
-            deps.pool
-                .record_traffic(&lease, sent_bytes, body.len() as u64);
+
+            let mut received_bytes = 0u64;
+            if write_all_with_idle(&mut client, out.as_bytes(), deps.idle_timeout)
+                .await
+                .is_ok()
+            {
+                let mut stream_ok = true;
+                if !no_body {
+                    let mut body = resp.into_body();
+                    loop {
+                        let next_frame = if !deps.idle_timeout.is_zero() {
+                            match tokio::time::timeout(deps.idle_timeout, body.frame()).await {
+                                Ok(f) => f,
+                                Err(_) => {
+                                    stream_ok = false;
+                                    break;
+                                }
+                            }
+                        } else {
+                            body.frame().await
+                        };
+
+                        match next_frame {
+                            Some(Ok(frame)) => {
+                                if let Some(data) = frame.data_ref() {
+                                    if data.is_empty() {
+                                        continue;
+                                    }
+                                    let write_res = if use_chunked {
+                                        write_chunk_with_idle(&mut client, data, deps.idle_timeout)
+                                            .await
+                                    } else {
+                                        write_all_with_idle(&mut client, data, deps.idle_timeout)
+                                            .await
+                                    };
+                                    if write_res.is_err() {
+                                        stream_ok = false;
+                                        break;
+                                    }
+                                    received_bytes =
+                                        received_bytes.saturating_add(data.len() as u64);
+                                }
+                            }
+                            Some(Err(_)) => {
+                                stream_ok = false;
+                                break;
+                            }
+                            None => break,
+                        }
+                    }
+                    if use_chunked && stream_ok {
+                        let _ =
+                            write_all_with_idle(&mut client, b"0\r\n\r\n", deps.idle_timeout).await;
+                    }
+                }
+                let _ = flush_with_idle(&mut client, deps.idle_timeout).await;
+                let _ = client.shutdown().await;
+            }
+            deps.pool.record_traffic(&lease, sent_bytes, received_bytes);
+            log_session_finished(
+                "http-forward",
+                &lease,
+                pol,
+                sent_bytes,
+                received_bytes,
+                started.elapsed(),
+            );
         }
         Err(e) => {
-            deps.pool.note_dial_failure(&lease, &e);
-            let _ = write_http_error(
-                &mut client,
-                502,
-                "Bad Gateway",
-                "upstream HTTP request failed",
-                false,
-            )
-            .await;
+            // Post-dial HTTP/TLS failures happen after the tunnel/exit dial
+            // already succeeded; do not blame the shared entry tunnel or slot.
+            tracing::debug!(
+                slot = %lease.slot.id,
+                error_kind = ?e.kind(),
+                "upstream HTTP request failed"
+            );
+            let (code, body) = if e.kind() == io::ErrorKind::TimedOut {
+                (504, "upstream gateway timeout")
+            } else {
+                (502, "upstream HTTP request failed")
+            };
+            let _ = write_http_error(&mut client, code, reason_phrase(code), body, false).await;
         }
     }
     lease.release();
 }
 
-async fn execute_http1_forward<S>(
+async fn send_http1_forward<S>(
     stream: S,
     req: Request<Full<bytes::Bytes>>,
-) -> io::Result<(hyper::StatusCode, Vec<(String, String)>, Vec<u8>)>
+    idle_timeout: Duration,
+) -> io::Result<hyper::Response<hyper::body::Incoming>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
-    let io = TokioIo::new(stream);
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-        .await
-        .map_err(|e| io::Error::other(format!("upstream http1 handshake: {e}")))?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let resp = sender
-        .send_request(req)
-        .await
-        .map_err(|e| io::Error::other(format!("upstream http1 send: {e}")))?;
-    let status = resp.status();
-    let headers: Vec<(String, String)> = resp
-        .headers()
-        .iter()
-        .filter_map(|(k, v)| {
-            v.to_str()
-                .ok()
-                .map(|vs| (k.as_str().to_string(), vs.to_string()))
-        })
-        .collect();
-    let collected = resp
-        .into_body()
-        .collect()
-        .await
-        .map_err(|e| io::Error::other(format!("upstream http1 body: {e}")))?;
-    Ok((status, headers, collected.to_bytes().to_vec()))
+    let fut = async move {
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(|e| io::Error::other(format!("upstream http1 handshake: {e}")))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender
+            .send_request(req)
+            .await
+            .map_err(|e| io::Error::other(format!("upstream http1 send: {e}")))
+    };
+    if !idle_timeout.is_zero() {
+        tokio::time::timeout(idle_timeout, fut).await.map_err(|_| {
+            io::Error::new(io::ErrorKind::TimedOut, "upstream http1 response timeout")
+        })?
+    } else {
+        fut.await
+    }
 }
 
-async fn read_request_head(
-    reader: &mut BufReader<TcpStream>,
-) -> Result<Option<ParsedRequestHead>, String> {
-    let mut line = String::new();
-    let n = reader
-        .read_line(&mut line)
+async fn write_all_with_idle(
+    stream: &mut TcpStream,
+    data: &[u8],
+    idle: Duration,
+) -> io::Result<()> {
+    if !idle.is_zero() {
+        tokio::time::timeout(idle, stream.write_all(data))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "client write timed out"))?
+    } else {
+        stream.write_all(data).await
+    }
+}
+
+async fn write_chunk_with_idle(
+    stream: &mut TcpStream,
+    data: &[u8],
+    idle: Duration,
+) -> io::Result<()> {
+    let header = format!("{:x}\r\n", data.len());
+    let fut = async {
+        stream.write_all(header.as_bytes()).await?;
+        stream.write_all(data).await?;
+        stream.write_all(b"\r\n").await
+    };
+    if !idle.is_zero() {
+        tokio::time::timeout(idle, fut)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "client write timed out"))?
+    } else {
+        fut.await
+    }
+}
+
+async fn flush_with_idle(stream: &mut TcpStream, idle: Duration) -> io::Result<()> {
+    if !idle.is_zero() {
+        tokio::time::timeout(idle, stream.flush())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "client flush timed out"))?
+    } else {
+        stream.flush().await
+    }
+}
+
+enum LineReadError {
+    Io,
+    TooLong,
+    InvalidUtf8,
+    UnexpectedEof,
+}
+
+async fn read_bounded_line<R>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, LineReadError>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let n = (&mut *reader)
+        .take(limit)
+        .read_until(b'\n', &mut buf)
         .await
-        .map_err(|_| "failed reading request line".to_string())?;
+        .map_err(|_| LineReadError::Io)?;
     if n == 0 {
         return Ok(None);
     }
-    if line.len() > MAX_HEADER_LINE_BYTES {
-        return Err("request line too long".into());
+    if buf.len() > max_bytes {
+        return Err(LineReadError::TooLong);
     }
+    if !buf.ends_with(b"\n") {
+        return Err(LineReadError::UnexpectedEof);
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| LineReadError::InvalidUtf8)
+}
+
+async fn read_request_head<R>(reader: &mut R) -> Result<Option<ParsedRequestHead>, String>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let line = match read_bounded_line(reader, MAX_HEADER_LINE_BYTES).await {
+        Ok(Some(l)) => l,
+        Ok(None) => return Ok(None),
+        Err(LineReadError::TooLong) => return Err("request line too long".into()),
+        Err(LineReadError::InvalidUtf8) => return Err("invalid UTF-8 in request line".into()),
+        Err(LineReadError::UnexpectedEof) => return Err("unexpected EOF in request line".into()),
+        Err(LineReadError::Io) => return Err("failed reading request line".into()),
+    };
     let (method, target, version) = {
         let trimmed = line.trim_end_matches(['\r', '\n']);
         let mut parts = trimmed.split_whitespace();
-        let (Some(m), Some(t), Some(v)) = (parts.next(), parts.next(), parts.next()) else {
+        let (Some(m), Some(t), Some(v), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
             return Err("malformed HTTP request line".into());
         };
         (m.to_string(), t.to_string(), v.to_string())
@@ -461,17 +785,15 @@ async fn read_request_head(
 
     let mut headers = Vec::new();
     for _ in 0..MAX_HEADERS {
-        line.clear();
-        let m = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|_| "failed reading headers".to_string())?;
-        if m == 0 {
-            return Err("unexpected EOF in headers".into());
-        }
-        if line.len() > MAX_HEADER_LINE_BYTES {
-            return Err("header line too long".into());
-        }
+        let line = match read_bounded_line(reader, MAX_HEADER_LINE_BYTES).await {
+            Ok(Some(l)) => l,
+            Ok(None) | Err(LineReadError::UnexpectedEof) => {
+                return Err("unexpected EOF in headers".into());
+            }
+            Err(LineReadError::TooLong) => return Err("header line too long".into()),
+            Err(LineReadError::InvalidUtf8) => return Err("invalid UTF-8 in headers".into()),
+            Err(LineReadError::Io) => return Err("failed reading headers".into()),
+        };
         let hline = line.trim_end_matches(['\r', '\n']);
         if hline.is_empty() {
             return Ok(Some(ParsedRequestHead {
@@ -481,9 +803,16 @@ async fn read_request_head(
                 headers,
             }));
         }
-        if let Some((k, v)) = hline.split_once(':') {
-            headers.push((k.trim().to_string(), v.trim().to_string()));
+        let Some((raw_k, raw_v)) = hline.split_once(':') else {
+            return Err("malformed HTTP header".into());
+        };
+        if raw_k.is_empty()
+            || !raw_k.is_ascii()
+            || hyper::header::HeaderName::from_bytes(raw_k.as_bytes()).is_err()
+        {
+            return Err("invalid HTTP header name".into());
         }
+        headers.push((raw_k.to_string(), raw_v.trim().to_string()));
     }
     Err("too many headers".into())
 }
@@ -499,6 +828,36 @@ fn parse_basic_auth(header: &str) -> Option<(String, String)> {
     Some((user.to_string(), pass.to_string()))
 }
 
+fn connection_nominated_headers(headers: &[(String, String)]) -> HashSet<String> {
+    let mut nominated = HashSet::new();
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("connection") {
+            for tok in v.split(',') {
+                let tok = tok.trim();
+                if !tok.is_empty() {
+                    nominated.insert(tok.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    nominated
+}
+
+fn connection_nominated_from_map(headers: &hyper::HeaderMap) -> HashSet<String> {
+    let mut nominated = HashSet::new();
+    for val in headers.get_all(hyper::header::CONNECTION) {
+        if let Ok(s) = val.to_str() {
+            for tok in s.split(',') {
+                let tok = tok.trim();
+                if !tok.is_empty() {
+                    nominated.insert(tok.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    nominated
+}
+
 fn is_hop_by_hop(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
@@ -508,6 +867,7 @@ fn is_hop_by_hop(name: &str) -> bool {
             | "proxy-authorization"
             | "proxy-connection"
             | "te"
+            | "trailer"
             | "trailers"
             | "transfer-encoding"
             | "upgrade"
@@ -515,7 +875,9 @@ fn is_hop_by_hop(name: &str) -> bool {
 }
 
 fn is_egress_header(name: &str) -> bool {
-    name.len() >= 9 && name[..9].eq_ignore_ascii_case("x-egress-")
+    name.as_bytes()
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"x-egress-"))
 }
 
 fn append_safe_header(out: &mut String, name: &str, value: &str) {
@@ -551,10 +913,68 @@ fn reason_phrase(code: u16) -> &'static str {
         400 => "Bad Request",
         403 => "Forbidden",
         407 => "Proxy Authentication Required",
+        408 => "Request Timeout",
+        409 => "Conflict",
         413 => "Payload Too Large",
+        501 => "Not Implemented",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
         _ => "Error",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_egress_header_handles_multibyte_utf8_without_panicking() {
+        // 5 * 2 bytes = 10 bytes; byte offset 9 falls mid-character.
+        assert!(!is_egress_header("ééééé"));
+        assert!(!is_egress_header("가나다라마"));
+        assert!(!is_egress_header("x-egress"));
+        assert!(is_egress_header("X-Egress-Slot"));
+        assert!(is_egress_header("x-egress-ip"));
+    }
+
+    #[test]
+    fn parses_connection_nominated_hop_by_hop_tokens() {
+        let headers = vec![
+            (
+                "Connection".into(),
+                "keep-alive, X-Custom-Hop,  X-Foo".into(),
+            ),
+            ("CONNECTION".into(), "X-Bar".into()),
+            ("Host".into(), "example.com".into()),
+        ];
+        let nominated = connection_nominated_headers(&headers);
+        assert!(nominated.contains("keep-alive"));
+        assert!(nominated.contains("x-custom-hop"));
+        assert!(nominated.contains("x-foo"));
+        assert!(nominated.contains("x-bar"));
+        assert!(!nominated.contains("host"));
+    }
+
+    #[tokio::test]
+    async fn read_request_head_rejects_oversized_line_and_non_ascii_header_name() {
+        let huge = format!(
+            "GET http://example.com/{} HTTP/1.1\r\n\r\n",
+            "a".repeat(MAX_HEADER_LINE_BYTES + 100)
+        );
+        let mut cursor = BufReader::new(io::Cursor::new(huge.into_bytes()));
+        let err = read_request_head(&mut cursor)
+            .await
+            .err()
+            .expect("oversized line should fail");
+        assert!(err.contains("too long"), "unexpected error: {err}");
+
+        let non_ascii = b"GET http://example.com/ HTTP/1.1\r\n\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9: val\r\n\r\n";
+        let mut cursor = BufReader::new(io::Cursor::new(non_ascii.to_vec()));
+        let err = read_request_head(&mut cursor)
+            .await
+            .err()
+            .expect("non-ASCII header should fail");
+        assert!(err.contains("header name"), "unexpected error: {err}");
     }
 }

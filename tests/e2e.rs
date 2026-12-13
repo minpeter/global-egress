@@ -118,7 +118,8 @@ fn build_test_pool(mock_origin: SocketAddr) -> Pool {
 #[tokio::test]
 async fn socks5_http_connect_forward_and_control_api_e2e() {
     // 1. Spawn a mock origin server that handles both raw echo (when payload starts with "ECHO:")
-    //    and HTTP/1.1 requests (reflecting received headers and injecting a forbidden X-Egress-Evil header).
+    //    and HTTP/1.1 requests (reading full headers until \r\n\r\n with timeout, reflecting
+    //    received headers, and injecting forbidden X-Egress-* and Connection-nominated hop headers).
     let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin_addr = origin_listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -127,37 +128,77 @@ async fn socks5_http_connect_forward_and_control_api_e2e() {
                 break;
             };
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 4096];
-                let Ok(n) = s.read(&mut buf).await else {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                let mut req_buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 4096];
+
+                let Ok(Ok(n)) = tokio::time::timeout_at(deadline, s.read(&mut tmp)).await else {
                     return;
                 };
                 if n == 0 {
                     return;
                 }
-                if buf[..n].starts_with(b"ECHO:") {
-                    let _ = s.write_all(&buf[..n]).await;
+                req_buf.extend_from_slice(&tmp[..n]);
+
+                if req_buf.starts_with(b"ECHO:") {
+                    while let Ok(Ok(m)) = tokio::time::timeout_at(deadline, s.read(&mut tmp)).await
+                    {
+                        if m == 0 {
+                            break;
+                        }
+                        req_buf.extend_from_slice(&tmp[..m]);
+                        if req_buf.len() >= 64 * 1024 {
+                            break;
+                        }
+                    }
+                    let _ = s.write_all(&req_buf).await;
                     let _ = s.shutdown().await;
-                } else {
-                    let req_text = String::from_utf8_lossy(&buf[..n]);
-                    let has_origin_auth = req_text
-                        .to_ascii_lowercase()
-                        .contains("authorization: bearer origin-secret");
-                    let leaked_proxy_auth = req_text
-                        .to_ascii_lowercase()
-                        .contains("proxy-authorization:");
-                    let leaked_client_egress =
-                        req_text.to_ascii_lowercase().contains("x-egress-spoof:");
-                    let body = format!(
-                        "auth_ok={has_origin_auth};proxy_leaked={leaked_proxy_auth};egress_leaked={leaked_client_egress}"
-                    );
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Egress-Evil: injected\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
+                    return;
+                }
+
+                // Read HTTP request headers until \r\n\r\n (bounded by deadline and size).
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") && req_buf.len() < 64 * 1024 {
+                    match tokio::time::timeout_at(deadline, s.read(&mut tmp)).await {
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                        Ok(Ok(m)) => req_buf.extend_from_slice(&tmp[..m]),
+                    }
+                }
+
+                let req_text = String::from_utf8_lossy(&req_buf);
+                let req_lower = req_text.to_ascii_lowercase();
+                if req_text.starts_with("GET /chunked ") {
+                    let resp = concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Type: text/plain\r\n",
+                        "Transfer-Encoding: chunked\r\n",
+                        "Connection: X-Origin-Hop\r\n",
+                        "X-Origin-Hop: origin-secret-hop\r\n",
+                        "X-Egress-Evil: injected\r\n",
+                        "\r\n",
+                        "8\r\nchunk-1-\r\n",
+                        "7\r\nchunk-2\r\n",
+                        "0\r\n\r\n"
                     );
                     let _ = s.write_all(resp.as_bytes()).await;
                     let _ = s.shutdown().await;
+                    return;
                 }
+
+                let has_origin_auth = req_lower.contains("authorization: bearer origin-secret");
+                let leaked_proxy_auth = req_lower.contains("proxy-authorization:");
+                let leaked_client_egress = req_lower.contains("x-egress-spoof:");
+                let leaked_client_hop =
+                    req_lower.contains("x-client-hop:") || req_lower.contains("x-second-hop:");
+                let body = format!(
+                    "auth_ok={has_origin_auth};proxy_leaked={leaked_proxy_auth};egress_leaked={leaked_client_egress};hop_leaked={leaked_client_hop}"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Egress-Evil: injected\r\nConnection: X-Origin-Hop, keep-alive\r\nX-Origin-Hop: origin-secret-hop\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.shutdown().await;
             });
         }
     });
@@ -280,22 +321,154 @@ async fn socks5_http_connect_forward_and_control_api_e2e() {
         assert_eq!(body, b"ECHO:hello-connect");
     }
 
-    // 4. Test Plain HTTP forward proxy E2E: preserves Authorization, strips Proxy-Authorization & X-Egress-* both ways!
+    // 4. Test Plain HTTP forward proxy E2E: preserves Authorization, strips Proxy-Authorization,
+    //    X-Egress-*, and Connection-nominated hop-by-hop headers in BOTH directions!
     {
         let mut client = TcpStream::connect(http_addr).await.unwrap();
         let cred = STANDARD.encode("cc=us:proxy-secret");
         let req = format!(
-            "GET http://origin.example/hello HTTP/1.1\r\nHost: origin.example\r\nProxy-Authorization: Basic {cred}\r\nAuthorization: Bearer origin-secret\r\nX-Egress-Spoof: bad\r\n\r\n"
+            "GET http://origin.example/hello HTTP/1.1\r\n\
+             Host: origin.example\r\n\
+             Proxy-Authorization: Basic {cred}\r\n\
+             Authorization: Bearer origin-secret\r\n\
+             X-Egress-Spoof: bad\r\n\
+             Connection: X-Client-Hop, X-Second-Hop\r\n\
+             X-Client-Hop: client-secret-hop\r\n\
+             X-Second-Hop: second-secret-hop\r\n\r\n"
         );
         client.write_all(req.as_bytes()).await.unwrap();
         let mut raw = Vec::new();
         client.read_to_end(&mut raw).await.unwrap();
         let text = String::from_utf8(raw).unwrap();
-        assert!(text.starts_with("HTTP/1.1 200 OK"));
-        assert!(text.contains("auth_ok=true;proxy_leaked=false;egress_leaked=false"));
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {text}"
+        );
+        assert!(
+            text.contains("auth_ok=true;proxy_leaked=false;egress_leaked=false;hop_leaked=false"),
+            "unexpected body: {text}"
+        );
         assert!(
             !text.to_ascii_lowercase().contains("x-egress-evil"),
             "origin X-Egress-* header must be stripped: {text}"
+        );
+        assert!(
+            !text.to_ascii_lowercase().contains("x-origin-hop"),
+            "origin Connection-nominated hop header must be stripped: {text}"
+        );
+    }
+
+    // 4b. Test chunked upstream response streaming (Transfer-Encoding: chunked without Content-Length)
+    {
+        let mut client = TcpStream::connect(http_addr).await.unwrap();
+        let cred = STANDARD.encode("cc=us:proxy-secret");
+        let req = format!(
+            "GET http://origin.example/chunked HTTP/1.1\r\n\
+             Host: origin.example\r\n\
+             Proxy-Authorization: Basic {cred}\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8(raw).unwrap();
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {text}"
+        );
+        assert!(
+            text.to_ascii_lowercase()
+                .contains("transfer-encoding: chunked"),
+            "chunked upstream response should stream chunked: {text}"
+        );
+        assert!(text.contains("chunk-1-"), "missing first chunk: {text}");
+        assert!(text.contains("chunk-2"), "missing second chunk: {text}");
+        assert!(
+            text.ends_with("0\r\n\r\n"),
+            "missing final chunk terminator: {text}"
+        );
+        assert!(!text.to_ascii_lowercase().contains("x-egress-evil"));
+        assert!(!text.to_ascii_lowercase().contains("x-origin-hop"));
+    }
+
+    // 4c. Regression: non-ASCII header name returns 400 cleanly (no UTF-8 slice panic)
+    {
+        let mut client = TcpStream::connect(http_addr).await.unwrap();
+        let cred = STANDARD.encode("cc=us:proxy-secret");
+        let mut req = Vec::new();
+        req.extend_from_slice(b"GET http://origin.example/hello HTTP/1.1\r\n");
+        req.extend_from_slice(b"Host: origin.example\r\n");
+        req.extend_from_slice(format!("Proxy-Authorization: Basic {cred}\r\n").as_bytes());
+        // 5 x 2-byte UTF-8 chars (10 bytes total; byte 9 is mid-char).
+        req.extend_from_slice("ééééé: boom\r\n\r\n".as_bytes());
+        client.write_all(&req).await.unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            text.starts_with("HTTP/1.1 400 "),
+            "expected 400 for non-ASCII header name, got: {text}"
+        );
+    }
+
+    // 4d. Regression: chunked forward request body returns 501 Not Implemented
+    {
+        let mut client = TcpStream::connect(http_addr).await.unwrap();
+        let cred = STANDARD.encode("cc=us:proxy-secret");
+        let req = format!(
+            "POST http://origin.example/upload HTTP/1.1\r\n\
+             Host: origin.example\r\n\
+             Proxy-Authorization: Basic {cred}\r\n\
+             Transfer-Encoding: chunked\r\n\r\n\
+             5\r\nhello\r\n0\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        let _ = client.read_to_end(&mut raw).await;
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            text.starts_with("HTTP/1.1 501 "),
+            "expected 501 for chunked request body, got: {text}"
+        );
+    }
+
+    // 4e. Regression: require_policy rejects empty policy with 407 Proxy Authentication Required,
+    //     and NoCandidate maps to 409 Conflict.
+    {
+        let mut client = TcpStream::connect(http_addr).await.unwrap();
+        let cred = STANDARD.encode(":proxy-secret");
+        let req = format!(
+            "GET http://origin.example/hello HTTP/1.1\r\n\
+             Host: origin.example\r\n\
+             Proxy-Authorization: Basic {cred}\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            text.starts_with("HTTP/1.1 407 "),
+            "expected 407 when require_policy rejects empty policy, got: {text}"
+        );
+        assert!(
+            text.to_ascii_lowercase().contains("proxy-authenticate:"),
+            "407 response must include Proxy-Authenticate header: {text}"
+        );
+    }
+    {
+        let mut client = TcpStream::connect(http_addr).await.unwrap();
+        let cred = STANDARD.encode("provider=mullvad;cc=zz:proxy-secret");
+        let req = format!(
+            "CONNECT echo.example:443 HTTP/1.1\r\n\
+             Host: echo.example:443\r\n\
+             Proxy-Authorization: Basic {cred}\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            text.starts_with("HTTP/1.1 409 "),
+            "expected 409 Conflict for NoCandidate, got: {text}"
         );
     }
 
@@ -377,6 +550,54 @@ async fn socks5_http_connect_forward_and_control_api_e2e() {
         .await
         .unwrap();
     assert_eq!(rot["rotated"], true);
+
+    // Regression: POST /v1/sessions/rotate (overlapping prefix/suffix) returns 400 cleanly (no panic)
+    let bad_rotate = http_client
+        .post(format!("{base}/v1/sessions/rotate"))
+        .bearer_auth("ctrl-token-123")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_rotate.status(), 400);
+
+    // Regression: oversized POST /v1/report (>64 KiB) returns 413 Payload Too Large (both fixed and chunked)
+    let oversized_body = vec![b'a'; 70 * 1024];
+    let oversized = http_client
+        .post(format!("{base}/v1/report"))
+        .bearer_auth("ctrl-token-123")
+        .body(oversized_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oversized.status(), 413);
+
+    {
+        let mut raw_ctrl = TcpStream::connect(ctrl_addr).await.unwrap();
+        let chunk = "a".repeat(36 * 1024);
+        let req = format!(
+            "POST /v1/report HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer ctrl-token-123\r\n\
+             Transfer-Encoding: chunked\r\n\
+             Connection: close\r\n\r\n\
+             {:x}\r\n{}\r\n\
+             {:x}\r\n{}\r\n\
+             0\r\n\r\n",
+            chunk.len(),
+            chunk,
+            chunk.len(),
+            chunk
+        );
+        // Server may close immediately upon hitting the 64 KiB limit before reading the final bytes.
+        let _ = raw_ctrl.write_all(req.as_bytes()).await;
+        let mut resp = Vec::new();
+        let _ = raw_ctrl.read_to_end(&mut resp).await;
+        let text = String::from_utf8_lossy(&resp);
+        assert!(
+            text.starts_with("HTTP/1.1 413 "),
+            "expected 413 for oversized chunked /v1/report, got: {text}"
+        );
+    }
 
     let _ = shutdown_tx.send(true);
     pool.close().await;

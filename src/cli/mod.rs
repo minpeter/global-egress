@@ -211,21 +211,20 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
 async fn cmd_relays(args: &[String]) -> Result<(), String> {
     let f = Flags::parse(args, &["refresh", "list"])?;
     let url = f.get_or("url", mullvad::DEFAULT_URL);
-    let cache = f.get("cache").map(Path::new);
+    let cache = f.get("cache").unwrap_or("");
     let country = f.get("country").unwrap_or("").to_ascii_lowercase();
-
-    let list = if !f.flag("refresh")
-        && let Some(cpath) = cache
-        && cpath.exists()
-    {
-        mullvad::load_file(cpath).map_err(|e| e.to_string())?
+    let max_age = if f.flag("refresh") {
+        Duration::ZERO
     } else {
-        let fetched = mullvad::fetch(url).await.map_err(|e| e.to_string())?;
-        if let Some(cpath) = cache {
-            fetched.save(cpath).map_err(|e| e.to_string())?;
+        match f.get("max-age") {
+            Some(s) => parse_go_duration(s).map_err(|e| e.to_string())?,
+            None => Duration::from_secs(24 * 3600),
         }
-        fetched
     };
+
+    let (list, fetched) = mullvad::load_or_fetch(url, cache, max_age)
+        .await
+        .map_err(|e| e.to_string())?;
 
     let usable: Vec<_> = list
         .usable()
@@ -233,10 +232,11 @@ async fn cmd_relays(args: &[String]) -> Result<(), String> {
         .filter(|r| country.is_empty() || r.country.eq_ignore_ascii_case(&country))
         .collect();
     println!(
-        "mullvad relays: {} total, {} usable (filtered={})",
+        "mullvad relays: {} total, {} usable (filtered={}, source={})",
         list.relays.len(),
         list.usable().len(),
-        usable.len()
+        usable.len(),
+        if fetched { "network" } else { "cache" }
     );
     if f.flag("list") {
         for r in &usable {
@@ -474,18 +474,42 @@ async fn cmd_probe(args: &[String]) -> Result<(), String> {
         Some(s) => parse_go_duration(s).map_err(|e| e.to_string())?,
         None => Duration::from_secs(8),
     };
+    let interval = match f.get("interval") {
+        Some(s) => parse_go_duration(s).map_err(|e| e.to_string())?,
+        None => Duration::ZERO,
+    };
+
+    let mut _tmp_tor_dir: Option<tempfile::TempDir> = None;
 
     let (specs, entry_slots) = match mode.as_str() {
         "tor" => {
-            let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+            if f.get("tor-state-dir").is_none() || f.get("tor-cache-dir").is_none() {
+                _tmp_tor_dir = Some(tempfile::tempdir().map_err(|e| e.to_string())?);
+            }
             let state_dir = f
                 .get("tor-state-dir")
                 .map(str::to_string)
-                .unwrap_or_else(|| tmp.path().join("state").to_string_lossy().into_owned());
+                .unwrap_or_else(|| {
+                    _tmp_tor_dir
+                        .as_ref()
+                        .unwrap()
+                        .path()
+                        .join("state")
+                        .to_string_lossy()
+                        .into_owned()
+                });
             let cache_dir = f
                 .get("tor-cache-dir")
                 .map(str::to_string)
-                .unwrap_or_else(|| tmp.path().join("cache").to_string_lossy().into_owned());
+                .unwrap_or_else(|| {
+                    _tmp_tor_dir
+                        .as_ref()
+                        .unwrap()
+                        .path()
+                        .join("cache")
+                        .to_string_lossy()
+                        .into_owned()
+                });
             let sessions = limit.max(1);
             let backend = Arc::new(TorBackend::new(
                 "tor".into(),
@@ -497,7 +521,6 @@ async fn cmd_probe(args: &[String]) -> Result<(), String> {
                     bootstrap_timeout: Duration::from_secs(90),
                 },
             ));
-            let _ = tmp.keep();
             (specs_from_tor("tor", backend), Vec::new())
         }
         "wireguard" => {
@@ -512,12 +535,20 @@ async fn cmd_probe(args: &[String]) -> Result<(), String> {
                 .get("catalog")
                 .ok_or("probe requires -catalog <dir|zip>")?;
             let bundle = catalog::load(Path::new(cat)).map_err(|e| e.to_string())?;
-            let list = mullvad::fetch(mullvad::DEFAULT_URL)
-                .await
-                .map_err(|e| e.to_string())?;
+            let relay_url = f.get_or("relay-url", mullvad::DEFAULT_URL);
+            let relay_cache = f.get("relay-cache").unwrap_or("");
+            let (list, _fetched) =
+                mullvad::load_or_fetch(relay_url, relay_cache, Duration::from_secs(24 * 3600))
+                    .await
+                    .map_err(|e| e.to_string())?;
             let entry_names: Vec<String> = f
                 .get("entries")
-                .map(|s| s.split(',').map(|x| x.trim().to_string()).collect())
+                .map(|s| {
+                    s.split(',')
+                        .map(|x| x.trim().to_string())
+                        .filter(|x| !x.is_empty())
+                        .collect()
+                })
                 .unwrap_or_default();
             let entry_slots =
                 entries::resolve_active_entries(&bundle, &entry_names, 4, Some(&list))?;
@@ -567,8 +598,18 @@ async fn cmd_probe(args: &[String]) -> Result<(), String> {
 
     let sem = Arc::new(Semaphore::new(concurrency));
     let mut handles = Vec::with_capacity(targets.len());
-    for sid in targets {
+    let mut next_start = Instant::now();
+    for (idx, sid) in targets.into_iter().enumerate() {
         let permit = sem.clone().acquire_owned().await.unwrap();
+        if idx > 0 && !interval.is_zero() {
+            let now = Instant::now();
+            if next_start > now {
+                tokio::time::sleep(next_start - now).await;
+            }
+        }
+        if !interval.is_zero() {
+            next_start = Instant::now() + interval;
+        }
         let pool = pool.clone();
         handles.push(tokio::spawn(async move {
             let _permit = permit;
@@ -666,14 +707,18 @@ async fn cmd_serve(args: &[String]) -> Result<(), String> {
         failure_threshold: 3,
         failure_cooldown: cfg.pool.failure_backoff,
         session_ttl: cfg.pool.session_ttl,
+        max_session_ttl: cfg.pool.max_session_ttl,
         max_sessions: cfg.pool.max_sessions,
         batch_ttl: cfg.pool.batch_ttl,
+        max_batch_ttl: cfg.pool.max_batch_ttl,
         max_batches: cfg.pool.max_unique_batches,
         default_report_cooldown: cfg.pool.cooldown,
         max_report_cooldown: cfg.pool.max_session_ttl.max(cfg.pool.cooldown),
+        preferred_ttl: cfg.pool.preferred_ttl,
         max_preferred_per_target: cfg.pool.preferred_max,
         ip_check_url: cfg.pool.ip_check_url.clone(),
         ip_check_timeout: cfg.pool.ip_check_timeout,
+        ip_refresh_interval: cfg.pool.ip_refresh_interval,
         max_conns_per_exit: cfg.pool.max_conns_per_exit,
         max_concurrent_conns: cfg.pool.max_concurrent_conns,
         new_tunnel_budget: cfg.pool.new_tunnels_per_window,
@@ -782,8 +827,8 @@ async fn cmd_serve(args: &[String]) -> Result<(), String> {
         ticker.tick().await;
         loop {
             tokio::select! {
-                _ = maint_rx.changed() => {
-                    if *maint_rx.borrow() {
+                res = maint_rx.changed() => {
+                    if res.is_err() || *maint_rx.borrow() {
                         break;
                     }
                 }
@@ -806,8 +851,8 @@ async fn cmd_serve(args: &[String]) -> Result<(), String> {
             ticker.tick().await;
             loop {
                 tokio::select! {
-                    _ = rrx.changed() => {
-                        if *rrx.borrow() {
+                    res = rrx.changed() => {
+                        if res.is_err() || *rrx.borrow() {
                             break;
                         }
                     }
@@ -947,17 +992,17 @@ async fn load_mullvad_provider(
     }
 
     let cache_path = cfg.relay_cache_path(&mcfg.relays);
-    let list = if !cache_path.is_empty() && Path::new(&cache_path).exists() {
-        mullvad::load_file(Path::new(&cache_path)).map_err(|e| e.to_string())?
-    } else {
-        let fetched = mullvad::fetch(&mcfg.relays.url)
+    let (list, fetched) =
+        mullvad::load_or_fetch(&mcfg.relays.url, &cache_path, mcfg.relays.refresh)
             .await
             .map_err(|e| e.to_string())?;
-        if !cache_path.is_empty() {
-            let _ = fetched.save(&cache_path);
-        }
-        fetched
-    };
+    tracing::info!(
+        provider = %prov.id,
+        relays = list.relays.len(),
+        usable = list.usable().len(),
+        fetched,
+        "loaded Mullvad relay list"
+    );
 
     let exits: Vec<ExitSpec> = list
         .usable()

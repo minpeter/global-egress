@@ -494,7 +494,7 @@ measurements behind the design.
 
 ## Requirements
 
-- Rust 1.95 or newer (pinned in `rust-toolchain.toml`, Edition 2024)
+- Rust 1.95 or newer (minimum supported version `rust-version = "1.95"` in `Cargo.toml`, Edition 2024; `rust-toolchain.toml` tracks `stable`)
 - Linux for deployment; also compiles on macOS (arm64)
 - Optional: a Mullvad or NordVPN WireGuard bundle, external SOCKS5 proxy, or zero
   credentials at all with `type = "tor"`

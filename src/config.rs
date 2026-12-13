@@ -483,7 +483,7 @@ impl Config {
 
         let mut cfg = Config {
             mode: input.mode,
-            providers: normalize_providers(input.providers, base_dir)?,
+            providers: normalize_providers(input.mode, input.providers, base_dir)?,
             listen: input.listen,
             access: input.access,
             pool: input.pool,
@@ -675,6 +675,7 @@ impl Config {
 }
 
 fn normalize_providers(
+    mode: Mode,
     raw: Vec<RawProvider>,
     base_dir: &Path,
 ) -> Result<Vec<Provider>, ConfigError> {
@@ -710,20 +711,32 @@ fn normalize_providers(
                     ));
                 }
                 let mut catalog = entry.catalog.ok_or_else(|| {
-                    ConfigError(
-                        "config: Mullvad provider needs catalog, relays, and entries".into(),
-                    )
+                    if mode == Mode::Wireguard {
+                        ConfigError("config: Mullvad provider needs catalog".into())
+                    } else {
+                        ConfigError(
+                            "config: Mullvad provider needs catalog, relays, and entries".into(),
+                        )
+                    }
                 })?;
-                let relays = entry.relays.ok_or_else(|| {
-                    ConfigError(
-                        "config: Mullvad provider needs catalog, relays, and entries".into(),
+                let (relays, entries) = if mode == Mode::Wireguard {
+                    (
+                        entry.relays.unwrap_or_default(),
+                        entry.entries.unwrap_or_default(),
                     )
-                })?;
-                let entries = entry.entries.ok_or_else(|| {
-                    ConfigError(
-                        "config: Mullvad provider needs catalog, relays, and entries".into(),
-                    )
-                })?;
+                } else {
+                    let relays = entry.relays.ok_or_else(|| {
+                        ConfigError(
+                            "config: Mullvad provider needs catalog, relays, and entries".into(),
+                        )
+                    })?;
+                    let entries = entry.entries.ok_or_else(|| {
+                        ConfigError(
+                            "config: Mullvad provider needs catalog, relays, and entries".into(),
+                        )
+                    })?;
+                    (relays, entries)
+                };
                 if !catalog.path.is_empty() {
                     catalog.path = resolve_path(base_dir, &catalog.path);
                 }
@@ -822,8 +835,11 @@ fn parse_socks5_provider(raw: RawSocks5Config) -> Result<Socks5ProviderConfig, C
     {
         return Err(ConfigError("config: socks5 provider url is invalid".into()));
     }
-    let username = parsed.username().to_string();
-    let password = parsed.password().unwrap_or("").to_string();
+    let username = percent_decode(parsed.username())?;
+    let password = match parsed.password() {
+        Some(p) => percent_decode(p)?,
+        None => String::new(),
+    };
     if username.is_empty() || password.is_empty() {
         return Err(ConfigError(
             "config: socks5 provider url needs username and password".into(),
@@ -832,6 +848,11 @@ fn parse_socks5_provider(raw: RawSocks5Config) -> Result<Socks5ProviderConfig, C
     let port = parsed
         .port()
         .ok_or_else(|| ConfigError("config: socks5 provider url needs a host and port".into()))?;
+    if port == 0 {
+        return Err(ConfigError(
+            "config: socks5 provider url port must be non-zero".into(),
+        ));
+    }
     let host = parsed.host_str().unwrap();
     let host_port = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
@@ -864,6 +885,43 @@ fn parse_socks5_provider(raw: RawSocks5Config) -> Result<Socks5ProviderConfig, C
         city,
         sessions: raw.sessions,
     })
+}
+
+fn percent_decode(input: &str) -> Result<String, ConfigError> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(ConfigError(
+                    "config: socks5 provider url has invalid percent-encoding".into(),
+                ));
+            }
+            let hi = hex_nibble(bytes[i + 1]).ok_or_else(|| {
+                ConfigError("config: socks5 provider url has invalid percent-encoding".into())
+            })?;
+            let lo = hex_nibble(bytes[i + 2]).ok_or_else(|| {
+                ConfigError("config: socks5 provider url has invalid percent-encoding".into())
+            })?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| ConfigError("config: socks5 provider credentials must be valid UTF-8".into()))
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn resolve_path(base_dir: &Path, path: &str) -> String {
@@ -1044,5 +1102,75 @@ type = "tor"
 enabled = true
 "#;
         assert!(Config::parse_str(toml, Path::new("/tmp")).is_err());
+    }
+
+    #[test]
+    fn percent_decodes_socks5_credentials_and_rejects_port_zero() {
+        let toml = r#"
+[[providers]]
+id = "upstream"
+type = "socks5"
+enabled = true
+[providers.socks5]
+url = "socks5h://user+tag%40example.com:p%3As%2Fw%25d%201@proxy.example.com:1080"
+country = "us"
+sessions = 2
+"#;
+        let cfg = Config::parse_str(toml, Path::new("/tmp")).unwrap();
+        let s5 = cfg.providers[0].socks5.as_ref().unwrap();
+        assert_eq!(s5.username, "user+tag@example.com");
+        assert_eq!(s5.password, "p:s/w%d 1");
+        assert_eq!(s5.host_port, "proxy.example.com:1080");
+
+        let bad_port = r#"
+[[providers]]
+id = "upstream"
+type = "socks5"
+enabled = true
+[providers.socks5]
+url = "socks5://user:pass@proxy.example.com:0"
+"#;
+        assert!(Config::parse_str(bad_port, Path::new("/tmp")).is_err());
+
+        let bad_escape = r#"
+[[providers]]
+id = "upstream"
+type = "socks5"
+enabled = true
+[providers.socks5]
+url = "socks5://user%ZZ:pass@proxy.example.com:1080"
+"#;
+        assert!(Config::parse_str(bad_escape, Path::new("/tmp")).is_err());
+    }
+
+    #[test]
+    fn wireguard_mode_mullvad_allows_omitting_relays_and_entries() {
+        let wg_toml = r#"
+mode = "wireguard"
+[[providers]]
+id = "mullvad"
+type = "mullvad"
+enabled = true
+[providers.catalog]
+path = "/tmp/wg"
+"#;
+        let cfg = Config::parse_str(wg_toml, Path::new("/tmp")).unwrap();
+        assert_eq!(cfg.mode, Mode::Wireguard);
+        assert_eq!(cfg.providers.len(), 1);
+        assert_eq!(cfg.providers[0].provider_type, ProviderType::Mullvad);
+        let m = cfg.providers[0].mullvad.as_ref().unwrap();
+        assert_eq!(m.catalog.path, "/tmp/wg");
+
+        // In relay-socks mode, relays and entries remain required.
+        let rs_toml = r#"
+mode = "relay-socks"
+[[providers]]
+id = "mullvad"
+type = "mullvad"
+enabled = true
+[providers.catalog]
+path = "/tmp/wg"
+"#;
+        assert!(Config::parse_str(rs_toml, Path::new("/tmp")).is_err());
     }
 }

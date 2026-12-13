@@ -77,7 +77,17 @@ async function writeCargoVersion(cwd: string, version: string): Promise<void> {
     }
   } catch {
     // Fallback if Cargo.lock is absent.
-    await x("cargo", ["update", "--workspace", "--offline"], { nodeOptions: { cwd } });
+    const result = await x("cargo", ["update", "--workspace", "--offline"], {
+      nodeOptions: { cwd },
+    });
+    if (result.exitCode !== 0) {
+      const output = [result.stderr.trim(), result.stdout.trim()]
+        .filter(Boolean)
+        .join("\n");
+      throw new Error(
+        `scripts/tegami-cargo-root: cargo update --workspace --offline failed (exit ${result.exitCode ?? "unknown"})${output ? `:\n${output}` : ""}`,
+      );
+    }
   }
 }
 

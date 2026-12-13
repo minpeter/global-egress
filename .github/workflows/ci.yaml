@@ -28,6 +28,8 @@ jobs:
       - name: clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
+  # Cross-arch release targets (linux-amd64/arm64 musl and darwin-arm64) are
+  # compiled natively on their respective runners in .github/workflows/release.yaml.
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -39,3 +41,16 @@ jobs:
         run: cargo test --locked
       - name: build release binary
         run: cargo build --release --locked
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
