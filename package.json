@@ -9,8 +9,8 @@
     "tegami": "node scripts/tegami.mts"
   },
   "devDependencies": {
-    "semver": "^7.8.5",
-    "tegami": "^1.3.3",
-    "tinyexec": "^1.2.4"
+    "semver": "^7.8.6",
+    "tegami": "^1.5.0",
+    "tinyexec": "^1.5.1"
   }
 }

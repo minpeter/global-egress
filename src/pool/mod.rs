@@ -29,7 +29,7 @@ use crate::tor::TorBackend;
 use crate::wgtunnel::Tunnel;
 use chrono::{DateTime, Utc};
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
@@ -601,7 +601,7 @@ impl Pool {
 
         let rng = match opts.rng_seed {
             Some(seed) => StdRng::seed_from_u64(seed),
-            None => StdRng::from_entropy(),
+            None => rand::make_rng(),
         };
 
         let entry_states = entries.into_iter().map(EntryState::new).collect();
@@ -797,7 +797,7 @@ impl Pool {
                 st.slots[&pref_sid].spec.kind == Kind::WireGuard && !st.slots[&pref_sid].is_open();
             if !needs_wg || self.ensure_open_slot_capacity_locked(&mut st, now).is_ok() {
                 let pick_idx = if pol.countries.len() > 1 {
-                    Some(st.rng.gen_range(0..pol.countries.len()))
+                    Some(st.rng.random_range(0..pol.countries.len()))
                 } else {
                     None
                 };
@@ -901,16 +901,16 @@ impl Pool {
         // Prefer ready (already-open WG, RelaySocks, DirectSocks, Tor) slots over
         // opening a cold WireGuard tunnel unless no ready candidate exists.
         let chosen_sid = if !ready_candidates.is_empty() {
-            let idx = st.rng.gen_range(0..ready_candidates.len());
+            let idx = st.rng.random_range(0..ready_candidates.len());
             ready_candidates.swap_remove(idx)
         } else {
             self.ensure_open_slot_capacity_locked(&mut st, now)?;
-            let idx = st.rng.gen_range(0..cold_candidates.len());
+            let idx = st.rng.random_range(0..cold_candidates.len());
             cold_candidates.swap_remove(idx)
         };
 
         let pick_idx = if pol.countries.len() > 1 {
-            Some(st.rng.gen_range(0..pol.countries.len()))
+            Some(st.rng.random_range(0..pol.countries.len()))
         } else {
             None
         };
@@ -1531,9 +1531,9 @@ impl Pool {
             candidates.sort_by_key(|&(_, score)| score);
             if candidates.len() > 1
                 && self.inner.opts.entry_explore_rate > 0.0
-                && st.rng.gen_range(0.0..1.0) < self.inner.opts.entry_explore_rate
+                && st.rng.random_range(0.0..1.0) < self.inner.opts.entry_explore_rate
             {
-                let swap_idx = st.rng.gen_range(1..candidates.len());
+                let swap_idx = st.rng.random_range(1..candidates.len());
                 candidates.swap(0, swap_idx);
             }
             candidates
