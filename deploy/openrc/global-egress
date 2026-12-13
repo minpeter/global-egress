@@ -1,6 +1,6 @@
 #!/sbin/openrc-run
 name="global-egress"
-description="Internal rotating egress proxy (Mullvad relay SOCKS over userspace WireGuard)"
+description="Internal rotating egress proxy (WireGuard, Mullvad relay SOCKS, and embedded Tor)"
 
 command="/usr/local/bin/global-egress"
 command_args="serve -config /opt/global-egress/config.toml"

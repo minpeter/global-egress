@@ -14,12 +14,12 @@ key**. Treat the catalog directory and any bundle archive as key material:
 - the repository ignores `*.zip`, `*.conf` and `.secrets/`
 - `global-egress import` writes configs with mode `0600` into a `0700` directory
 - the shipped systemd unit uses `StateDirectoryMode=0700`
-- logs record slot names, entry names and destinations, never key material
+- logs record slot names, providers, and redacted policy metadata — never key material, client IPs, or destinations
 
 ## Threat model
 
-`global-egress` is meant for a trusted internal network. It is **not** hardened for
-exposure to the internet, and it is **not** an anonymity tool.
+`global-egress` is meant for a trusted internal network and is **not** hardened for
+exposure to the public internet.
 
 - Bind the listeners to an internal address and set `access.allowed_clients`.
   An empty allow list means every host that can reach the port may use it.
@@ -29,11 +29,11 @@ exposure to the internet, and it is **not** an anonymity tool.
   `access.control_token` if anything other than your own tooling can reach it.
 - Destinations in private, loopback, link-local, CGNAT and multicast ranges are
   refused by default, so the proxy is not a route into the network hosting it. In
-  `relay-socks` mode the destination is resolved at the exit relay, so a *name*
-  that resolves into private space cannot be caught locally; literal private
-  addresses are still refused.
-- The VPN provider sees every tunnel, and the service logs which exit served which
-  destination.
+  `relay-socks` and `tor` modes the destination is resolved at the exit relay, so
+  a *name* that resolves into private space cannot be caught locally; literal
+  private addresses are still refused.
+- Upstream VPN or Tor exits observe outbound connections; operational proxy logs
+  record slot/provider metadata without raw client or destination addresses.
 
 ## Provider rate limits
 

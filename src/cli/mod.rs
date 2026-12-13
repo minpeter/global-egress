@@ -1,6 +1,6 @@
 //! CLI subcommands (`import`, `inspect`, `relays`, `nordvpn`, `tor`, `probe`,
-//! `serve`, `healthcheck`, `version`) accepting both Go-style single-dash
-//! (`-config`) and double-dash (`--config`) flags.
+//! `serve`, `healthcheck`, `version`) accepting both single-dash (`-config`)
+//! and double-dash (`--config`) flags.
 
 pub mod entries;
 pub mod nordvpn_catalog;
@@ -33,10 +33,7 @@ use tokio::sync::{Semaphore, watch};
 
 pub const VERSION: &str = match option_env!("GLOBAL_EGRESS_VERSION") {
     Some(v) => v,
-    None => concat!(
-        env!("CARGO_PKG_VERSION"),
-        " (rust-v2: gotatun+smoltcp+arti-client)"
-    ),
+    None => env!("CARGO_PKG_VERSION"),
 };
 
 /// Entry point dispatched from `src/main.rs`.
@@ -86,12 +83,12 @@ Commands:
   probe        Discover public IPs across catalog/relay/Tor slots and write inventory JSON
   serve        Start SOCKS5, HTTP, and Control API listeners from a TOML config
   healthcheck  Probe the control server /healthz endpoint (for Docker/systemd)
-  version      Print version and runtime stack info"
+  version      Print version information"
     );
 }
 
 // ---------------------------------------------------------------------------
-// Minimal single-dash & double-dash flag parser (Go `flag` compatible)
+// Minimal single-dash & double-dash flag parser
 // ---------------------------------------------------------------------------
 
 struct Flags {
@@ -313,7 +310,7 @@ async fn cmd_nordvpn(args: &[String]) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// tor — Embedded pure-Rust Arti Tor consensus inspection & live probe
+// tor — Embedded Arti Tor consensus inspection & live probe
 // ---------------------------------------------------------------------------
 
 async fn cmd_tor(args: &[String]) -> Result<(), String> {

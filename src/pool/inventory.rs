@@ -1,6 +1,6 @@
-//! Public-IP probing over arbitrary dialers (`hyper` + `rustls`), inventory v2
-//! JSON persistence, and public snapshot view types for `/v1/stats`, `/v1/slots`,
-//! `/v1/providers`, and `probe`.
+//! Public-IP probing over arbitrary dialers (`hyper` + `rustls`), inventory
+//! JSON persistence (schema v2), and public snapshot view types for `/v1/stats`,
+//! `/v1/slots`, `/v1/providers`, and `probe`.
 
 use crate::config::ProviderCapabilities;
 use crate::pool::spec::Dialer;
@@ -125,7 +125,7 @@ pub struct ProbeResult {
     pub error: String,
 }
 
-/// On-disk inventory JSON v2 schema (wire-compatible with Go v1).
+/// On-disk inventory JSON schema (version 2).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct InventoryFile {
     pub version: u32,

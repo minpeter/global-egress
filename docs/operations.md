@@ -122,6 +122,12 @@ of a document: `slots`, `slots_with_known_ip` and `unique_public_ips` in
 `/v1/stats`, and the address list in `/v1/ips`. Slot count and measured IP count
 are separate fields on purpose, and `uniq=` only ever draws on the measured ones.
 
+While running, `serve` proactively refreshes missing or stale static-slot exit IPs
+in the background whenever `pool.ip_refresh_interval` is non-zero (default `6h`,
+re-probing slots once they reach half the refresh interval and persisting
+`inventory.json` atomically), so `uniq=` and `not=` stay continuously eligible
+without manual `probe` cron jobs.
+
 ## Watching it
 
 `/v1/stats` and `/v1/entries` are the two views worth knowing:
@@ -150,7 +156,7 @@ A dashboard covering all of it ships in [`deploy/grafana`](../deploy/grafana).
 
 - **Empty proxy password silently disables the policy.** See the README table. The
   `X-Egress-Policy` response header exposes it for plain HTTP and on the CONNECT
-  response, but not inside an HTTPS response, so `access.require_policy: true` is the
+  response, but not inside an HTTPS response, so `access.require_policy = true` is the
   safeguard that actually covers every client.
 - **`Text file busy`** when updating the binary in place. Copy alongside and `mv`.
 - **Bulk probing in `wireguard` mode gets the device key blocked**, for hours, across

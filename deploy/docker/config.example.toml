@@ -42,7 +42,7 @@ auto = 2
 # city = "us-nyc"
 # sessions = 10
 
-# Embedded zero-credential Tor provider (pure-Rust arti-client, no tor sidecar).
+# Embedded zero-credential Tor provider (arti-client, no tor sidecar).
 # [[providers]]
 # id = "tor"
 # type = "tor"

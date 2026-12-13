@@ -1,4 +1,4 @@
-//! `global-egress` Rust v2 — single-binary rotating egress proxy combining
+//! `global-egress` — single-binary rotating egress proxy combining
 //! userspace WireGuard (`gotatun` + `smoltcp`), Mullvad, NordVPN, external
 //! SOCKS5, and embedded Tor (`arti-client`).
 

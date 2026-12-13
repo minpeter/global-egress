@@ -1,11 +1,11 @@
-# global-egress (Rust v2)
+# global-egress
 
 [![ci](https://github.com/minpeter/global-egress/actions/workflows/ci.yaml/badge.svg)](https://github.com/minpeter/global-egress/actions/workflows/ci.yaml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**Maximize your egress IP pool from a single Rust binary.** Combine Mullvad
+**Maximize your egress IP pool from a single binary.** Combine Mullvad
 (`relay-socks` / WireGuard), NordVPN or any WireGuard catalog (`gotatun` +
-`smoltcp`), external authenticated SOCKS5 gateways, and **embedded pure-Rust Tor
+`smoltcp`), external authenticated SOCKS5 gateways, and **embedded Tor
 (`arti-client`)** behind one unified internal SOCKS5 + HTTP proxy and Control API.
 
 Clients pick a provider, country, city, sticky session, unique-IP batch, or
@@ -19,7 +19,7 @@ internal client
       │  socks5://egress.example.internal:1080
       │  http://egress.example.internal:3128
       ▼
-global-egress (single Rust binary: gotatun + smoltcp + arti-client)
+global-egress (gotatun + smoltcp + arti-client)
       │  slot selection (provider / country / city / session / unique / cooldown)
       │
       ├─ Mullvad relay-socks  ─→ entry WG tunnels → SOCKS5 on ~530 relays
@@ -44,7 +44,7 @@ Each `[[providers]]` entry declares its capabilities (exposed live at `GET /v1/p
 | `mullvad` (`relay-socks`) | `gotatun`+`smoltcp` entry → relay SOCKS5 | yes | yes | yes | yes | no | no |
 | `wireguard` (NordVPN / generic) | `gotatun`+`smoltcp` per-slot WG | yes | yes | yes | yes | no | no |
 | `socks5` (external) | Direct RFC 1929 SOCKS5 | if configured | if configured | yes | `sessions > 0` | `sessions == 0` | no |
-| `tor` (embedded Arti) | In-process `arti-client` 0.49 (`rustls` + bundled GeoIP) | yes (per-stream!) | no | yes | `sessions > 0` | `sessions == 0` | **yes** |
+| `tor` (embedded Arti) | In-process `arti-client` (`rustls` + bundled GeoIP) | yes (per-stream!) | no | yes | `sessions > 0` | `sessions == 0` | **yes** |
 
 Quick zero-credential Tor inspection & live probe (no config file or external `tor` daemon required):
 
@@ -64,20 +64,18 @@ Being honest about Mullvad vs generic WireGuard coupling:
 | Needs | a SOCKS5 proxy on every relay, reachable inside the tunnel, plus Mullvad's relay list API | nothing but the config bundle |
 | Exit addresses | one per relay (~530) | one per tunnel |
 
-**NordVPN** ships as a second provider package, `internal/nordvpn`. It feeds
+**NordVPN** ships as a second provider module, `src/nordvpn.rs`. It feeds
 `wireguard` mode: `global-egress nordvpn` turns their server list into an ordinary
 catalog, and every other subcommand treats it like any other bundle.
 
 NordVPN does run SOCKS5 proxies, but they are not the Mullvad arrangement and do
 not give `relay-socks` mode anything to work with. They are a separate pool rather
 than one proxy per relay: the API lists 68 endpoints in three countries, one exit
-address each. All 68 accept TCP on port 1080 and complete SOCKS5 method
-negotiation, so they are running; what they then demand is RFC 1929
-username/password, where Mullvad's proxies resolve only inside a tunnel and take no
-credentials at all. `internal/socksdial` offers only the no-auth method today.
+address each. Unlike Mullvad's tunnel-internal relays (which resolve only inside a
+tunnel and take no credentials), NordVPN's SOCKS5 endpoints require per-account
+RFC 1929 credentials and rate-limit aggressively per source address.
 
-They also rate-limit a source address hard enough that rotation is the thing they
-punish. Measured against the full list: a first sweep authenticated on 8 endpoints,
+Measured against the full list: a first sweep authenticated on 8 endpoints,
 a repeat from the same address got 1, then 0, and 90 seconds of idling did not
 restore it - while an endpoint that had just failed authenticated immediately from
 a different network. Sixty-eight exits in three countries, gated that way, is a
@@ -106,15 +104,16 @@ then swaps the snapshot with rollback, so another provider's files are never
 deleted and a failed refresh leaves the previous catalog intact. Point
 `catalog.path` at `/var/lib/global-egress/nordvpn-wireguard` when serving it.
 
-The Mullvad-specific parts are confined to one package, `internal/mullvad`: the
+The Mullvad-specific parts are confined to one module, `src/mullvad.rs`: the
 relay list endpoint, its JSON schema, and the fact that each relay answers SOCKS5
 on port 1080 from inside a tunnel. Everything else — tunnels, slot selection,
 sessions, unique-IP batches, cooldowns, both proxy protocols — is provider
 agnostic and works from any wg-quick style config.
 
-Supporting a second provider means writing a sibling of `internal/mullvad` that
-produces `pool.ExitSpec` values; the pool itself imports no provider package. If
-your provider has no relay proxies, `mode: wireguard` already works today.
+Supporting another provider means writing a sibling of `src/mullvad.rs` (such as
+`src/nordvpn.rs` or `src/tor/mod.rs`) that produces `pool::spec::ExitSpec` values;
+the pool itself imports no provider module. If your provider has no relay proxies,
+`mode = "wireguard"` already works today.
 
 Two smaller conventions lean on Mullvad and degrade gracefully elsewhere: country
 and city labels are parsed from file names like `us-lax-wg-001.conf`, and the
@@ -267,7 +266,7 @@ Two things help catch the mistake anyway:
   successful `CONNECT` response. It is *not* copied into plain HTTP origin
   responses or the encrypted HTTPS response, so the transport must inspect the
   proxy handshake when it needs this diagnostic.
-- **`access.require_policy: true`** refuses directiveless requests outright, which is
+- **`access.require_policy = true`** refuses directiveless requests outright, which is
   the safeguard that works regardless of protocol:
 
   ```text
@@ -412,15 +411,16 @@ Bound to an internal address, optionally protected by a bearer token.
 **Userspace tunnels.** Every configuration in a provider bundle claims the same
 tunnel address and a default route, so several of them cannot coexist in one
 network namespace without policy routing tricks. Each tunnel instead pairs a
-pure-Rust [`gotatun`](https://github.com/mullvad/mullvadvpn-app) WireGuard Noise
+[`gotatun`](https://github.com/mullvad/mullvadvpn-app) WireGuard Noise
 state machine with its own [`smoltcp`](https://github.com/smoltcp-rs/smoltcp)
 TCP/IP + DNS stack inside the process, sidestepping route conflicts completely
 with zero privileges and no kernel TUN device.
 
-**Embedded Tor (`arti-client`).** Adding `type = "tor"` runs Tor's official Rust
-client (`arti-client` with `rustls`, `static-sqlite`, and bundled `tor-geoip-db`)
-directly in-process — zero sidecars, zero credentials, per-stream `exit_country()`
-support (`provider=tor;cc=de`), and isolated sticky circuits (`sess=` / `sessions > 0`).
+**Embedded Tor (`arti-client`).** Adding `type = "tor"` runs
+[`arti-client`](https://gitlab.torproject.org/tpo/core/arti) (`rustls`,
+`static-sqlite`, and bundled `tor-geoip-db`) directly in-process — zero sidecars,
+zero credentials, per-stream `exit_country()` support (`provider=tor;cc=de`), and
+isolated sticky circuits (`sess=` / `sessions > 0`).
 
 **Entries are chosen per exit, and the choice is learned.** Every request pays the
 trip to its entry tunnel, so the entry matters as much as the exit. A coarse
@@ -530,7 +530,7 @@ passes that bearer through a mode-0600 temporary curl config, so the token never
 appears in process arguments, logs, or Prometheus output. Leave the variable
 empty for a tokenless control API.
 
-The shipped dashboard (**UID `global-egress`**, 12 panels) covers entry tunnel state,
+The shipped dashboard (**UID `global-egress`**, 23 panels) covers entry tunnel state,
 request and failure rates, exit inventory coverage, sticky sessions and unique
 batches, guest CPU/memory/throughput, and collector-versus-scrape freshness. Its
 datasource and scrape job are dashboard variables rather than baked-in values, so it
@@ -585,8 +585,9 @@ npm ci && npm run tegami
 | `global-egress-linux-amd64` / `linux-arm64` / `darwin-arm64` (+ `.sha256`) | GitHub Release assets |
 | `ghcr.io/minpeter/global-egress:X.Y.Z` (also `:vX.Y.Z`, `:latest`) | GHCR (after binaries succeed) |
 
-`workflow_dispatch` on the release workflow only pushes an `edge` image so packaging
-can be smoke-tested without minting a version. Do not push version tags by hand.
+`workflow_dispatch` on the release workflow pushes an `edge` image by default (or
+builds/publishes the multi-arch image for an existing release tag when `tag` is
+provided) without minting a new version. Do not push version tags by hand.
 
 ### Docker / Compose
 
@@ -637,6 +638,8 @@ cp global-egress /usr/local/bin/global-egress.new
 mv /usr/local/bin/global-egress.new /usr/local/bin/global-egress
 rc-service global-egress restart
 ```
+
+### systemd
 
 ```sh
 # Create the unprivileged account the unit runs as.

@@ -1,5 +1,5 @@
 [Unit]
-Description=global-egress rotating WireGuard egress proxy
+Description=global-egress rotating egress proxy
 Documentation=https://github.com/minpeter/global-egress
 After=network-online.target
 Wants=network-online.target

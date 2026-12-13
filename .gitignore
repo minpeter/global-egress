@@ -8,6 +8,7 @@
 *.local.toml
 config.toml
 deploy/docker/proxy-password
+deploy/docker/control-token
 *.local.yaml
 
 # Build output

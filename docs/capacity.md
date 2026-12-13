@@ -1,9 +1,9 @@
 # Capacity
 
 Every number here comes from a specific run: a date, one provider bundle, one
-mode, one host. Unless a line says otherwise, it was measured on 2026-07-28 with
-a 532-slot Mullvad bundle (device "Fast Pike"), Go 1.26, Linux, one
-`global-egress` process.
+mode, one host. Unless a line says otherwise, the baseline 2026-07-28 rows were
+measured on a 532-slot Mullvad bundle (device "Fast Pike", Linux, one
+`global-egress` process).
 
 Nothing in this file is a constant the code reads, and none of it describes your
 bundle. Slot count is what the catalogue contains; measured IP count is what a
@@ -24,6 +24,7 @@ day.
 | 2026-07-28 | `relay-socks` | 532 slots, "Fast Pike" | sweep at concurrency 10, plus a retry of the failures at 4 | 524 / 532 | 524 | 0 |
 | 2026-07-28 | `relay-socks` | 532 slots, "Fast Pike" | in-place inventory recorded in [operations.md](operations.md) | 529 / 532 | 529 | 0 |
 | 2026-07-28 | `wireguard` | 532 slots, "Fast Pike" | unpaced sweep at concurrency 8, key blocked part-way | 456 / 532 | 456 | 0 |
+| 2026-12-13 | `relay-socks` + `tor` | 513 Mullvad slots + embedded Tor (`v0.2.1`) | automatic background refresh (`concurrency 4`, 3 entries open) | 509 / 513 | 509 | 0 |
 
 What holds across all three: **one measured address per reachable exit, zero
 sharing.** What does not hold: the total. Quote a total only with the row it came
@@ -109,12 +110,16 @@ is therefore the knob that decides the footprint.
 
 ## Other per-tunnel resources
 
-With 30 tunnels open the process used:
+On `v0.2.1` (`gotatun` + `smoltcp` + embedded `arti-client`), a live `relay-socks`
++ `tor` deployment with 3 open entry tunnels sits around:
 
-- 50 OS threads (Go runtime plus netstack workers, grows sub-linearly)
-- 159 file descriptors, i.e. roughly one UDP socket per tunnel plus listeners
+- **24–42 MiB RSS** (container / Alpine LXC, including embedded Tor client state)
+- **2–25 OS threads** (proportional to CPU cores / Tokio worker pool)
+- **~20–35 file descriptors** at steady state (3 entry UDP sockets + listeners + Tor guard streams)
 
-Set `LimitNOFILE` generously; the shipped systemd unit uses 65535.
+For large `wireguard`-mode deployments, expect roughly one UDP socket per open
+tunnel plus listeners and active client connections. Set `LimitNOFILE` generously;
+the shipped systemd unit and Compose file use 65535.
 
 ## Tunnel setup time
 
@@ -244,7 +249,7 @@ A container with **1 vCPU and 1.5–2 GiB RAM** can hold the entire 532-slot
 catalog open. There is no need for one container per exit, nor for network
 namespaces: the limiting factor is memory per open tunnel, and it is small.
 
-Start with `max_active: 25`, watch RSS and the `open_tunnels` gauge in
+Start with `max_active = 25`, watch RSS and the `open_tunnels` gauge in
 `/v1/stats`, then raise it. Keep in mind:
 
 - Throughput is userspace, so a single tunnel is slower than kernel WireGuard.
