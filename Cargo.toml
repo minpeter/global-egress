@@ -48,7 +48,7 @@ tor-rtcompat = { version = "0.49", default-features = false, features = ["tokio"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
 url = "2"
-webpki-roots = "0.26"
+webpki-roots = "1.0"
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 
 [profile.release]
