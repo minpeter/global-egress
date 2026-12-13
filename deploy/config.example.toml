@@ -55,3 +55,22 @@ auto = 2
 # country = "us"
 # city = "us-nyc"
 # sessions = 10
+
+# Add a generic WireGuard catalog provider (e.g. NordVPN via `global-egress nordvpn`).
+# [[providers]]
+# id = "nordvpn"
+# type = "wireguard"
+# enabled = true
+# [providers.catalog]
+# path = "/var/lib/global-egress/nordvpn-wireguard"
+
+# Add an embedded zero-credential Tor provider (pure-Rust arti-client, no tor daemon).
+# sessions = 0 rotates exits per connection; N > 0 creates N sticky isolated circuits.
+# Per-stream exit country selection (`provider=tor;cc=de`) works via bundled GeoIP.
+# [[providers]]
+# id = "tor"
+# type = "tor"
+# enabled = true
+# [providers.tor]
+# sessions = 0
+# bootstrap_timeout = "90s"

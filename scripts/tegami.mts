@@ -1,17 +1,13 @@
-// Release manager for global-egress (et.rs pattern).
+// Release manager for global-egress (Rust v2).
 //
-// Tegami: changelogs, semver, vX.Y.Z tags, GitHub Release notes.
-// CI after a tag: static binaries + multi-arch GHCR (.github/workflows/release.yaml).
-//
-// Why not tegami/plugins/go? Modern `go mod edit -json` emits null for empty
-// require/replace; stock discovery fails. scripts/tegami-go-root.mts covers the
-// single-module tag contract until upstream accepts null fields.
+// Tegami: changelogs, semver, Cargo.toml version bumps, vX.Y.Z tags, GitHub Release notes.
+// CI after a tag: release binaries + multi-arch GHCR (.github/workflows/release.yaml).
 
 import { tegami } from "tegami";
 import { runCli } from "tegami/cli";
 import { github } from "tegami/plugins/github";
 
-import { rootGoModule } from "./tegami-go-root.mts";
+import { rootCargoPackage } from "./tegami-cargo-root.mts";
 
 const repo =
   process.env.GITHUB_REPOSITORY ?? "minpeter/global-egress";
@@ -19,7 +15,7 @@ const repo =
 const paper = tegami({
   ignore: ["global-egress-release-tools"],
   plugins: [
-    rootGoModule(),
+    rootCargoPackage(),
     ...github({
       repo,
       versionPr: {

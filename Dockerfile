@@ -1,36 +1,38 @@
 # syntax=docker/dockerfile:1
 
-# Multi-stage build: static binary into a distroless image.
-# Userspace WireGuard needs no /dev/net/tun, NET_ADMIN, or root.
+# Multi-stage Rust v2 build: single binary (gotatun + smoltcp + arti-client)
+# into a minimal distroless image. No /dev/net/tun, NET_ADMIN, tor sidecar, or root.
 
-ARG GO_VERSION=1.26.12
+ARG RUST_VERSION=1
 
-FROM golang:${GO_VERSION}-bookworm AS build
+FROM rust:${RUST_VERSION}-bookworm AS build
 WORKDIR /src
 
-COPY go.mod go.sum ./
-RUN go mod download
+# Build dependencies first for layer caching (omit rust-toolchain.toml so Docker
+# uses the preinstalled toolchain without downloading a second one).
+COPY Cargo.toml Cargo.lock ./
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    mkdir -p src && echo "fn main() {}" > src/main.rs && touch src/lib.rs && \
+    cargo build --release --locked && rm -rf src
 
-COPY . .
+COPY src ./src
 
 ARG VERSION=dev
-ARG TARGETOS=linux
-ARG TARGETARCH
+ENV GLOBAL_EGRESS_VERSION=${VERSION}
 
-RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-	go build -trimpath \
-	-ldflags "-X main.version=${VERSION} -s -w" \
-	-o /out/global-egress ./cmd/global-egress
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    touch src/main.rs src/lib.rs && \
+    cargo build --release --locked && \
+    install -D -m 0755 target/release/global-egress /out/global-egress
 
 # Empty state tree owned by distroless nonroot (uid 65532) so a named volume
-# seeded from the image is writable on first start.
+# seeded from the image is writable on first start (inventory, relay cache, arti Tor state).
 RUN mkdir -p /out/state && chown -R 65532:65532 /out/state
 
-# CA certs for Mullvad relay list and IP measurement; no shell, no package manager.
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/cc-debian12:nonroot
 
 LABEL org.opencontainers.image.title="global-egress" \
-	org.opencontainers.image.description="Rotating WireGuard egress proxy (SOCKS5 + HTTP)" \
+	org.opencontainers.image.description="Single-binary Rust rotating egress proxy (gotatun + smoltcp + arti-client)" \
 	org.opencontainers.image.source="https://github.com/minpeter/global-egress" \
 	org.opencontainers.image.licenses="MIT"
 

@@ -1,148 +1,82 @@
-# PROJECT KNOWLEDGE BASE
-
-**Generated:** 2026-08-03
-**Commit:** 9938daf
-**Branch:** main
+# PROJECT KNOWLEDGE BASE (Rust v2)
 
 ## OVERVIEW
 
-Single Go binary that turns a WireGuard provider bundle into an internal rotating
-egress proxy (SOCKS5 + HTTP + control API). Userspace tunnels via wireguard-go on
-gVisor netstack; no root, no `/dev/net/tun`, no host routing changes.
+Single Rust binary (`global-egress`, Edition 2024) combining userspace WireGuard
+(`gotatun` + `smoltcp`), Mullvad (`relay-socks` / WireGuard), NordVPN / generic
+WireGuard catalogs, external SOCKS5 proxies, and embedded pure-Rust Tor
+(`arti-client`) behind one unified SOCKS5 + HTTP proxy and HTTP Control API.
+No root, no `/dev/net/tun`, no `tor` sidecar, no host routing changes.
 
 ## STRUCTURE
 
+```text
+src/
+  main.rs                 # Tracing setup + CLI entrypoint
+  lib.rs                  # Public crate exports
+  cli/
+    mod.rs                # Subcommands (import, inspect, relays, nordvpn, tor, probe, serve, healthcheck, version)
+    entries.rs            # Active Mullvad entry resolution + regional spread auto-selection
+    nordvpn_catalog.rs    # Owned NordVPN catalog atomic snapshot writer (.global-egress-nordvpn)
+  pool/
+    mod.rs                # Core slot selection, sessions, uniq batches, cooldowns, preferred rings, reconciliation
+    spec.rs               # Provider-neutral Spec, Kind, Dialer trait, ProviderCapabilities builders
+    entry.rs              # Shared WireGuard entry tunnels (EWMA latency, 3-strike isolation)
+    inventory.rs          # HTTP/HTTPS public-IP probing + inventory JSON v2 persistence
+    metrics.rs            # Bounded-label Prometheus counters/histograms + text exposition
+  proxy/
+    mod.rs                # Shared ACL, auth, policy, netguard, dial retry, bidirectional idle relay
+    socks5.rs             # Async RFC 1928 / RFC 1929 SOCKS5 listener
+    http.rs               # Async HTTP CONNECT + plain HTTP/HTTPS forward proxy
+  control.rs              # Management API (/healthz, /v1/info, /v1/stats, /v1/metrics, /v1/providers, ...)
+  wgtunnel/
+    mod.rs                # Userspace WireGuard Tunnel handle + loopback 2-peer echo test
+    netstack.rs           # Event-driven gotatun + smoltcp TCP/IP + DNS reactor with graceful TCP linger
+    keys.rs               # Base64 32-byte key decoding with secret-free errors
+  tor/mod.rs              # Embedded arti-client 0.49 TorBackend (per-stream exit_country, isolated circuits, consensus)
+  policy.rs               # Username directive parser + round-trip Display + redacted log_string
+  netguard.rs             # 16-CIDR private/reserved destination denylist + port allowlist
+  georoute.rs             # Regional hop-cost prior matrix
+  socksdial.rs            # Async SOCKS5 client over arbitrary AsyncRead+AsyncWrite streams
+  catalog.rs              # .conf / .zip / directory loader + private 0700/0600 extraction
+  config.rs               # Strict TOML loader (deny_unknown_fields), secret files, ProviderCapabilities
+  mullvad.rs              # Mullvad relay list fetch/cache/filter
+  nordvpn.rs              # NordVPN server list fetch/cache/filter/slot synthesis
+tests/
+  e2e.rs                  # Full SOCKS5, HTTP CONNECT, HTTP forward, Control API, and config E2E tests
 ```
-cmd/global-egress/     # subcommands + all provider->pool wiring (see its AGENTS.md)
-internal/
-  pool/                # slot selection, tunnels, sessions, uniq batches (see its AGENTS.md)
-  proxy/               # SOCKS5 + HTTP listeners (see its AGENTS.md)
-  control/             # HTTP management API + Prometheus text at /v1/metrics
-  policy/              # parses directives out of the proxy username
-  catalog/             # .conf / .zip bundle -> []Slot
-  wgtunnel/            # one userspace WireGuard tunnel, exposed as a dialer
-  socksdial/           # minimal SOCKS5 client, chains through another dialer
-  netguard/            # destination denylist (private/loopback/CGNAT) + port allowlist
-  georoute/            # coarse entry<->exit geographic prior, only until measured
-  mullvad/             # provider: relay list + per-relay SOCKS proxy
-  nordvpn/             # provider: server list -> catalog.Slot
-  config/              # TOML load + validate
-deploy/                # systemd, OpenRC, Docker/Compose, collector, Grafana
-docs/                  # operations.md (observed behaviour), capacity.md (measurements)
-scripts/               # entry-bench.py, verify.py, tegami.mts (release manager)
-.tegami/               # pending Tegami changelog entries (version bumps)
-```
 
-## WHERE TO LOOK
+## INVARIANTS
 
-| Task | Location | Notes |
-|---|---|---|
-| Add a provider | new `internal/<provider>/` | Must produce `pool.ExitSpec` or `catalog.Slot`; the pool imports no provider package |
-| Change slot selection | `internal/pool/pool.go` `pick`/`eligibleLocked` | 1475 lines; the project's centre of gravity |
-| Add a client directive | `internal/policy/policy.go` | Parse + `String` round-trip + `LogString` redaction all move together |
-| Add a config field | `internal/config/config.go`, then `cmd/global-egress/serve.go` `poolOptionsFrom` | `wiring_test.go` fails if a limit does not reach the pool |
-| Add a control endpoint | `internal/control/control.go` | Bearer token + client ACL are enforced there |
-| Change proxy wire behaviour | `internal/proxy/{http,socks5}.go` | Shared logic lives in `proxy.go` |
-| Entry tunnel health/routing | `internal/pool/entry.go` | Failures blame the entry, not the exit |
+- **Reserve before dialing**: `Pool::pick` reserves lease counts, pending sessions,
+  unique-batch generation/IP slots, and open capacity under the mutex before
+  releasing the lock; failed dials roll back checking batch generation identity.
+- **Entry vs exit fault attribution**: `Pool::note_dial_failure` blames the entry
+  tunnel unless `SocksDialError::DestinationRefused` proves the entry worked.
+- **`X-Egress-*` header hygiene**: stripped from client requests AND origin
+  responses in both directions; written ONLY on successful HTTP `CONNECT` replies
+  after CR/LF/CTL validation (`valid_header_value`).
+- **`Proxy-Authorization` only**: never falls back to `Authorization` (which
+  belongs to the origin on plain HTTP forward).
+- **Operational log redaction**: never log client IPs, destinations, excluded
+  IPs (`pol.log_string()`), or secrets.
+- **Control API auth**: loopback bypasses CIDR ACL (so `healthcheck` works),
+  Bearer token applies on all routes when configured and on all mutation routes
+  from non-loopback peers.
+- **Per-provider capabilities**: declared via `ProviderCapabilities` and exposed
+  at `GET /v1/providers`. Embedded `tor` supports `country_filter` dynamically
+  per-stream via bundled `tor-geoip-db`, `sticky_session` via isolated `TorClient`
+  instances, and `zero_credential = true`.
 
-## CODE MAP
+## ANTI-PATTERNS
 
-Internal import graph, production code only (no cycles). `—` means the package
-imports nothing internal, not that nothing uses it.
-
-| Package | Internal imports | Imported by |
-|---|---|---|
-| `pool` | catalog, georoute, policy, socksdial, wgtunnel | cmd, control, proxy |
-| `proxy` | netguard, policy, pool | cmd |
-| `control` | pool | cmd |
-| `config` | netguard | cmd |
-| `nordvpn` | catalog | cmd |
-| `wgtunnel` | catalog | pool |
-| `catalog` | — | cmd, nordvpn, pool, wgtunnel |
-| `netguard` | — | cmd, config, proxy |
-| `policy` | — | pool, proxy |
-| `georoute` | — | cmd, pool |
-| `socksdial` | — | pool |
-| `mullvad` | — | cmd |
-
-`control` and `proxy` also import `catalog`, but only from their tests.
-
-Key entry points: `main.go` dispatches subcommands; `serve.go` `buildSlots` decides
-mode; `pool.Acquire` is the hot path; `proxy.Deps.connectUpstream` calls it.
-
-## CONVENTIONS
-
-- Two modes, and they are not symmetric. `relay-socks` (default) = few long-lived
-  entry tunnels + one exit per Mullvad relay proxy. `wireguard` = one tunnel per
-  slot, provider-neutral. Anything touching tunnels must handle both `Kind`s.
-- Provider coupling is confined to `internal/mullvad` and `internal/nordvpn`.
-  `cmd/global-egress/serve.go` `exitsFromRelays` is the only translation seam.
-- Methods needing `Pool.mu` held by the caller carry a `Locked` suffix
-  (`eligibleLocked`, `reserveBatchLocked`, ...). 18 of them; keep the suffix.
-- Operational logs and error strings carry **no** network detail: `redactedError`
-  renders `%T`, and provider paths use `fmt.Errorf("...failed (%T)", err)`.
-  Tests assert this (`TestOperationalLogsRedactNetworkDetails`,
-  `TestErrorsRedactEndpointAndSecrets`).
-- Errors are `package: what` sentence-case wrapped with `%w`; exported sentinels
-  (`pool.ErrBusy`, `ErrNoCandidate`, ...) are what the proxy maps to status codes.
-- Godoc on every exported symbol, including struct fields, explaining *why* the
-  knob exists. ~230 such comments; match that density.
-- City/country are parsed from slot file names (`us-lax-wg-001.conf`); a hyphen
-  inside a city name is written as `_` in the file name.
-- Tests reach no external service. The mechanisms are in-process fakes, `httptest`,
-  and loopback listeners (`net.Listen("tcp", "127.0.0.1:0")` in `socksdial`,
-  `proxy`, `mullvad`); anything that would dial a provider is arranged to fail
-  before it opens a socket. Async waits subscribe to a channel with a bounded
-  timeout (`awaitTestEvent`, `internal/pool/reservation_test.go`), not sleeps.
-
-## ANTI-PATTERNS (THIS PROJECT)
-
-- Do not thread provider conditionals through `internal/pool`. A second provider is
-  a sibling package producing the same value types.
-- Do not bump `gvisor.dev/gvisor`: `wireguard-go` pins it, and newer snapshots have
-  a `pkg/tcpip/stack` directory declaring two packages, so the build breaks. There
-  is a comment in `go.mod` saying so.
-- Do not run `go list -m -u all` (gvisor drags in containerd/k8s/gRPC). Use
-  `make outdated`.
-- Do not weaken the two guarantees: `sess=` returns the same exit, `uniq=` never
-  repeats a public IP in a batch. Both are enforced against *measured* addresses
-  with a freshness bound, never against relay names.
-- Do not bulk-probe a provider with one key unpaced. That trips the per-key
-  association limit and blocks the key for hours (`docs/capacity.md`).
-- Never commit a bundle, `.conf`, or key. `.gitignore` covers `.secrets/`, `*.zip`,
-  `*.conf`, `*.local.toml`, `.local-state/`.
-- Do not add a formatter or lint config: `.golangci.yaml` owns gofumpt, goimports
-  and the linter set, and CI runs the same pinned binary.
+- Do not bulk-probe a provider with one WireGuard key unpaced (`-interval` and low `-concurrency` are required; see `docs/capacity.md`).
 
 ## COMMANDS
 
 ```bash
-make check       # fmtcheck + vet + lint + test; run before pushing
-make build       # ./bin/global-egress
-make race        # go test -race ./...  (pool hands slots to concurrent requests)
-make run         # serve with config.local.toml
-make tools       # install pinned golangci-lint v2.12.2 into $(go env GOPATH)/bin
-make outdated    # only modules actually built against
+make check        # cargo fmt --check + cargo clippy -D warnings + cargo test
+make build        # debug binary at ./bin/global-egress
+make build-release
+make tor          # bootstrap embedded Arti and print live consensus stats
 ```
-
-CI jobs: `lint`, `modules` (tidy leaves no diff + `go mod verify`), `test` on Go
-1.26.x and stable including `-race`, `cross-build` (linux/amd64, linux/arm64,
-darwin/arm64), `vulncheck` (pinned govulncheck, never `@latest`).
-
-## NOTES
-
-- Go floor is **1.26.12** and both parts are forced: minor by `golang.org/x/net`
-  v0.60.0, patch by reachable stdlib vulnerabilities with no 1.25 backport.
-  `vulncheck` runs against the `go.mod` toolchain on purpose.
-- Directives ride in the proxy username, so a client must send a non-empty
-  password (`cc=jp:x`). Several clients silently drop credentials otherwise and the
-  request succeeds from an arbitrary exit. `access.require_policy` turns that into
-  a 407.
-- Two independent budgets: `pool.max_active` (tunnels *up*) and
-  `pool.new_tunnels_per_window` (tunnels *opened* per window). The second protects
-  the provider key, not latency.
-- Local dev config is `config.local.toml` (gitignored); `state_dir` is
-  `.local-state/`.
-- `internal/nordvpn` `List.Usable()` drops Dedicated-IP and non-standard-group
-  servers: an ordinary subscription cannot use them, so they would fill the pool
-  with slots that never come up.

@@ -2,14 +2,13 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, rust-v2]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# A new push to the same branch makes the previous run pointless.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -17,137 +16,45 @@ concurrency:
 jobs:
   lint:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          go-version-file: go.mod
-          cache: true
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: rustfmt check
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
 
-      # Runs the linters from .golangci.yaml, which includes govet, so there is no
-      # separate `go vet` step.
-      - uses: golangci/golangci-lint-action@v9
-        with:
-          version: v2.12.2
-
-      # Same binary and same config as the step above, so CI cannot disagree with
-      # what `make fmt` produces locally. gofumpt and goimports are configured as
-      # formatters in .golangci.yaml.
-      - name: formatting (gofumpt + goimports)
-        run: golangci-lint fmt --diff ./...
-
-  # Module bookkeeping is easy to forget in a pull request and annoying to discover
-  # later, so it gets its own fast job.
-  modules:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: go.mod and go.sum are tidy
-        run: |
-          go mod tidy
-          if ! git diff --quiet -- go.mod go.sum; then
-            echo "go mod tidy produced changes; commit them:"
-            git --no-pager diff -- go.mod go.sum
-            exit 1
-          fi
-
-      - name: dependencies match their checksums
-        run: go mod verify
-
+  # Cross-arch release targets (linux-amd64/arm64 musl and darwin-arm64) are
+  # compiled natively on their respective runners in .github/workflows/release.yaml.
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        # The oldest supported toolchain is the floor declared in go.mod: the minor
-        # version is set by golang.org/x/net and x/crypto, and the patch version by
-        # reachable standard-library vulnerabilities. "stable" catches regressions
-        # from new releases before they reach users.
-        go: ["1.26.12", "stable"]
-    name: test (go ${{ matrix.go }})
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo test
+        run: cargo test --locked
+      - name: build release binary
+        run: cargo build --release --locked
 
-      - uses: actions/setup-go@v7
-        with:
-          go-version: ${{ matrix.go }}
-          cache: true
-
-      - name: go version in use
-        run: go version
-
-      - name: build
-        run: go build ./...
-
-      - name: test
-        run: go test ./...
-
-      # The pool hands slots to concurrent requests and learns entry latency from
-      # them, so the race detector earns its keep here.
-      - name: test with race detector
-        run: go test -race ./...
-
-  # The release workflow cross-compiles; verify those targets on every change
-  # rather than discovering a broken build on tag day.
-  cross-build:
+  audit:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - goos: linux
-            goarch: amd64
-          - goos: linux
-            goarch: arm64
-          # Not a deployment target, but contributors develop on macOS and the
-          # userspace tunnel stack is portable, so keep it compiling.
-          - goos: darwin
-            goarch: arm64
-    name: build (${{ matrix.goos }}/${{ matrix.goarch }})
+    permissions:
+      contents: read
+      checks: write
     steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rustsec/audit-check@v2
         with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: build
-        env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-          CGO_ENABLED: "0"
-        run: go build ./...
-
-  vulncheck:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      # Deliberately uses the toolchain declared in go.mod rather than the latest
-      # release. The go directive is a promise about the oldest version users may
-      # build with, so it is the version that has to be free of reachable
-      # vulnerabilities. Checking only "stable" would hide exactly that.
-      #
-      # Pinned, not @latest: govulncheck's own go directive moves independently of
-      # ours, and an unpinned release that needs a newer Go than go.mod fails to
-      # install, which silently skips the scan. Bump it deliberately.
-      - name: govulncheck
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+          token: ${{ secrets.GITHUB_TOKEN }}
+          # Transitive arti-client 0.49.0 advisories with no upstream fix yet:
+          # - RUSTSEC-2023-0071: rsa 0.9.10 (patched >=0.10.0) via tor-llcrypto / ssh-key-fork-arti
+          # - RUSTSEC-2026-0387: crypto-bigint 0.5.5 (patched >=0.7.6) via elliptic-curve <- ssh-key-fork-arti
+          ignore: RUSTSEC-2023-0071, RUSTSEC-2026-0387

@@ -35,11 +35,11 @@ jobs:
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: npm
@@ -64,47 +64,59 @@ jobs:
             echo "No release tag on HEAD; skipping binary and image jobs."
           fi
 
-  # Static binaries for bare-metal / LXC. Each matrix leg attaches the binary and
-  # its .sha256 (no separate checksums job — that only duplicated failure modes).
+  # Static release binaries built natively on each architecture runner (musl on Linux for Alpine/glibc portability).
   binaries:
     needs: release
     if: needs.release.outputs.tag != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
         include:
-          - goos: linux
-            goarch: amd64
-          - goos: linux
-            goarch: arm64
-          - goos: darwin
-            goarch: arm64
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            artifact: global-egress-linux-amd64
+            cc: musl-gcc
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            artifact: global-egress-linux-arm64
+            cc: musl-gcc
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: global-egress-darwin-arm64
+            cc: ""
+    runs-on: ${{ matrix.os }}
     env:
       TAG: ${{ needs.release.outputs.tag }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
         with:
           ref: ${{ env.TAG }}
 
-      - uses: actions/setup-go@v7
+      - name: Install musl-tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          go-version-file: go.mod
-          cache: true
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: build
         env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-          CGO_ENABLED: "0"
+          GLOBAL_EGRESS_VERSION: ${{ env.TAG }}
+          CC_x86_64_unknown_linux_musl: ${{ matrix.cc }}
+          CC_aarch64_unknown_linux_musl: ${{ matrix.cc }}
         run: |
-          name="global-egress-${GOOS}-${GOARCH}"
+          cargo build --release --locked --target "${{ matrix.target }}"
           mkdir -p dist
-          go build -trimpath \
-            -ldflags "-X main.version=${TAG} -s -w" \
-            -o "dist/${name}" ./cmd/global-egress
-          (cd dist && sha256sum "${name}" > "${name}.sha256")
+          cp "target/${{ matrix.target }}/release/global-egress" "dist/${{ matrix.artifact }}"
+          if command -v sha256sum >/dev/null; then
+            (cd dist && sha256sum "${{ matrix.artifact }}" > "${{ matrix.artifact }}.sha256")
+          else
+            (cd dist && shasum -a 256 "${{ matrix.artifact }}" > "${{ matrix.artifact }}.sha256")
+          fi
 
       - name: Upload release assets
         env:
@@ -116,19 +128,19 @@ jobs:
     needs: [release, binaries]
     if: needs.release.outputs.tag != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       TAG: ${{ needs.release.outputs.tag }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
         with:
           ref: ${{ env.TAG }}
 
-      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-qemu-action@v3
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@v3
 
-      - uses: docker/login-action@v4
+      - uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -140,7 +152,7 @@ jobs:
           echo "image=${REGISTRY}/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/build-push-action@v7
+      - uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
@@ -159,15 +171,15 @@ jobs:
   edge:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
 
-      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-qemu-action@v3
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@v3
 
-      - uses: docker/login-action@v4
+      - uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -178,7 +190,7 @@ jobs:
         run: |
           echo "image=${REGISTRY}/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/build-push-action@v7
+      - uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
