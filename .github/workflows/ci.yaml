@@ -54,3 +54,7 @@ jobs:
       - uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+          # Transitive arti-client 0.49.0 advisories with no upstream fix yet:
+          # - RUSTSEC-2023-0071: rsa 0.9.10 (patched >=0.10.0) via tor-llcrypto / ssh-key-fork-arti
+          # - RUSTSEC-2026-0387: crypto-bigint 0.5.5 (patched >=0.7.6) via elliptic-curve <- ssh-key-fork-arti
+          ignore: RUSTSEC-2023-0071, RUSTSEC-2026-0387

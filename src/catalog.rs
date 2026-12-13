@@ -159,7 +159,10 @@ pub fn load_zip(path: impl AsRef<Path>) -> Result<Bundle, CatalogError> {
         if member.is_dir() {
             continue;
         }
-        let member_name = member.name().to_string();
+        let member_name = member
+            .name()
+            .map_err(|e| CatalogError(format!("catalog: zip member #{i} name: {e}")))?
+            .into_owned();
         if !is_conf_name(&member_name) {
             continue;
         }
@@ -205,7 +208,10 @@ pub fn extract_zip(
         if member.is_dir() {
             continue;
         }
-        let member_name = member.name().to_string();
+        let member_name = member
+            .name()
+            .map_err(|e| CatalogError(format!("catalog: zip member #{i} name: {e}")))?
+            .into_owned();
         if !is_conf_name(&member_name) {
             continue;
         }
