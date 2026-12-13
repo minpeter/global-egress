@@ -13,6 +13,7 @@ deploy/docker/proxy-password
 # Build output
 /bin/
 /dist/
+/target/
 
 # Tegami / Node release tooling
 /node_modules/

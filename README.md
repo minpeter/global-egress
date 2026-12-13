@@ -1,42 +1,62 @@
-# global-egress
+# global-egress (Rust v2)
 
 [![ci](https://github.com/minpeter/global-egress/actions/workflows/ci.yaml/badge.svg)](https://github.com/minpeter/global-egress/actions/workflows/ci.yaml)
-[![Go Reference](https://pkg.go.dev/badge/github.com/minpeter/global-egress.svg)](https://pkg.go.dev/github.com/minpeter/global-egress)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**Mullvad-first, WireGuard-general.** Turn a Mullvad subscription into an internal
-rotating egress proxy: one endpoint, hundreds of exit addresses. Any other
-WireGuard provider works too, at one exit address per tunnel.
+**Maximize your egress IP pool from a single Rust binary.** Combine Mullvad
+(`relay-socks` / WireGuard), NordVPN or any WireGuard catalog (`gotatun` +
+`smoltcp`), external authenticated SOCKS5 gateways, and **embedded pure-Rust Tor
+(`arti-client`)** behind one unified internal SOCKS5 + HTTP proxy and Control API.
 
-Point it at Mullvad's "all servers" WireGuard zip and it exposes every relay's exit
-address behind a single internal proxy. Clients pick a country, pin a sticky
-session, demand a unique IP per request, or report a blocked IP and get rotated —
-all through the proxy username or a small control API.
-
-It also has a provider-neutral mode that needs nothing but WireGuard configs, at a
-much higher cost per exit address. Which is which is spelled out under
-[Provider support](#provider-support).
+Clients pick a provider, country, city, sticky session, unique-IP batch, or
+report a blocked IP and get rotated — all through the proxy username or the
+control API. Every provider declares its exact capability matrix at
+`GET /v1/providers`, so heterogeneous IP sources compose cleanly without forcing
+lowest-common-denominator guarantees.
 
 ```text
 internal client
       │  socks5://egress.example.internal:1080
       │  http://egress.example.internal:3128
       ▼
-global-egress ── slot selection (country / session / unique / cooldown)
+global-egress (single Rust binary: gotatun + smoltcp + arti-client)
+      │  slot selection (provider / country / city / session / unique / cooldown)
       │
-      ├─ entry tunnel (Tokyo) ─┐
-      ├─ entry tunnel (Singapore) ─┼─→ SOCKS proxy on any of ~530 relays
-      └─ entry tunnel (Los Angeles) ─┘        │
+      ├─ Mullvad relay-socks  ─→ entry WG tunnels → SOCKS5 on ~530 relays
+      ├─ WireGuard catalogs   ─→ userspace gotatun + smoltcp (NordVPN, custom WG)
+      ├─ Direct SOCKS5        ─→ authenticated external proxy pools
+      └─ Embedded Tor (Arti)  ─→ in-process arti-client circuits (~1,300+ exit IPs, per-stream GeoIP)
+                                              │
                                               ▼
                                           internet
 ```
 
-Everything runs in one process. No `wg-quick`, no network namespaces, no
-`/dev/net/tun`, no changes to host routing, no root required.
+Everything runs in one unprivileged process. No `wg-quick`, no external `tor`
+daemon or sidecar, no network namespaces, no `/dev/net/tun`, no changes to host
+routing, no root required.
 
-## Provider support
+## Provider support & capability matrix
 
-Being honest about the coupling, because the default mode is not generic:
+Each `[[providers]]` entry declares its capabilities (exposed live at `GET /v1/providers`):
+
+| Provider (`type`) | Transport | `country_filter` | `city_filter` | `sticky_session` | `strict_unique_ip` | `rotating_exit` | `zero_credential` |
+|---|---|---|---|---|---|---|---|
+| `mullvad` (`relay-socks`) | `gotatun`+`smoltcp` entry → relay SOCKS5 | yes | yes | yes | yes | no | no |
+| `wireguard` (NordVPN / generic) | `gotatun`+`smoltcp` per-slot WG | yes | yes | yes | yes | no | no |
+| `socks5` (external) | Direct RFC 1929 SOCKS5 | if configured | if configured | yes | `sessions > 0` | `sessions == 0` | no |
+| `tor` (embedded Arti) | In-process `arti-client` 0.49 (`rustls` + bundled GeoIP) | yes (per-stream!) | no | yes | `sessions > 0` | `sessions == 0` | **yes** |
+
+Quick zero-credential Tor inspection & live probe (no config file or external `tor` daemon required):
+
+```sh
+# Inspect live Tor consensus relays, exit IPs, and country breakdown
+global-egress tor
+
+# Probe live Tor exit IPs with per-stream country selection
+global-egress tor -country de -probe-url https://am.i.mullvad.net/ip -count 3
+```
+
+Being honest about Mullvad vs generic WireGuard coupling:
 
 | | `relay-socks` (default) | `wireguard` |
 |---|---|---|
@@ -375,8 +395,9 @@ Bound to an internal address, optionally protected by a bearer token.
 | `GET /v1/info` | Version, uptime, slot count |
 | `GET /v1/stats` | Open tunnels, unique IPs, sessions, counters |
 | `GET /v1/metrics` | Prometheus request, country, payload, and tunnel lifecycle metrics |
+| `GET /v1/providers` | Configured providers, slot/IP counts, and declared capability matrix |
 | `GET /v1/country-acquisitions` | Successful exit selections grouped by country |
-| `GET /v1/slots` | Inventory; filters: `country`, `city`, `open`, `with_ip`, `limit` |
+| `GET /v1/slots` | Inventory; filters: `provider`, `country`, `city`, `open`, `with_ip`, `limit` |
 | `GET /v1/entries` | Entry tunnels and the latency measured through them |
 | `GET /v1/ips` | Distinct measured public IPs |
 | `GET /v1/whoami?sess=NAME` | Which slot and IP a session currently uses |
@@ -390,9 +411,16 @@ Bound to an internal address, optionally protected by a bearer token.
 
 **Userspace tunnels.** Every configuration in a provider bundle claims the same
 tunnel address and a default route, so several of them cannot coexist in one
-network namespace without policy routing tricks. Each tunnel instead gets its own
-[gVisor netstack](https://gvisor.dev/) network stack inside the process, which
-sidesteps the conflict entirely and needs no privileges.
+network namespace without policy routing tricks. Each tunnel instead pairs a
+pure-Rust [`gotatun`](https://github.com/mullvad/mullvadvpn-app) WireGuard Noise
+state machine with its own [`smoltcp`](https://github.com/smoltcp-rs/smoltcp)
+TCP/IP + DNS stack inside the process, sidestepping route conflicts completely
+with zero privileges and no kernel TUN device.
+
+**Embedded Tor (`arti-client`).** Adding `type = "tor"` runs Tor's official Rust
+client (`arti-client` with `rustls`, `static-sqlite`, and bundled `tor-geoip-db`)
+directly in-process — zero sidecars, zero credentials, per-stream `exit_country()`
+support (`provider=tor;cc=de`), and isolated sticky circuits (`sess=` / `sessions > 0`).
 
 **Entries are chosen per exit, and the choice is learned.** Every request pays the
 trip to its entry tunnel, so the entry matters as much as the exit. A coarse
@@ -466,20 +494,21 @@ measurements behind the design.
 
 ## Requirements
 
-- Go 1.26.12 or newer (the minor version comes from `golang.org/x/net`; the patch
-  version from reachable stdlib vulnerabilities that have no Go 1.25 fix)
-- Linux for deployment; the code also compiles for darwin/arm64
-- A Mullvad account and its WireGuard configuration bundle, for the default
-  `relay-socks` mode. Any WireGuard bundle works in `wireguard` mode.
+- Rust 1.95 or newer (pinned in `rust-toolchain.toml`, Edition 2024)
+- Linux for deployment; also compiles on macOS (arm64)
+- Optional: a Mullvad or NordVPN WireGuard bundle, external SOCKS5 proxy, or zero
+  credentials at all with `type = "tor"`
 
 ## Development
 
 ```sh
-make build   # build ./bin/global-egress
-make test    # go test ./...
-make lint    # golangci-lint
-make check   # formatting (gofumpt + goimports), vet, lint, tests
-make run     # run with config.local.toml
+make build         # build ./bin/global-egress (debug)
+make build-release # build ./dist/global-egress (optimized release)
+make test          # cargo test --locked
+make clippy        # cargo clippy --all-targets --locked -- -D warnings
+make check         # rustfmt check + clippy + cargo test
+make tor           # inspect live embedded Arti Tor consensus
+make run           # serve with config.local.toml
 ```
 
 ## Monitoring
@@ -648,8 +677,6 @@ MIT. See [LICENSE](LICENSE).
   the answer.
 - Measuring a whole large bundle takes hours, because handshakes must be paced to
   stay under the provider's per-key rate limit.
-- In `relay-socks` mode the destination is resolved at the exit relay, so a host
-  name that resolves into private space cannot be caught locally. Literal private
-  addresses are still refused before dialling.
-- Not an anonymity tool. The provider still sees the tunnel, and the service logs
-  which slot served which destination.
+- In `relay-socks` and `tor` modes the destination is resolved at the exit relay,
+  so a host name that resolves into private space cannot be caught locally. Literal
+  private addresses are still refused before dialling.
