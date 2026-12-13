@@ -11,14 +11,18 @@ WORKDIR /src
 # Build dependencies first for layer caching (omit rust-toolchain.toml so Docker
 # uses the preinstalled toolchain without downloading a second one).
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir -p src && echo "fn main() {}" > src/main.rs && cargo build --release --locked && rm -rf src
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    mkdir -p src && echo "fn main() {}" > src/main.rs && touch src/lib.rs && \
+    cargo build --release --locked && rm -rf src
 
 COPY src ./src
 
 ARG VERSION=dev
 ENV GLOBAL_EGRESS_VERSION=${VERSION}
 
-RUN cargo build --release --locked && \
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    touch src/main.rs src/lib.rs && \
+    cargo build --release --locked && \
     install -m 0755 target/release/global-egress /out/global-egress
 
 # Empty state tree owned by distroless nonroot (uid 65532) so a named volume
