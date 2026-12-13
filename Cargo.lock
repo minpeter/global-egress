@@ -1573,7 +1573,7 @@ name = "global-egress"
 version = "0.2.1"
 dependencies = [
  "arti-client",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "chrono",
  "gotatun",
@@ -1583,7 +1583,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ipnet",
- "rand 0.8.8",
+ "rand 0.10.5",
  "reqwest",
  "rustls",
  "rustls-pki-types",
@@ -1595,7 +1595,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
- "toml 0.8.23",
+ "toml 1.2.3+spec-1.1.0",
  "tor-geoip",
  "tor-linkspec",
  "tor-netdir",
@@ -1603,7 +1603,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
- "webpki-roots 0.26.11",
+ "webpki-roots",
  "zip",
 ]
 
@@ -1907,7 +1907,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
- "webpki-roots 1.0.12",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -3150,7 +3150,6 @@ version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e058c7de0b26af77780c769414d6257830bb240f3c38477dbc2c16e5f54d6d4c"
 dependencies = [
- "libc",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
 ]
@@ -3378,7 +3377,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
- "webpki-roots 1.0.12",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -5838,15 +5837,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f854754465eaf0d17b96236f75c6ddfaebf5907dc31c24ecdc265ffe609756c5"
 dependencies = [
  "web-time",
-]
-
-[[package]]
-name = "webpki-roots"
-version = "0.26.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
-dependencies = [
- "webpki-roots 1.0.12",
 ]
 
 [[package]]
