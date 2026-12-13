@@ -4,6 +4,8 @@ packages:
     type: patch
 ---
 
+### Proactive background exit-IP refresh
+
 Fix missing proactive background IP refresh loop in `serve` so `uniq=` and `not=` policies never expire after `pool.ip_refresh_interval`:
 
 - Wire `pool.ip_check_concurrency` into `PoolOptions` and run a cancellation-safe background IP refresh loop on startup (once entry/preopen tunnels are ready, without blocking on Tor bootstrap) and periodically every `clamp(ip_refresh_interval / 4, 1m..30m)`.
