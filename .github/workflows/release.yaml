@@ -191,7 +191,7 @@ jobs:
           test -n "$digest"
           touch "/tmp/digests/${digest#sha256:}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: digests-${{ matrix.arch }}
           path: /tmp/digests/*
@@ -289,7 +289,7 @@ jobs:
           test -n "$digest"
           touch "/tmp/digests/${digest#sha256:}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: edge-digests-${{ matrix.arch }}
           path: /tmp/digests/*
