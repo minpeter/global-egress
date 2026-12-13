@@ -64,7 +64,7 @@ auto = 2
 # [providers.catalog]
 # path = "/var/lib/global-egress/nordvpn-wireguard"
 
-# Add an embedded zero-credential Tor provider (pure-Rust arti-client, no tor daemon).
+# Add an embedded zero-credential Tor provider (arti-client, no tor daemon).
 # sessions = 0 rotates exits per connection; N > 0 creates N sticky isolated circuits.
 # Per-stream exit country selection (`provider=tor;cc=de`) works via bundled GeoIP.
 # [[providers]]

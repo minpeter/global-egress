@@ -1,4 +1,4 @@
-//! Embedded pure-Rust Tor provider powered by `arti-client` 0.49 (`rustls` +
+//! Embedded Tor provider powered by `arti-client` (`rustls` +
 //! `static-sqlite` + bundled `tor-geoip-db`).
 //!
 //! Runs completely in-process inside the single `global-egress` binary:

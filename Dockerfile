@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-# Multi-stage Rust v2 build: single binary (gotatun + smoltcp + arti-client)
+# Multi-stage build: single binary (gotatun + smoltcp + arti-client)
 # into a minimal distroless image. No /dev/net/tun, NET_ADMIN, tor sidecar, or root.
 
 ARG RUST_VERSION=1
@@ -32,7 +32,7 @@ RUN mkdir -p /out/state && chown -R 65532:65532 /out/state
 FROM gcr.io/distroless/cc-debian12:nonroot
 
 LABEL org.opencontainers.image.title="global-egress" \
-	org.opencontainers.image.description="Single-binary Rust rotating egress proxy (gotatun + smoltcp + arti-client)" \
+	org.opencontainers.image.description="Single-binary rotating egress proxy (gotatun + smoltcp + arti-client)" \
 	org.opencontainers.image.source="https://github.com/minpeter/global-egress" \
 	org.opencontainers.image.licenses="MIT"
 

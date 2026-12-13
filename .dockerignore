@@ -18,6 +18,5 @@ docs
 deploy
 *.md
 !LICENSE
-.golangci.yaml
 .gitignore
 /node_modules/

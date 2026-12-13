@@ -1,19 +1,29 @@
 version: 2
 updates:
-  - package-ecosystem: gomod
+  - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
-    # wireguard-go and gvisor move often; group them so one PR covers the tunnel
-    # stack instead of three.
     groups:
       tunnel-stack:
         patterns:
-          - golang.zx2c4.com/*
-          - gvisor.dev/*
-      golang-x:
+          - gotatun*
+          - smoltcp*
+      tor-stack:
         patterns:
-          - golang.org/x/*
+          - arti-*
+          - tor-*
+          - fs-mistrust
+
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
 
   - package-ecosystem: github-actions
     directory: /

@@ -123,7 +123,7 @@ stays out of the image, the compose file and `docker inspect`:
 
 If you remove `access.control_token_file` from `config.toml`, drop the flag and
 the mount together; the two are checked against each other by
-`internal/config` tests, so they cannot drift apart silently.
+`src/config.rs` tests, so they cannot drift apart silently.
 
 Use the exec form (`["CMD", ...]`), not the shell form (`CMD-SHELL`): there is no
 `/bin/sh` in the image to interpret it. A shell-form probe fails with

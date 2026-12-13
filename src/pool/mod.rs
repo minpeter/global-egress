@@ -2852,7 +2852,7 @@ impl Pool {
     }
 
     /// Atomically persists known slot IPs, target cooldowns, and preferred rings
-    /// in Go-compatible inventory v2 JSON format with `0600` permissions.
+    /// in inventory JSON format (schema v2) with `0600` permissions.
     pub fn save_inventory(&self, path: &Path) -> io::Result<()> {
         let now = Instant::now();
         let wall_now = Utc::now();
@@ -2933,7 +2933,7 @@ impl Pool {
     }
 
     /// Restores known slot IPs, target cooldowns, and preferred rings from an
-    /// inventory v2 JSON file (missing file is treated as 0 loaded).
+    /// inventory JSON file (schema v2; missing file is treated as 0 loaded).
     pub fn load_inventory(&self, path: &Path) -> io::Result<usize> {
         let data = match std::fs::read(path) {
             Ok(d) => d,

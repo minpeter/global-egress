@@ -1,4 +1,4 @@
-// Release manager for global-egress (Rust v2).
+// Release manager for global-egress.
 //
 // Tegami: changelogs, semver, Cargo.toml version bumps, vX.Y.Z tags, GitHub Release notes.
 // CI after a tag: release binaries + multi-arch GHCR (.github/workflows/release.yaml).

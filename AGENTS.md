@@ -1,11 +1,11 @@
-# PROJECT KNOWLEDGE BASE (Rust v2)
+# PROJECT KNOWLEDGE BASE
 
 ## OVERVIEW
 
-Single Rust binary (`global-egress`, Edition 2024) combining userspace WireGuard
-(`gotatun` + `smoltcp`), Mullvad (`relay-socks` / WireGuard), NordVPN / generic
-WireGuard catalogs, external SOCKS5 proxies, and embedded pure-Rust Tor
-(`arti-client`) behind one unified SOCKS5 + HTTP proxy and HTTP Control API.
+Single binary (`global-egress`) combining userspace WireGuard (`gotatun` +
+`smoltcp`), Mullvad (`relay-socks` / WireGuard), NordVPN / generic WireGuard
+catalogs, external SOCKS5 proxies, and embedded Tor (`arti-client`) behind one
+unified SOCKS5 + HTTP proxy and HTTP Control API.
 No root, no `/dev/net/tun`, no `tor` sidecar, no host routing changes.
 
 ## STRUCTURE
@@ -22,7 +22,7 @@ src/
     mod.rs                # Core slot selection, sessions, uniq batches, cooldowns, preferred rings, reconciliation
     spec.rs               # Provider-neutral Spec, Kind, Dialer trait, ProviderCapabilities builders
     entry.rs              # Shared WireGuard entry tunnels (EWMA latency, 3-strike isolation)
-    inventory.rs          # HTTP/HTTPS public-IP probing + inventory JSON v2 persistence
+    inventory.rs          # HTTP/HTTPS public-IP probing + inventory JSON persistence (schema v2)
     metrics.rs            # Bounded-label Prometheus counters/histograms + text exposition
   proxy/
     mod.rs                # Shared ACL, auth, policy, netguard, dial retry, bidirectional idle relay
@@ -33,7 +33,7 @@ src/
     mod.rs                # Userspace WireGuard Tunnel handle + loopback 2-peer echo test
     netstack.rs           # Event-driven gotatun + smoltcp TCP/IP + DNS reactor with graceful TCP linger
     keys.rs               # Base64 32-byte key decoding with secret-free errors
-  tor/mod.rs              # Embedded arti-client 0.49 TorBackend (per-stream exit_country, isolated circuits, consensus)
+  tor/mod.rs              # Embedded arti-client TorBackend (per-stream exit_country, isolated circuits, consensus)
   policy.rs               # Username directive parser + round-trip Display + redacted log_string
   netguard.rs             # 16-CIDR private/reserved destination denylist + port allowlist
   georoute.rs             # Regional hop-cost prior matrix
