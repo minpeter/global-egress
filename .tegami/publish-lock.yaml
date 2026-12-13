@@ -1,11 +1,11 @@
+cargo-root:version:
+  - version: 0.2.0
 core:changelogs:
-  - content: "---\npackages:\n  github.com/minpeter/global-egress:\n    type: patch\n---\n\n## Require Go 1.26.11\n\nRaise the minimum Go version from 1.26.9 to 1.26.11. govulncheck reported two\nreachable standard-library vulnerabilities in Go 1.26.9 (`GO-2026-6859` /\nCVE-2026-97054 in `net/http` and `GO-2026-6809` / CVE-2026-111943 in\n`crypto/x509`), fixed in Go 1.26.11 and 1.26.10 respectively. The container\nimage is now built with Go 1.26.11.\n"
-    filename: 2026-12-06-go-1-26-11.md
+  - content: "---\npackages:\n  global-egress:\n    type: minor\n---\n\n## Rust v2 rewrite (`gotatun` + `smoltcp` + embedded `arti-client` Tor)\n\nPort `global-egress` from Go (`wireguard-go + gVisor netstack`) to a single pure-Rust binary combining:\n\n- Userspace WireGuard via `gotatun 0.11` + `smoltcp 0.14` (no `/dev/net/tun`, no `NET_ADMIN`, no root).\n- Embedded in-process Tor provider (`type = \"tor\"`) powered by `arti-client 0.49` (`rustls` + `static-sqlite` + bundled GeoIP) with per-stream exit country selection (`provider=tor;cc=de`), zero-credential rotation, sticky isolated circuits, and `global-egress tor` consensus inspection.\n- Per-provider capability matrix exposed at `GET /v1/providers`.\n"
+    filename: 2026-12-13-rust-v2-embedded-tor.md
     v: 0.0.0
 core:packages:
   - changelogIds:
-      - 2026-12-06-go-1-26-11.md
-    id: go:github.com/minpeter/global-egress
+      - 2026-12-13-rust-v2-embedded-tor.md
+    id: cargo:global-egress
     updated: true
-go-root:version:
-  - version: 0.1.1
