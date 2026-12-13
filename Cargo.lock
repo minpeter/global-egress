@@ -1570,7 +1570,7 @@ checksum = "9985c9503b412198aa4197559e9a318524ebc4519c229bfa05a535828c950b9d"
 
 [[package]]
 name = "global-egress"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "arti-client",
  "base64 0.22.1",
