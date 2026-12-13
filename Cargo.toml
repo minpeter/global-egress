@@ -18,7 +18,7 @@ path = "src/lib.rs"
 
 [dependencies]
 arti-client = { version = "0.49", default-features = false, features = ["tokio", "rustls", "compression", "static-sqlite", "geoip", "experimental-api"] }
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 gotatun = { version = "0.11", default-features = false, features = ["ring"] }
