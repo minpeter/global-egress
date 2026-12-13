@@ -64,21 +64,27 @@ jobs:
             echo "No release tag on HEAD; skipping binary and image jobs."
           fi
 
-  # Release binaries built natively on each architecture runner.
+  # Static release binaries built natively on each architecture runner (musl on Linux for Alpine/glibc portability).
   binaries:
     needs: release
     if: needs.release.outputs.tag != ''
-    timeout-minutes: 30
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
             artifact: global-egress-linux-amd64
+            cc: musl-gcc
           - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
             artifact: global-egress-linux-arm64
+            cc: musl-gcc
           - os: macos-latest
+            target: aarch64-apple-darwin
             artifact: global-egress-darwin-arm64
+            cc: ""
     runs-on: ${{ matrix.os }}
     env:
       TAG: ${{ needs.release.outputs.tag }}
@@ -87,17 +93,25 @@ jobs:
         with:
           ref: ${{ env.TAG }}
 
+      - name: Install musl-tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
 
       - name: build
         env:
           GLOBAL_EGRESS_VERSION: ${{ env.TAG }}
+          CC_x86_64_unknown_linux_musl: ${{ matrix.cc }}
+          CC_aarch64_unknown_linux_musl: ${{ matrix.cc }}
         run: |
-          cargo build --release --locked
+          cargo build --release --locked --target "${{ matrix.target }}"
           mkdir -p dist
-          cp target/release/global-egress "dist/${{ matrix.artifact }}"
+          cp "target/${{ matrix.target }}/release/global-egress" "dist/${{ matrix.artifact }}"
           if command -v sha256sum >/dev/null; then
             (cd dist && sha256sum "${{ matrix.artifact }}" > "${{ matrix.artifact }}.sha256")
           else

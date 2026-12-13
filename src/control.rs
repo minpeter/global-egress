@@ -471,7 +471,8 @@ fn parse_query(qs: &str) -> HashMap<String, String> {
 }
 
 fn json_ok<T: serde::Serialize>(val: T) -> Response<Full<Bytes>> {
-    let body = serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec());
+    let mut body = serde_json::to_vec_pretty(&val).unwrap_or_else(|_| b"{}".to_vec());
+    body.push(b'\n');
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json")
@@ -480,7 +481,8 @@ fn json_ok<T: serde::Serialize>(val: T) -> Response<Full<Bytes>> {
 }
 
 fn json_error(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
-    let body = serde_json::to_vec(&json!({"error": msg})).unwrap_or_default();
+    let mut body = serde_json::to_vec_pretty(&json!({"error": msg})).unwrap_or_default();
+    body.push(b'\n');
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
