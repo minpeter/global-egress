@@ -3,16 +3,21 @@
 # Multi-stage Rust v2 build: single binary (gotatun + smoltcp + arti-client)
 # into a minimal distroless image. No /dev/net/tun, NET_ADMIN, tor sidecar, or root.
 
-ARG RUST_VERSION=1.95
+ARG RUST_VERSION=1
 
 FROM rust:${RUST_VERSION}-bookworm AS build
 WORKDIR /src
 
-# Build dependencies first for layer caching.
-COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
-RUN mkdir -p src && echo "fn main() {}" > src/main.rs && cargo build --release && rm -rf src
+# Build dependencies first for layer caching (omit rust-toolchain.toml so Docker
+# uses the preinstalled toolchain without downloading a second one).
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir -p src && echo "fn main() {}" > src/main.rs && cargo build --release --locked && rm -rf src
 
 COPY src ./src
+
+ARG VERSION=dev
+ENV GLOBAL_EGRESS_VERSION=${VERSION}
+
 RUN cargo build --release --locked && \
     install -m 0755 target/release/global-egress /out/global-egress
 

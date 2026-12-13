@@ -31,10 +31,13 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 
-pub const VERSION: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    " (rust-v2: gotatun+smoltcp+arti-client)"
-);
+pub const VERSION: &str = match option_env!("GLOBAL_EGRESS_VERSION") {
+    Some(v) => v,
+    None => concat!(
+        env!("CARGO_PKG_VERSION"),
+        " (rust-v2: gotatun+smoltcp+arti-client)"
+    ),
+};
 
 /// Entry point dispatched from `src/main.rs`.
 pub async fn run(args: Vec<String>) -> Result<(), String> {

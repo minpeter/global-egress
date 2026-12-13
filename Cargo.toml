@@ -1,8 +1,9 @@
 [package]
 name = "global-egress"
-version = "2.0.0-alpha.1"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.95"
+publish = false
 description = "Single-binary Rust rotating egress proxy combining userspace WireGuard (gotatun + smoltcp), Mullvad, NordVPN, external SOCKS5, and embedded Tor (arti-client)"
 license = "MIT"
 repository = "https://github.com/minpeter/global-egress"
