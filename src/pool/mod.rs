@@ -32,15 +32,16 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::io;
+use std::io::{self, Write};
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::net::TcpStream;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
+use tokio::task::JoinSet;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -115,6 +116,7 @@ pub struct PoolOptions {
     pub ip_check_url: String,
     pub ip_check_timeout: Duration,
     pub ip_refresh_interval: Duration,
+    pub ip_check_concurrency: usize,
     pub max_conns_per_exit: usize,
     pub max_concurrent_conns: usize,
     pub new_tunnel_budget: usize,
@@ -146,6 +148,7 @@ impl Default for PoolOptions {
             ip_check_url: "https://am.i.mullvad.net/ip".into(),
             ip_check_timeout: Duration::from_secs(8),
             ip_refresh_interval: Duration::ZERO,
+            ip_check_concurrency: 4,
             max_conns_per_exit: 0,
             max_concurrent_conns: 0,
             new_tunnel_budget: 0,
@@ -173,6 +176,40 @@ pub struct RelayReconcileResult {
     pub removed: usize,
     pub retained: usize,
 }
+
+/// Summary of one background IP refresh sweep.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IpRefreshSummary {
+    pub candidates: usize,
+    pub probed: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub cancelled: bool,
+    pub elapsed: Duration,
+}
+
+/// Returns the cached-IP age at which a slot becomes due for proactive
+/// background refresh (`ip_refresh_interval / 2`), well ahead of the strict
+/// `ip_refresh_interval` cutoff enforced for `uniq=` / `not=`.
+pub fn ip_refresh_due_age(ip_refresh_interval: Duration) -> Duration {
+    ip_refresh_interval / 2
+}
+
+/// Returns how frequently the background IP refresh loop scans for stale or
+/// missing slot IPs (`clamp(ip_refresh_interval / 4, 1m..30m)`, scaling down
+/// gracefully for sub-2m custom/test intervals).
+pub fn ip_refresh_check_interval(ip_refresh_interval: Duration) -> Duration {
+    let quarter = ip_refresh_interval / 4;
+    let min_tick = Duration::from_secs(60);
+    let max_tick = Duration::from_secs(30 * 60);
+    if ip_refresh_interval < min_tick * 2 {
+        quarter.max(Duration::from_millis(10))
+    } else {
+        quarter.clamp(min_tick, max_tick)
+    }
+}
+
+const IP_REFRESH_PERSIST_BATCH: usize = 25;
 
 /// Feedback input for `POST /v1/report`.
 #[derive(Debug, Clone, Default)]
@@ -1392,7 +1429,14 @@ impl Pool {
                 continue;
             }
 
+            let mut open_guard = PendingSlotOpenGuard {
+                pool: self.clone(),
+                slot_id: spec.id.clone(),
+                armed: true,
+            };
+
             let wg_slot = spec.wg.clone().ok_or_else(|| {
+                open_guard.disarm();
                 self.finish_wg_open_err(&spec.id, "missing WireGuard config");
                 PoolError::Upstream("missing WireGuard config".into())
             })?;
@@ -1405,6 +1449,7 @@ impl Pool {
                 Ok(tun) => {
                     let tun = Arc::new(tun);
                     let mut st = self.inner.state.lock().unwrap();
+                    open_guard.disarm();
                     st.pending_tunnel_opens = st.pending_tunnel_opens.saturating_sub(1);
                     st.tunnel_opens_window.push_back(Instant::now());
                     record_tunnel_metric(
@@ -1427,6 +1472,7 @@ impl Pool {
                 }
                 Err(err) => {
                     let mut st = self.inner.state.lock().unwrap();
+                    open_guard.disarm();
                     st.pending_tunnel_opens = st.pending_tunnel_opens.saturating_sub(1);
                     record_tunnel_metric(
                         &mut st.metrics,
@@ -1547,6 +1593,12 @@ impl Pool {
                 continue;
             }
 
+            let mut open_guard = PendingEntryOpenGuard {
+                pool: self.clone(),
+                entry_id: entry_id.to_string(),
+                armed: true,
+            };
+
             let spec = slot_spec.unwrap();
             let started = Instant::now();
             let opened = open_and_handshake(spec, self.inner.opts.handshake_timeout).await;
@@ -1556,6 +1608,7 @@ impl Pool {
                 Ok(tun) => {
                     let tun = Arc::new(tun);
                     let mut st = self.inner.state.lock().unwrap();
+                    open_guard.disarm();
                     st.pending_tunnel_opens = st.pending_tunnel_opens.saturating_sub(1);
                     st.tunnel_opens_window.push_back(Instant::now());
                     record_tunnel_metric(
@@ -1578,6 +1631,7 @@ impl Pool {
                 }
                 Err(err) => {
                     let mut st = self.inner.state.lock().unwrap();
+                    open_guard.disarm();
                     st.pending_tunnel_opens = st.pending_tunnel_opens.saturating_sub(1);
                     record_tunnel_metric(
                         &mut st.metrics,
@@ -2422,16 +2476,27 @@ impl Pool {
         .await
         {
             Ok(ip) => {
+                let now = Instant::now();
                 let mut st = self.inner.state.lock().unwrap();
+                let mut stored_static = false;
                 if let Some(slot) = st.slots.get_mut(&spec.id) {
                     if !slot.spec.rotating {
                         slot.public_ip = Some(ip);
                         slot.ip_checked_at = Some(Utc::now());
+                        stored_static = true;
                     } else {
                         slot.public_ip = None;
                         slot.ip_checked_at = None;
                     }
                     slot.last_error.clear();
+                }
+                if stored_static {
+                    st.batches.retain(|_, b| now < b.expires_at);
+                    for batch in st.batches.values_mut() {
+                        if batch.used_slots.contains_key(&spec.id) {
+                            batch.reserve(&spec.id, Some(ip), now);
+                        }
+                    }
                 }
                 ProbeResult {
                     slot: spec.id.clone(),
@@ -2466,10 +2531,266 @@ impl Pool {
         }
     }
 
-    /// Pre-opens up to `count` entry tunnels (for relay-socks) or direct WireGuard
-    /// slots, plus warms up any configured embedded Tor backends.
-    pub async fn warmup(&self, count: usize) -> usize {
-        let (entry_ids, wg_specs, tor_backends) = {
+    /// Returns eligible slot IDs whose cached exit IP is missing or at least
+    /// `max_age` old, ordered oldest-first (missing IPs first).
+    ///
+    /// Skips providers/slots that do not support static IP probing (rotating
+    /// slots, embedded Tor slots, and slots without `strict_unique_ip`),
+    /// unopened direct WireGuard tunnels, and currently disabled slots.
+    pub fn stale_ip_slots(&self, max_age: Duration) -> Vec<String> {
+        self.stale_ip_slots_at(max_age, Utc::now(), Instant::now())
+    }
+
+    fn stale_ip_slots_at(
+        &self,
+        max_age: Duration,
+        wall_now: DateTime<Utc>,
+        mono_now: Instant,
+    ) -> Vec<String> {
+        let st = self.inner.state.lock().unwrap();
+        let mut due: Vec<(Option<DateTime<Utc>>, String)> = Vec::new();
+        for sid in &st.order {
+            let slot = &st.slots[sid];
+            if !slot_supports_background_ip_refresh(slot, mono_now) {
+                continue;
+            }
+            let is_due = match (slot.public_ip, slot.ip_checked_at) {
+                (None, _) | (_, None) => true,
+                (Some(_), Some(checked_at)) => match (wall_now - checked_at).to_std() {
+                    Ok(age) => age >= max_age,
+                    // Treat slightly future timestamps (clock skew) as fresh.
+                    Err(_) => false,
+                },
+            };
+            if is_due {
+                due.push((slot.ip_checked_at, sid.clone()));
+            }
+        }
+        // Probe missing IPs first (`None`), then oldest timestamps first so slots
+        // closest to the freshness cutoff are renewed first.
+        due.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        due.into_iter().map(|(_, sid)| sid).collect()
+    }
+
+    /// Probes all currently eligible stale/missing slots with bounded concurrency,
+    /// persisting `inventory_path` periodically and upon completion/cancellation.
+    pub async fn refresh_stale_ips(
+        &self,
+        max_age: Duration,
+        concurrency: usize,
+        inventory_path: Option<&Path>,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> IpRefreshSummary {
+        let started = Instant::now();
+        let mut summary = IpRefreshSummary::default();
+        if *shutdown.borrow() || self.inner.opts.ip_check_url.trim().is_empty() {
+            summary.cancelled = *shutdown.borrow();
+            summary.elapsed = started.elapsed();
+            return summary;
+        }
+
+        let due = self.stale_ip_slots(max_age);
+        summary.candidates = due.len();
+        if due.is_empty() {
+            summary.elapsed = started.elapsed();
+            return summary;
+        }
+
+        let limit = concurrency.max(1);
+        let mut queue = due.into_iter();
+        let mut in_flight: JoinSet<ProbeResult> = JoinSet::new();
+        let mut unsaved_updates = 0usize;
+
+        while in_flight.len() < limit {
+            let Some(sid) = queue.next() else { break };
+            let pool = self.clone();
+            in_flight.spawn(async move { pool.probe(&sid).await });
+        }
+
+        while !in_flight.is_empty() {
+            tokio::select! {
+                biased;
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() {
+                        in_flight.abort_all();
+                        while in_flight.join_next().await.is_some() {}
+                        summary.cancelled = true;
+                        break;
+                    }
+                }
+                Some(joined) = in_flight.join_next() => {
+                    if let Ok(probe_res) = joined {
+                        summary.probed += 1;
+                        if probe_res.error.is_empty() {
+                            summary.succeeded += 1;
+                            unsaved_updates += 1;
+                            if unsaved_updates >= IP_REFRESH_PERSIST_BATCH
+                                && let Some(path) = inventory_path
+                            {
+                                match self.save_inventory(path) {
+                                    Ok(()) => unsaved_updates = 0,
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            error = %e,
+                                            "failed to persist inventory during background IP refresh"
+                                        );
+                                    }
+                                }
+                            }
+                        } else {
+                            summary.failed += 1;
+                            tracing::debug!(
+                                slot = %probe_res.slot,
+                                "background IP probe failed"
+                            );
+                        }
+                    }
+
+                    if !*shutdown.borrow() {
+                        while in_flight.len() < limit {
+                            let Some(sid) = queue.next() else { break };
+                            let pool = self.clone();
+                            in_flight.spawn(async move { pool.probe(&sid).await });
+                        }
+                    }
+                }
+            }
+        }
+
+        if unsaved_updates > 0
+            && let Some(path) = inventory_path
+            && let Err(e) = self.save_inventory(path)
+        {
+            tracing::warn!(
+                error = %e,
+                "failed to persist inventory after background IP refresh"
+            );
+        }
+
+        summary.elapsed = started.elapsed();
+        summary
+    }
+
+    /// Runs the proactive background IP refresh loop until `shutdown` signals `true`.
+    ///
+    /// Performs an initial sweep for slots missing an IP or older than
+    /// `ip_refresh_interval / 2`, then re-checks every
+    /// `ip_refresh_check_interval(ip_refresh_interval)` so cached IPs stay fresh
+    /// well before crossing the `ip_refresh_interval` cutoff.
+    pub async fn run_ip_refresh_loop(
+        &self,
+        inventory_path: Option<PathBuf>,
+        mut shutdown: watch::Receiver<bool>,
+    ) {
+        let interval = self.inner.opts.ip_refresh_interval;
+        if interval.is_zero() || self.inner.opts.ip_check_url.trim().is_empty() {
+            return;
+        }
+        if *shutdown.borrow() {
+            return;
+        }
+
+        let due_age = ip_refresh_due_age(interval);
+        let check_every = ip_refresh_check_interval(interval);
+        let concurrency = self.inner.opts.ip_check_concurrency.max(1);
+
+        tracing::info!(
+            refresh_interval = %crate::policy::format_go_duration(interval),
+            due_age = %crate::policy::format_go_duration(due_age),
+            check_interval = %crate::policy::format_go_duration(check_every),
+            concurrency,
+            "background IP refresh loop started"
+        );
+
+        let initial = self
+            .refresh_stale_ips(
+                due_age,
+                concurrency,
+                inventory_path.as_deref(),
+                &mut shutdown,
+            )
+            .await;
+        if initial.cancelled {
+            if initial.candidates > 0 {
+                tracing::info!(
+                    candidates = initial.candidates,
+                    probed = initial.probed,
+                    succeeded = initial.succeeded,
+                    failed = initial.failed,
+                    elapsed_ms = initial.elapsed.as_millis() as u64,
+                    "background IP refresh sweep cancelled"
+                );
+            }
+            return;
+        }
+        if initial.candidates > 0 {
+            tracing::info!(
+                candidates = initial.candidates,
+                probed = initial.probed,
+                succeeded = initial.succeeded,
+                failed = initial.failed,
+                elapsed_ms = initial.elapsed.as_millis() as u64,
+                "background IP refresh sweep complete"
+            );
+        } else {
+            tracing::info!(
+                due_age = %crate::policy::format_go_duration(due_age),
+                "background IP refresh initial check: all eligible slots fresh"
+            );
+        }
+
+        let mut ticker = tokio::time::interval(check_every);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+
+        loop {
+            tokio::select! {
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    let summary = self
+                        .refresh_stale_ips(
+                            due_age,
+                            concurrency,
+                            inventory_path.as_deref(),
+                            &mut shutdown,
+                        )
+                        .await;
+                    if summary.cancelled {
+                        if summary.candidates > 0 {
+                            tracing::info!(
+                                candidates = summary.candidates,
+                                probed = summary.probed,
+                                succeeded = summary.succeeded,
+                                failed = summary.failed,
+                                elapsed_ms = summary.elapsed.as_millis() as u64,
+                                "background IP refresh sweep cancelled"
+                            );
+                        }
+                        break;
+                    }
+                    if summary.candidates > 0 {
+                        tracing::info!(
+                            candidates = summary.candidates,
+                            probed = summary.probed,
+                            succeeded = summary.succeeded,
+                            failed = summary.failed,
+                            elapsed_ms = summary.elapsed.as_millis() as u64,
+                            "background IP refresh sweep complete"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pre-opens shared entry tunnels (for relay-socks) and up to `count`
+    /// direct WireGuard slots.
+    pub async fn warmup_tunnels(&self, count: usize) -> usize {
+        let (entry_ids, wg_specs) = {
             let st = self.inner.state.lock().unwrap();
             let entry_ids: Vec<String> = st.entries.iter().map(|e| e.spec.id.clone()).collect();
             let wg_specs: Vec<Spec> = st
@@ -2481,17 +2802,7 @@ impl Pool {
                 })
                 .take(count)
                 .collect();
-            let mut seen_tor = HashSet::new();
-            let mut tors: Vec<Arc<TorBackend>> = Vec::new();
-            for id in &st.order {
-                let s = &st.slots[id];
-                if let Some(ref b) = s.spec.tor_backend
-                    && seen_tor.insert(b.id().to_string())
-                {
-                    tors.push(Arc::clone(b));
-                }
-            }
-            (entry_ids, wg_specs, tors)
+            (entry_ids, wg_specs)
         };
 
         let mut opened = 0usize;
@@ -2505,12 +2816,39 @@ impl Pool {
                 opened += 1;
             }
         }
+        opened
+    }
+
+    /// Bootstraps any configured embedded Tor backends.
+    pub async fn warmup_tor(&self) -> usize {
+        let tor_backends = {
+            let st = self.inner.state.lock().unwrap();
+            let mut seen_tor = HashSet::new();
+            let mut tors: Vec<Arc<TorBackend>> = Vec::new();
+            for id in &st.order {
+                let s = &st.slots[id];
+                if let Some(ref b) = s.spec.tor_backend
+                    && seen_tor.insert(b.id().to_string())
+                {
+                    tors.push(Arc::clone(b));
+                }
+            }
+            tors
+        };
+
+        let mut opened = 0usize;
         for backend in tor_backends {
             if backend.bootstrap().await.is_ok() {
                 opened += 1;
             }
         }
         opened
+    }
+
+    /// Pre-opens up to `count` entry tunnels (for relay-socks) or direct WireGuard
+    /// slots, plus warms up any configured embedded Tor backends.
+    pub async fn warmup(&self, count: usize) -> usize {
+        self.warmup_tunnels(count).await + self.warmup_tor().await
     }
 
     /// Atomically persists known slot IPs, target cooldowns, and preferred rings
@@ -2574,18 +2912,23 @@ impl Pool {
             }
         };
 
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => {
+                std::fs::create_dir_all(p)?;
+                p
+            }
+            _ => Path::new("."),
+        };
         let json = serde_json::to_vec_pretty(&inv)
             .map_err(|e| io::Error::other(format!("serialize inventory: {e}")))?;
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, &json)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
         #[cfg(unix)]
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        std::fs::rename(&tmp, path)?;
+        let _ = tmp
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600));
+        tmp.as_file_mut().write_all(&json)?;
+        tmp.as_file_mut().flush()?;
+        tmp.persist(path).map_err(|e| e.error)?;
         Ok(())
     }
 
@@ -2946,6 +3289,78 @@ impl Pool {
         let mut st = self.inner.state.lock().unwrap();
         if let Some(entry) = st.entries.iter_mut().find(|e| e.spec.id == entry_id) {
             entry.record_latency(exit_country, observed);
+        }
+    }
+}
+
+fn slot_supports_background_ip_refresh(slot: &SlotState, mono_now: Instant) -> bool {
+    if slot.spec.rotating || slot.spec.kind == Kind::Tor || !slot.spec.capabilities.strict_unique_ip
+    {
+        return false;
+    }
+    if slot.spec.kind == Kind::WireGuard && !slot.is_open() {
+        return false;
+    }
+    if slot.disabled_until.is_some_and(|u| mono_now < u) {
+        return false;
+    }
+    true
+}
+
+struct PendingSlotOpenGuard {
+    pool: Pool,
+    slot_id: String,
+    armed: bool,
+}
+
+impl PendingSlotOpenGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingSlotOpenGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(mut st) = self.pool.inner.state.lock() else {
+            return;
+        };
+        st.pending_tunnel_opens = st.pending_tunnel_opens.saturating_sub(1);
+        if let Some(slot) = st.slots.get_mut(&self.slot_id)
+            && let Some(n) = slot.opening.take()
+        {
+            n.notify_waiters();
+        }
+    }
+}
+
+struct PendingEntryOpenGuard {
+    pool: Pool,
+    entry_id: String,
+    armed: bool,
+}
+
+impl PendingEntryOpenGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingEntryOpenGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(mut st) = self.pool.inner.state.lock() else {
+            return;
+        };
+        st.pending_tunnel_opens = st.pending_tunnel_opens.saturating_sub(1);
+        if let Some(entry) = st.entries.iter_mut().find(|e| e.spec.id == self.entry_id)
+            && let Some(n) = entry.opening.take()
+        {
+            n.notify_waiters();
         }
     }
 }
@@ -3818,5 +4233,425 @@ mod tests {
             assert!(st.slots["tor"].public_ip.is_none());
             assert!(st.slots["tor"].ip_checked_at.is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn stale_ip_slots_respects_half_interval_threshold_provider_kind_and_order() {
+        use crate::config::Socks5ProviderConfig;
+        use crate::pool::spec::specs_from_direct_socks;
+
+        assert_eq!(
+            ip_refresh_due_age(Duration::from_secs(6 * 3600)),
+            Duration::from_secs(3 * 3600)
+        );
+        assert_eq!(
+            ip_refresh_check_interval(Duration::from_secs(6 * 3600)),
+            Duration::from_secs(30 * 60)
+        );
+        assert_eq!(
+            ip_refresh_check_interval(Duration::from_secs(3600)),
+            Duration::from_secs(15 * 60)
+        );
+        assert_eq!(
+            ip_refresh_check_interval(Duration::from_secs(120)),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            ip_refresh_check_interval(Duration::from_millis(120)),
+            Duration::from_millis(30)
+        );
+
+        let mut specs = relay_specs();
+        // Add both rotating and fixed Tor slots (both must be skipped).
+        specs.extend(specs_from_tor(
+            "tor-rot",
+            Arc::new(TorBackend::new(
+                "tor-rot".into(),
+                TorConfig {
+                    state_dir: "/tmp/ge-test-stale-tor1-s".into(),
+                    cache_dir: "/tmp/ge-test-stale-tor1-c".into(),
+                    sessions: 0,
+                    country: String::new(),
+                    bootstrap_timeout: Duration::from_secs(30),
+                },
+            )),
+        ));
+        specs.extend(specs_from_tor(
+            "tor-fixed",
+            Arc::new(TorBackend::new(
+                "tor-fixed".into(),
+                TorConfig {
+                    state_dir: "/tmp/ge-test-stale-tor2-s".into(),
+                    cache_dir: "/tmp/ge-test-stale-tor2-c".into(),
+                    sessions: 1,
+                    country: String::new(),
+                    bootstrap_timeout: Duration::from_secs(30),
+                },
+            )),
+        ));
+        // Add one rotating and one sticky DirectSocks provider.
+        specs.extend(specs_from_direct_socks(
+            "s5-rot",
+            &Socks5ProviderConfig {
+                url: url::Url::parse("socks5://127.0.0.1:1080").unwrap(),
+                host_port: "127.0.0.1:1080".into(),
+                username: String::new(),
+                password: String::new(),
+                country: "us".into(),
+                city: String::new(),
+                sessions: 0,
+            },
+        ));
+        specs.extend(specs_from_direct_socks(
+            "s5-sticky",
+            &Socks5ProviderConfig {
+                url: url::Url::parse("socks5://127.0.0.1:1081").unwrap(),
+                host_port: "127.0.0.1:1081".into(),
+                username: "u".into(),
+                password: "p".into(),
+                country: "us".into(),
+                city: String::new(),
+                sessions: 1,
+            },
+        ));
+        // Add an unopened direct WireGuard slot (must be skipped while closed).
+        let wg_bundle = crate::catalog::Bundle {
+            slots: vec![dummy_entry("wg-cold-001", "se")],
+            devices: Vec::new(),
+            distinct_keys: 1,
+        };
+        specs.extend(specs_from_bundle(&wg_bundle, "nordvpn"));
+
+        let mut opts = test_opts();
+        opts.ip_refresh_interval = Duration::from_secs(6 * 3600);
+        let pool = Pool::new_with_specs(specs, vec![dummy_entry("de-entry", "de")], opts).unwrap();
+
+        let wall_now = Utc::now();
+        let mono_now = Instant::now();
+        let due_age = ip_refresh_due_age(Duration::from_secs(6 * 3600)); // 3h
+
+        // de-fra-001: fresh (2h old < 3h due_age) -> must NOT be selected
+        pool.set_known_ip(
+            "de-fra-001",
+            "198.51.100.1".parse().unwrap(),
+            wall_now - chrono::Duration::hours(2),
+        );
+        // de-fra-002: stale (4h old >= 3h due_age) -> selected after missing slots
+        pool.set_known_ip(
+            "de-fra-002",
+            "198.51.100.2".parse().unwrap(),
+            wall_now - chrono::Duration::hours(4),
+        );
+        // us-nyc-001: older stale (5h old >= 3h due_age) -> selected before de-fra-002
+        pool.set_known_ip(
+            "us-nyc-001",
+            "198.51.100.3".parse().unwrap(),
+            wall_now - chrono::Duration::hours(5),
+        );
+        // s5-sticky: missing IP -> selected first!
+
+        let due = pool.stale_ip_slots_at(due_age, wall_now, mono_now);
+        assert_eq!(
+            due,
+            vec![
+                "s5-sticky".to_string(),
+                "us-nyc-001".to_string(),
+                "de-fra-002".to_string(),
+            ]
+        );
+
+        // Disabled slots are skipped until disabled_until passes.
+        {
+            let mut st = pool.inner.state.lock().unwrap();
+            st.slots.get_mut("us-nyc-001").unwrap().disabled_until =
+                Some(mono_now + Duration::from_secs(60));
+        }
+        let due_after_disable = pool.stale_ip_slots_at(due_age, wall_now, mono_now);
+        assert_eq!(
+            due_after_disable,
+            vec!["s5-sticky".to_string(), "de-fra-002".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn background_ip_refresh_updates_stale_slots_restores_uniq_and_persists_inventory() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct CountingIpDialer {
+            ip: &'static str,
+            hits: Arc<AtomicUsize>,
+        }
+        impl Dialer for CountingIpDialer {
+            fn dial<'a>(
+                &'a self,
+                _host: &'a str,
+                _port: u16,
+                _timeout: Duration,
+            ) -> DialFuture<'a> {
+                let ip = self.ip;
+                let hits = Arc::clone(&self.hits);
+                Box::pin(async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let (client, mut server) = tokio::io::duplex(4096);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 512];
+                        let _ = server.read(&mut buf).await;
+                        let body = format!("{ip}\n");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = server.write_all(resp.as_bytes()).await;
+                    });
+                    Ok(DialedConn {
+                        stream: Box::pin(client),
+                        peer_addr: None,
+                        local_addr: None,
+                    })
+                })
+            }
+        }
+
+        let hits_de1 = Arc::new(AtomicUsize::new(0));
+        let hits_de2 = Arc::new(AtomicUsize::new(0));
+        let hits_us1 = Arc::new(AtomicUsize::new(0));
+        let hits_tor = Arc::new(AtomicUsize::new(0));
+
+        let mut specs = relay_specs();
+        specs.extend(specs_from_tor(
+            "tor",
+            Arc::new(TorBackend::new(
+                "tor".into(),
+                TorConfig {
+                    state_dir: "/tmp/ge-test-bg-tor-s".into(),
+                    cache_dir: "/tmp/ge-test-bg-tor-c".into(),
+                    sessions: 0,
+                    country: String::new(),
+                    bootstrap_timeout: Duration::from_secs(30),
+                },
+            )),
+        ));
+
+        let h1 = Arc::clone(&hits_de1);
+        let h2 = Arc::clone(&hits_de2);
+        let h3 = Arc::clone(&hits_us1);
+        let ht = Arc::clone(&hits_tor);
+
+        let mut opts = test_opts();
+        opts.ip_check_url = "http://ip-check.test/ip".into();
+        opts.ip_refresh_interval = Duration::from_secs(300);
+        opts.ip_check_concurrency = 2;
+        opts.dialer_factory = Some(Arc::new(move |spec| {
+            let (ip, hits) = match spec.id.as_str() {
+                "de-fra-001" => ("198.51.100.11", Arc::clone(&h1)),
+                "de-fra-002" => ("198.51.100.22", Arc::clone(&h2)),
+                "us-nyc-001" => ("198.51.100.33", Arc::clone(&h3)),
+                _ => ("198.51.100.99", Arc::clone(&ht)),
+            };
+            Ok(Arc::new(CountingIpDialer { ip, hits }))
+        }));
+
+        let pool = Pool::new_with_specs(specs, vec![dummy_entry("de-entry", "de")], opts).unwrap();
+
+        // de-fra-001 is stale (10m old > 5m interval); de-fra-002 has no IP;
+        // us-nyc-001 is fresh (30s old < 2m30s due_age).
+        let stale_ts = Utc::now() - chrono::Duration::seconds(600);
+        let fresh_ts = Utc::now() - chrono::Duration::seconds(30);
+        pool.set_known_ip("de-fra-001", "198.51.100.11".parse().unwrap(), stale_ts);
+        pool.set_known_ip("us-nyc-001", "198.51.100.33".parse().unwrap(), fresh_ts);
+
+        // Before refresh, cc=de uniq= fails with NoCandidate (de-fra-001 stale, de-fra-002 missing).
+        let pol_de_uniq = Policy::parse("cc=de;uniq=bg-job").unwrap();
+        assert!(matches!(
+            pool.acquire(&pol_de_uniq, "").await,
+            Err(PoolError::NoCandidate)
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let inv_path = dir.path().join("inventory.json");
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        let summary = pool
+            .refresh_stale_ips(
+                ip_refresh_due_age(Duration::from_secs(300)),
+                2,
+                Some(&inv_path),
+                &mut shutdown_rx,
+            )
+            .await;
+        assert!(!summary.cancelled);
+        assert_eq!(summary.candidates, 2);
+        assert_eq!(summary.probed, 2);
+        assert_eq!(summary.succeeded, 2);
+        assert_eq!(summary.failed, 0);
+
+        // Only stale/missing non-Tor slots were probed; fresh & Tor slots untouched!
+        assert_eq!(hits_de1.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_de2.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_us1.load(Ordering::SeqCst), 0);
+        assert_eq!(hits_tor.load(Ordering::SeqCst), 0);
+
+        // uniq= now succeeds for both de slots!
+        let l1 = pool.acquire(&pol_de_uniq, "").await.unwrap();
+        let l2 = pool.acquire(&pol_de_uniq, "").await.unwrap();
+        assert_ne!(l1.slot.id, l2.slot.id);
+        l1.release();
+        l2.release();
+
+        // Inventory file on disk was persisted with fresh timestamps for both probed slots.
+        let raw = std::fs::read_to_string(&inv_path).unwrap();
+        let inv: InventoryFile = serde_json::from_str(&raw).unwrap();
+        assert!(inv.slots["de-fra-001"].checked_at > stale_ts);
+        assert_eq!(inv.slots["de-fra-002"].public_ip, "198.51.100.22");
+        assert!(!inv.slots.contains_key("tor"));
+        let _ = shutdown_tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn background_ip_refresh_cancels_promptly_on_shutdown() {
+        let started = Arc::new(Notify::new());
+        let started_clone = Arc::clone(&started);
+
+        struct HangingDialer(Arc<Notify>);
+        impl Dialer for HangingDialer {
+            fn dial<'a>(
+                &'a self,
+                _host: &'a str,
+                _port: u16,
+                _timeout: Duration,
+            ) -> DialFuture<'a> {
+                let notify = Arc::clone(&self.0);
+                Box::pin(async move {
+                    notify.notify_waiters();
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "hung"))
+                })
+            }
+        }
+
+        let mut opts = test_opts();
+        opts.ip_check_url = "http://ip-check.test/ip".into();
+        opts.ip_check_timeout = Duration::from_secs(60);
+        opts.ip_refresh_interval = Duration::from_secs(300);
+        opts.ip_check_concurrency = 2;
+        opts.dialer_factory = Some(Arc::new(move |_| {
+            Ok(Arc::new(HangingDialer(Arc::clone(&started_clone))))
+        }));
+
+        let pool =
+            Pool::new_with_specs(relay_specs(), vec![dummy_entry("de-entry", "de")], opts).unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let bg_pool = pool.clone();
+        let handle = tokio::spawn(async move {
+            bg_pool.run_ip_refresh_loop(None, shutdown_rx).await;
+        });
+
+        // Wait until at least one probe dial is in flight.
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("probe should start promptly");
+
+        let t0 = Instant::now();
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_millis(500), handle)
+            .await
+            .expect("background IP refresh loop must cancel promptly")
+            .unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "shutdown took too long: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn background_ip_refresh_periodic_tick_refreshes_aged_slot() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct FastIpDialer(Arc<AtomicUsize>);
+        impl Dialer for FastIpDialer {
+            fn dial<'a>(
+                &'a self,
+                _host: &'a str,
+                _port: u16,
+                _timeout: Duration,
+            ) -> DialFuture<'a> {
+                let hits = Arc::clone(&self.0);
+                Box::pin(async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let (client, mut server) = tokio::io::duplex(4096);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 512];
+                        let _ = server.read(&mut buf).await;
+                        let body = "203.0.113.55\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = server.write_all(resp.as_bytes()).await;
+                    });
+                    Ok(DialedConn {
+                        stream: Box::pin(client),
+                        peer_addr: None,
+                        local_addr: None,
+                    })
+                })
+            }
+        }
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let mut opts = test_opts();
+        opts.ip_check_url = "http://ip-check.test/ip".into();
+        opts.ip_refresh_interval = Duration::from_millis(120); // due_age = 60ms, tick = 30ms
+        opts.ip_check_concurrency = 1;
+        opts.dialer_factory = Some(Arc::new(move |_| {
+            Ok(Arc::new(FastIpDialer(Arc::clone(&hits_clone))))
+        }));
+
+        let one_slot = specs_from_exits(vec![ExitSpec {
+            id: "de-fra-001".into(),
+            country: "de".into(),
+            city: "fra".into(),
+            provider: "mullvad".into(),
+            socks_addr: "10.124.0.1:1080".into(),
+        }]);
+        let pool =
+            Pool::new_with_specs(one_slot, vec![dummy_entry("de-entry", "de")], opts).unwrap();
+        let initial_ts = Utc::now();
+        pool.set_known_ip("de-fra-001", "203.0.113.55".parse().unwrap(), initial_ts);
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let bg_pool = pool.clone();
+        let handle = tokio::spawn(async move {
+            bg_pool.run_ip_refresh_loop(None, shutdown_rx).await;
+        });
+
+        // Wait until the periodic ticker refreshes the slot after crossing due_age (60ms).
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while hits.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            hits.load(Ordering::SeqCst) >= 1,
+            "periodic refresh tick should have probed aged slot"
+        );
+        let updated_ts = pool
+            .slots(&SlotFilter::default())
+            .into_iter()
+            .next()
+            .unwrap()
+            .ip_checked_at
+            .unwrap();
+        assert!(updated_ts > initial_ts);
+
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_millis(500), handle)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

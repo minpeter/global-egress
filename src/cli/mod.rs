@@ -719,6 +719,7 @@ async fn cmd_serve(args: &[String]) -> Result<(), String> {
         ip_check_url: cfg.pool.ip_check_url.clone(),
         ip_check_timeout: cfg.pool.ip_check_timeout,
         ip_refresh_interval: cfg.pool.ip_refresh_interval,
+        ip_check_concurrency: cfg.pool.ip_check_concurrency,
         max_conns_per_exit: cfg.pool.max_conns_per_exit,
         max_concurrent_conns: cfg.pool.max_concurrent_conns,
         new_tunnel_budget: cfg.pool.new_tunnels_per_window,
@@ -810,13 +811,49 @@ async fn cmd_serve(args: &[String]) -> Result<(), String> {
         }));
     }
 
-    // Background warmup (entries, WG preopen, embedded Tor bootstrap).
-    let warmup_pool = pool.clone();
-    let preopen = cfg.pool.preopen;
-    tokio::spawn(async move {
-        let warmed = warmup_pool.warmup(preopen).await;
-        tracing::info!(warmed, "background warmup complete");
-    });
+    // Background warmup (entries & WG preopen first, then embedded Tor bootstrap).
+    let (tunnels_ready_tx, tunnels_ready_rx) = watch::channel(false);
+    {
+        let warmup_pool = pool.clone();
+        let preopen = cfg.pool.preopen;
+        tokio::spawn(async move {
+            let warmed_tunnels = warmup_pool.warmup_tunnels(preopen).await;
+            let _ = tunnels_ready_tx.send(true);
+            let warmed_tor = warmup_pool.warmup_tor().await;
+            tracing::info!(
+                warmed = warmed_tunnels + warmed_tor,
+                tunnels = warmed_tunnels,
+                tor = warmed_tor,
+                "background warmup complete"
+            );
+        });
+    }
+
+    // Proactive background IP refresh loop (refreshes missing/stale IPs ahead of
+    // ip_refresh_interval so uniq=/not= never hit a freshness cliff).
+    if !cfg.pool.ip_refresh_interval.is_zero() && !cfg.pool.ip_check_url.trim().is_empty() {
+        let ip_pool = pool.clone();
+        let ip_inv_path = (!inv_path.is_empty()).then(|| PathBuf::from(&inv_path));
+        let mut ip_rx = shutdown_rx.clone();
+        let mut ready_rx = tunnels_ready_rx;
+        tasks.push(tokio::spawn(async move {
+            while !*ready_rx.borrow() {
+                tokio::select! {
+                    res = ip_rx.changed() => {
+                        if res.is_err() || *ip_rx.borrow() {
+                            return;
+                        }
+                    }
+                    res = ready_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            ip_pool.run_ip_refresh_loop(ip_inv_path, ip_rx).await;
+        }));
+    }
 
     // Periodic maintenance & inventory persistence loop.
     let maint_pool = pool.clone();
@@ -848,6 +885,7 @@ async fn cmd_serve(args: &[String]) -> Result<(), String> {
         let mut rrx = shutdown_rx.clone();
         tasks.push(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(refresh.interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticker.tick().await;
             loop {
                 tokio::select! {
@@ -857,11 +895,17 @@ async fn cmd_serve(args: &[String]) -> Result<(), String> {
                         }
                     }
                     _ = ticker.tick() => {
-                        match mullvad::fetch(&refresh.relays_url).await {
-                            Ok(list) => {
-                                if !refresh.relays_cache.is_empty() {
-                                    let _ = list.save(&refresh.relays_cache);
+                        let fetched = tokio::select! {
+                            res = rrx.changed() => {
+                                if res.is_err() || *rrx.borrow() {
+                                    break;
                                 }
+                                continue;
+                            }
+                            res = mullvad::fetch(&refresh.relays_url) => res,
+                        };
+                        match fetched {
+                            Ok(list) => {
                                 let exits: Vec<ExitSpec> = list
                                     .usable()
                                     .into_iter()
@@ -873,21 +917,29 @@ async fn cmd_serve(args: &[String]) -> Result<(), String> {
                                         socks_addr: r.socks_addr(),
                                     })
                                     .collect();
-                                if let Ok(res) = refresh_pool.reconcile_relay_slots(specs_from_exits(exits)) {
-                                    tracing::info!(
-                                        added = res.added,
-                                        removed = res.removed,
-                                        retained = res.retained,
-                                        "reconciled Mullvad relay slots"
-                                    );
-                                }
-                                if let Ok(new_entries) = entries::resolve_active_entries(
-                                    &refresh.bundle,
-                                    &refresh.entry_names,
-                                    refresh.entry_auto,
-                                    Some(&list),
-                                ) {
-                                    let _ = refresh_pool.reconcile_entries(new_entries);
+                                match refresh_pool.reconcile_relay_slots(specs_from_exits(exits)) {
+                                    Ok(res) => {
+                                        if !refresh.relays_cache.is_empty() {
+                                            let _ = list.save(&refresh.relays_cache);
+                                        }
+                                        tracing::info!(
+                                            added = res.added,
+                                            removed = res.removed,
+                                            retained = res.retained,
+                                            "reconciled Mullvad relay slots"
+                                        );
+                                        if let Ok(new_entries) = entries::resolve_active_entries(
+                                            &refresh.bundle,
+                                            &refresh.entry_names,
+                                            refresh.entry_auto,
+                                            Some(&list),
+                                        ) {
+                                            let _ = refresh_pool.reconcile_entries(new_entries);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, "mullvad relay reconcile skipped");
+                                    }
                                 }
                             }
                             Err(e) => {
