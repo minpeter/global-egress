@@ -294,7 +294,7 @@ async fn socks5_http_connect_forward_and_control_api_e2e() {
     // 3. Test HTTP CONNECT E2E + X-Egress-* response headers
     {
         let mut client = TcpStream::connect(http_addr).await.unwrap();
-        let cred = STANDARD.encode("cc=de;sess=http-job:proxy-secret");
+        let cred = STANDARD.encode("provider=mullvad;cc=de;sess=http-job:proxy-secret");
         let req = format!(
             "CONNECT echo.example:443 HTTP/1.1\r\nHost: echo.example:443\r\nProxy-Authorization: Basic {cred}\r\n\r\n"
         );

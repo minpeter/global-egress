@@ -9,9 +9,10 @@ pub mod socks5;
 use crate::netguard::{self, Guard, GuardError};
 use crate::policy::Policy;
 use crate::pool::metrics::{RequestObservation, RequestResult, TimeoutPhase};
-use crate::pool::spec::DialedConn;
+use crate::pool::spec::{DialedConn, Kind};
 use crate::pool::{Lease, Pool, PoolError};
 use ipnet::IpNet;
+use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -114,10 +115,15 @@ impl ProxyDeps {
 
         let attempts = self.dial_attempts.max(1);
         let mut last_err: Option<UpstreamError> = None;
+        let mut avoid_entries: HashSet<String> = HashSet::new();
 
         for attempt in 0..attempts {
             let acq_start = Instant::now();
-            let lease = match self.pool.acquire(pol, host).await {
+            let lease = match self
+                .pool
+                .acquire_avoiding_entries(pol, host, &avoid_entries)
+                .await
+            {
                 Ok(l) => l,
                 Err(err) => {
                     let result = result_for_pool_error(&err);
@@ -167,21 +173,42 @@ impl ProxyDeps {
                 }
                 Err(io_err) => {
                     let is_timeout = io_err.kind() == io::ErrorKind::TimedOut;
+                    let is_entry_error = lease.slot.kind == Kind::RelaySocks
+                        && !lease.entry_id.is_empty()
+                        && !crate::pool::is_destination_refused(&io_err);
                     self.pool.note_dial_failure(&lease, &io_err);
+                    if is_entry_error {
+                        avoid_entries.insert(lease.entry_id.clone());
+                    }
                     tracing::debug!(
                         attempt = attempt + 1,
                         policy = %pol.log_string(),
                         slot = %lease.slot.id,
+                        entry = %lease.entry_id,
                         elapsed_ms = acq_start.elapsed().as_millis() as u64,
                         error_kind = ?io_err.kind(),
                         "upstream dial failed"
                     );
+                    let slot_id = lease.slot.id.clone();
                     let selected_cc = lease.selected_country.clone();
                     let entry_opt = (!lease.entry_id.is_empty()).then(|| lease.entry_id.clone());
                     lease.release();
 
-                    let is_last = attempt + 1 >= attempts || !pol.slot.is_empty();
-                    if is_last {
+                    let can_retry = if attempt + 1 >= attempts {
+                        false
+                    } else if !pol.slot.is_empty() {
+                        is_entry_error
+                            && self.pool.can_retry_pinned_slot_entry(
+                                &slot_id,
+                                pol,
+                                host,
+                                &avoid_entries,
+                            )
+                    } else {
+                        true
+                    };
+
+                    if !can_retry {
                         self.pool.observe_request(RequestObservation {
                             result: if is_timeout {
                                 RequestResult::Timeout
@@ -465,5 +492,374 @@ mod tests {
         let copied = copy_with_idle(&mut reader, &mut writer, Duration::from_millis(40)).await;
         assert_eq!(copied, 0);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    mod pinned_slot_retry_tests {
+        use super::*;
+        use crate::catalog::Slot;
+        use crate::config::Socks5ProviderConfig;
+        use crate::pool::PoolOptions;
+        use crate::pool::inventory::SlotFilter;
+        use crate::pool::spec::{
+            DialFuture, Dialer, ExitSpec, specs_from_direct_socks, specs_from_exits,
+        };
+        use crate::socksdial::SocksDialError;
+        use std::net::Ipv4Addr;
+        use std::sync::Mutex;
+
+        enum DialOutcome {
+            Ok,
+            EntryBrokenPipe,
+            EntryTimeout,
+            DestinationRefused,
+        }
+
+        struct RecordingDialer {
+            label: String,
+            log: Arc<Mutex<Vec<String>>>,
+            outcome: DialOutcome,
+        }
+
+        impl Dialer for RecordingDialer {
+            fn dial<'a>(
+                &'a self,
+                _host: &'a str,
+                _port: u16,
+                _timeout: Duration,
+            ) -> DialFuture<'a> {
+                let label = self.label.clone();
+                let log = Arc::clone(&self.log);
+                let err = match self.outcome {
+                    DialOutcome::Ok => None,
+                    DialOutcome::EntryBrokenPipe => Some(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "entry tunnel reset",
+                    )),
+                    DialOutcome::EntryTimeout => {
+                        Some(io::Error::new(io::ErrorKind::TimedOut, "entry timed out"))
+                    }
+                    DialOutcome::DestinationRefused => Some(io::Error::other(
+                        SocksDialError::DestinationRefused("connection refused".into()),
+                    )),
+                };
+                Box::pin(async move {
+                    log.lock().unwrap().push(label);
+                    if let Some(e) = err {
+                        return Err(e);
+                    }
+                    let (a, _b) = tokio::io::duplex(1024);
+                    Ok(DialedConn {
+                        stream: Box::pin(a),
+                        peer_addr: None,
+                        local_addr: None,
+                    })
+                })
+            }
+        }
+
+        fn dummy_entry(id: &str, cc: &str) -> Slot {
+            Slot {
+                id: id.into(),
+                country: cc.into(),
+                city: format!("{cc}-city"),
+                private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+                addresses: vec![IpAddr::V4(Ipv4Addr::new(10, 64, 0, 2))],
+                dns: vec![IpAddr::V4(Ipv4Addr::new(10, 64, 0, 1))],
+                mtu: 1420,
+                peer_public_key: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=".into(),
+                peer_preshared_key: None,
+                endpoint: "198.51.100.1:51820".into(),
+                allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+                device: String::new(),
+                source: "test.conf".into(),
+            }
+        }
+
+        fn jp_relay_specs() -> Vec<crate::pool::spec::Spec> {
+            specs_from_exits(vec![
+                ExitSpec {
+                    id: "jp-tyo-wg-socks5-201".into(),
+                    country: "jp".into(),
+                    city: "tyo".into(),
+                    provider: "mullvad".into(),
+                    socks_addr: "10.124.0.1:1080".into(),
+                },
+                ExitSpec {
+                    id: "jp-tyo-wg-socks5-202".into(),
+                    country: "jp".into(),
+                    city: "tyo".into(),
+                    provider: "mullvad".into(),
+                    socks_addr: "10.124.0.2:1080".into(),
+                },
+            ])
+        }
+
+        fn test_deps(pool: Pool, dial_attempts: usize) -> ProxyDeps {
+            ProxyDeps {
+                pool,
+                guard: Arc::new(Guard::new(None, &[]).unwrap()),
+                allowed_clients: Vec::new(),
+                password: String::new(),
+                require_auth: false,
+                require_policy: false,
+                dial_timeout: Duration::from_secs(2),
+                dial_attempts,
+                idle_timeout: Duration::from_secs(5),
+            }
+        }
+
+        #[tokio::test]
+        async fn pinned_relay_socks_slot_retries_over_alternate_entry_on_entry_failure() {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let log_clone = Arc::clone(&log);
+
+            let opts = PoolOptions {
+                rng_seed: Some(1),
+                entry_explore_rate: 0.0,
+                entry_dialer_factory: Some(Arc::new(move |entry| {
+                    let outcome = if entry.id == "jp-tyo-wg-201" {
+                        DialOutcome::EntryBrokenPipe
+                    } else {
+                        DialOutcome::Ok
+                    };
+                    Ok(Arc::new(RecordingDialer {
+                        label: entry.id.clone(),
+                        log: Arc::clone(&log_clone),
+                        outcome,
+                    }))
+                })),
+                ..PoolOptions::default()
+            };
+
+            let pool = Pool::new_with_specs(
+                jp_relay_specs(),
+                vec![
+                    dummy_entry("jp-tyo-wg-201", "jp"),
+                    dummy_entry("us-lax-wg-001", "us"),
+                    dummy_entry("nl-ams-wg-004", "nl"),
+                ],
+                opts,
+            )
+            .unwrap();
+
+            let deps = test_deps(pool.clone(), 3);
+            let pol = Policy::parse("slot=jp-tyo-wg-socks5-201").unwrap();
+            let (lease, _conn) = deps
+                .connect_upstream(&pol, "example.com", 443)
+                .await
+                .expect("pinned relay-socks slot should succeed over alternate entry");
+
+            assert_eq!(lease.slot.id, "jp-tyo-wg-socks5-201");
+            assert_ne!(lease.entry_id, "jp-tyo-wg-201");
+            let tried = log.lock().unwrap().clone();
+            assert_eq!(tried.len(), 2);
+            assert_eq!(tried[0], "jp-tyo-wg-201");
+            assert_eq!(tried[1], lease.entry_id);
+
+            // Failed entry blamed, pinned exit slot untouched.
+            let jp_entry = pool
+                .entries()
+                .into_iter()
+                .find(|e| e.id == "jp-tyo-wg-201")
+                .unwrap();
+            assert_eq!(jp_entry.failures, 1);
+            let pinned_slot = pool
+                .slots(&SlotFilter::default())
+                .into_iter()
+                .find(|s| s.id == "jp-tyo-wg-socks5-201")
+                .unwrap();
+            assert_eq!(pinned_slot.failures, 0);
+            lease.release();
+        }
+
+        #[tokio::test]
+        async fn pinned_relay_socks_slot_retries_through_multiple_failed_entries_to_third() {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let log_clone = Arc::clone(&log);
+
+            let opts = PoolOptions {
+                rng_seed: Some(2),
+                entry_explore_rate: 0.0,
+                entry_dialer_factory: Some(Arc::new(move |entry| {
+                    let outcome = match entry.id.as_str() {
+                        "jp-tyo-wg-201" => DialOutcome::EntryTimeout,
+                        "us-lax-wg-001" => DialOutcome::EntryBrokenPipe,
+                        _ => DialOutcome::Ok,
+                    };
+                    Ok(Arc::new(RecordingDialer {
+                        label: entry.id.clone(),
+                        log: Arc::clone(&log_clone),
+                        outcome,
+                    }))
+                })),
+                ..PoolOptions::default()
+            };
+
+            let pool = Pool::new_with_specs(
+                jp_relay_specs(),
+                vec![
+                    dummy_entry("jp-tyo-wg-201", "jp"),
+                    dummy_entry("us-lax-wg-001", "us"),
+                    dummy_entry("nl-ams-wg-004", "nl"),
+                ],
+                opts,
+            )
+            .unwrap();
+
+            let deps = test_deps(pool, 3);
+            let pol = Policy::parse("slot=jp-tyo-wg-socks5-201").unwrap();
+            let (lease, _conn) = deps
+                .connect_upstream(&pol, "example.com", 443)
+                .await
+                .expect("should reach third healthy entry");
+
+            assert_eq!(lease.slot.id, "jp-tyo-wg-socks5-201");
+            assert_eq!(lease.entry_id, "nl-ams-wg-004");
+            let tried = log.lock().unwrap().clone();
+            assert_eq!(tried.len(), 3);
+            let unique_entries: HashSet<_> = tried.iter().cloned().collect();
+            assert_eq!(unique_entries.len(), 3);
+            lease.release();
+        }
+
+        #[tokio::test]
+        async fn pinned_relay_socks_slot_does_not_retry_on_destination_refused() {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let log_clone = Arc::clone(&log);
+
+            let opts = PoolOptions {
+                rng_seed: Some(3),
+                entry_explore_rate: 0.0,
+                entry_dialer_factory: Some(Arc::new(move |entry| {
+                    let outcome = if entry.id == "jp-tyo-wg-201" {
+                        DialOutcome::DestinationRefused
+                    } else {
+                        DialOutcome::Ok
+                    };
+                    Ok(Arc::new(RecordingDialer {
+                        label: entry.id.clone(),
+                        log: Arc::clone(&log_clone),
+                        outcome,
+                    }))
+                })),
+                ..PoolOptions::default()
+            };
+
+            let pool = Pool::new_with_specs(
+                jp_relay_specs(),
+                vec![
+                    dummy_entry("jp-tyo-wg-201", "jp"),
+                    dummy_entry("us-lax-wg-001", "us"),
+                    dummy_entry("nl-ams-wg-004", "nl"),
+                ],
+                opts,
+            )
+            .unwrap();
+
+            let deps = test_deps(pool.clone(), 3);
+            let pol = Policy::parse("slot=jp-tyo-wg-socks5-201").unwrap();
+            let err = deps
+                .connect_upstream(&pol, "example.com", 443)
+                .await
+                .err()
+                .expect("DestinationRefused must fail immediately without retry");
+            assert!(matches!(err, UpstreamError::Dial(_)));
+
+            let tried = log.lock().unwrap().clone();
+            assert_eq!(tried, vec!["jp-tyo-wg-201".to_string()]);
+
+            // DestinationRefused blames the exit slot, NOT the entry tunnel.
+            let jp_entry = pool
+                .entries()
+                .into_iter()
+                .find(|e| e.id == "jp-tyo-wg-201")
+                .unwrap();
+            assert_eq!(jp_entry.failures, 0);
+            let pinned_slot = pool
+                .slots(&SlotFilter::default())
+                .into_iter()
+                .find(|s| s.id == "jp-tyo-wg-socks5-201")
+                .unwrap();
+            assert_eq!(pinned_slot.failures, 1);
+        }
+
+        #[tokio::test]
+        async fn pinned_relay_socks_slot_does_not_retry_without_alternate_healthy_entry() {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let log_clone = Arc::clone(&log);
+
+            let opts = PoolOptions {
+                rng_seed: Some(4),
+                entry_explore_rate: 0.0,
+                entry_dialer_factory: Some(Arc::new(move |entry| {
+                    Ok(Arc::new(RecordingDialer {
+                        label: entry.id.clone(),
+                        log: Arc::clone(&log_clone),
+                        outcome: DialOutcome::EntryBrokenPipe,
+                    }))
+                })),
+                ..PoolOptions::default()
+            };
+
+            let pool = Pool::new_with_specs(
+                jp_relay_specs(),
+                vec![dummy_entry("jp-tyo-wg-201", "jp")],
+                opts,
+            )
+            .unwrap();
+
+            let deps = test_deps(pool, 3);
+            let pol = Policy::parse("slot=jp-tyo-wg-socks5-201").unwrap();
+            assert!(
+                deps.connect_upstream(&pol, "example.com", 443)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                *log.lock().unwrap(),
+                vec!["jp-tyo-wg-201".to_string()],
+                "should not retry the same failed entry when no alternate healthy entry exists"
+            );
+        }
+
+        #[tokio::test]
+        async fn pinned_non_relay_socks_slot_does_not_retry() {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let log_clone = Arc::clone(&log);
+
+            let specs = specs_from_direct_socks(
+                "s5-ext",
+                &Socks5ProviderConfig {
+                    url: url::Url::parse("socks5://127.0.0.1:1080").unwrap(),
+                    host_port: "127.0.0.1:1080".into(),
+                    username: "u".into(),
+                    password: "p".into(),
+                    country: "jp".into(),
+                    city: String::new(),
+                    sessions: 1,
+                },
+            );
+            let opts = PoolOptions {
+                rng_seed: Some(5),
+                dialer_factory: Some(Arc::new(move |spec| {
+                    Ok(Arc::new(RecordingDialer {
+                        label: spec.id.clone(),
+                        log: Arc::clone(&log_clone),
+                        outcome: DialOutcome::EntryBrokenPipe,
+                    }))
+                })),
+                ..PoolOptions::default()
+            };
+
+            let pool = Pool::new_with_specs(specs, Vec::new(), opts).unwrap();
+            let deps = test_deps(pool, 3);
+            let pol = Policy::parse("slot=s5-ext").unwrap();
+            assert!(
+                deps.connect_upstream(&pol, "example.com", 443)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(*log.lock().unwrap(), vec!["s5-ext".to_string()]);
+        }
     }
 }
