@@ -522,7 +522,7 @@ struct PoolState {
     order: Vec<String>,
     entries: Vec<EntryState>,
     sessions: HashMap<String, SessionBinding>,
-    pending_sessions: HashSet<String>,
+    pending_sessions: HashMap<String, String>,
     batches: HashMap<String, BatchState>,
     next_batch_gen: u64,
     ip_cooldowns: HashMap<String, HashMap<IpAddr, Instant>>,
@@ -612,7 +612,7 @@ impl Pool {
                 order,
                 entries: entry_states,
                 sessions: HashMap::new(),
-                pending_sessions: HashSet::new(),
+                pending_sessions: HashMap::new(),
                 batches: HashMap::new(),
                 next_batch_gen: 1,
                 ip_cooldowns: HashMap::new(),
@@ -646,6 +646,19 @@ impl Pool {
 
     /// Acquires a ready egress [`Lease`] matching `pol` for `target`.
     pub async fn acquire(&self, pol: &Policy, target: &str) -> Result<Lease, PoolError> {
+        self.acquire_avoiding_entries(pol, target, &HashSet::new())
+            .await
+    }
+
+    /// Acquires a ready egress [`Lease`] matching `pol` for `target`, steering
+    /// `Kind::RelaySocks` entry tunnel selection away from `avoid_entries` when
+    /// alternate healthy entry tunnels are available.
+    pub(crate) async fn acquire_avoiding_entries(
+        &self,
+        pol: &Policy,
+        target: &str,
+        avoid_entries: &HashSet<String>,
+    ) -> Result<Lease, PoolError> {
         let health_target = if !pol.health_scope.is_empty() {
             pol.health_scope.trim().to_ascii_lowercase()
         } else {
@@ -655,7 +668,13 @@ impl Pool {
             self.pick(pol, &health_target)?;
 
         let dial_res = self
-            .ensure_dialer(&spec, pol, &selected_country, tor_session_key.as_deref())
+            .ensure_dialer(
+                &spec,
+                pol,
+                &selected_country,
+                tor_session_key.as_deref(),
+                avoid_entries,
+            )
             .await;
 
         match dial_res {
@@ -682,6 +701,35 @@ impl Pool {
                 Err(err)
             }
         }
+    }
+
+    /// Reports whether a pinned `slot=` `Kind::RelaySocks` slot is still healthy
+    /// and another healthy entry tunnel outside `avoid_entries` is available to
+    /// retry through.
+    pub(crate) fn can_retry_pinned_slot_entry(
+        &self,
+        slot_id: &str,
+        pol: &Policy,
+        target: &str,
+        avoid_entries: &HashSet<String>,
+    ) -> bool {
+        let health_target = if !pol.health_scope.is_empty() {
+            pol.health_scope.trim().to_ascii_lowercase()
+        } else {
+            target.trim().to_ascii_lowercase()
+        };
+        let now = Instant::now();
+        let st = self.inner.state.lock().unwrap();
+        let slot_healthy = st.slots.get(slot_id).is_some_and(|slot| {
+            slot.spec.kind == Kind::RelaySocks
+                && self.slot_healthy_locked(&st, slot, pol, &health_target, now)
+        });
+        if !slot_healthy {
+            return false;
+        }
+        st.entries.iter().any(|e| {
+            e.disabled_until.is_none_or(|u| now >= u) && !avoid_entries.contains(&e.spec.id)
+        })
     }
 
     #[allow(clippy::type_complexity)]
@@ -787,9 +835,10 @@ impl Pool {
             return Ok((spec, reservation, public_ip, selected_cc, tor_key));
         }
 
-        // 3. Target preferred ring (when target/health_scope is non-empty and not `uniq=`)
+        // 3. Target preferred ring (when target/health_scope is non-empty and not `uniq=` or brand-new `sess=`)
         if !target.is_empty()
             && pol.unique_batch.is_empty()
+            && pol.session.is_empty()
             && let Some(pref_sid) = self.pick_preferred_locked(&mut st, pol, target, now, wall_now)
             && self.check_capacity_locked(&st, &pref_sid).is_ok()
         {
@@ -900,13 +949,26 @@ impl Pool {
 
         // Prefer ready (already-open WG, RelaySocks, DirectSocks, Tor) slots over
         // opening a cold WireGuard tunnel unless no ready candidate exists.
+        // When binding a brand-new sticky session (`sess=`), prefer candidates
+        // with the fewest active sticky sessions (slot and non-rotating public IP)
+        // so distinct sticky sessions disperse across distinct slots and IPs.
         let chosen_sid = if !ready_candidates.is_empty() {
-            let idx = st.rng.random_range(0..ready_candidates.len());
-            ready_candidates.swap_remove(idx)
+            let mut pool_candidates = if !pol.session.is_empty() {
+                filter_least_used_session_candidates(&st, ready_candidates, &pol.session, now)
+            } else {
+                ready_candidates
+            };
+            let idx = st.rng.random_range(0..pool_candidates.len());
+            pool_candidates.swap_remove(idx)
         } else {
             self.ensure_open_slot_capacity_locked(&mut st, now)?;
-            let idx = st.rng.random_range(0..cold_candidates.len());
-            cold_candidates.swap_remove(idx)
+            let mut pool_candidates = if !pol.session.is_empty() {
+                filter_least_used_session_candidates(&st, cold_candidates, &pol.session, now)
+            } else {
+                cold_candidates
+            };
+            let idx = st.rng.random_range(0..pool_candidates.len());
+            pool_candidates.swap_remove(idx)
         };
 
         let pick_idx = if pol.countries.len() > 1 {
@@ -1161,11 +1223,14 @@ impl Pool {
         if !pol.session.is_empty() && !st.sessions.contains_key(&pol.session) {
             if self.inner.opts.max_sessions > 0
                 && st.sessions.len() + st.pending_sessions.len() >= self.inner.opts.max_sessions
-                && !st.pending_sessions.contains(&pol.session)
+                && !st.pending_sessions.contains_key(&pol.session)
             {
                 return Err(PoolError::SessionFull);
             }
-            if st.pending_sessions.insert(pol.session.clone()) {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                st.pending_sessions.entry(pol.session.clone())
+            {
+                entry.insert(sid.to_string());
                 pending_session = Some(pol.session.clone());
             }
         }
@@ -1300,6 +1365,7 @@ impl Pool {
         _pol: &Policy,
         selected_country: &str,
         tor_session_key: Option<&str>,
+        avoid_entries: &HashSet<String>,
     ) -> Result<(Arc<dyn Dialer>, String), PoolError> {
         if let Some(ref factory) = self.inner.opts.dialer_factory {
             // Still enforce tunnel open budget for cold WireGuard specs in tests!
@@ -1311,7 +1377,7 @@ impl Pool {
                 PoolError::Upstream(e.to_string())
             })?;
             let entry_id = if spec.kind == Kind::RelaySocks {
-                self.pick_best_entry_id(selected_country)
+                self.pick_best_entry_id(selected_country, avoid_entries)
                     .unwrap_or_default()
             } else {
                 String::new()
@@ -1325,7 +1391,49 @@ impl Pool {
                 Ok((Arc::new(WgDialer { tunnel }), String::new()))
             }
             Kind::RelaySocks => {
-                let (entry_id, tunnel) = self.ensure_entry_open(selected_country).await?;
+                if let Some(ref entry_factory) = self.inner.opts.entry_dialer_factory {
+                    let ordered_specs: Vec<Slot> = {
+                        let mut st = self.inner.state.lock().unwrap();
+                        let ids = self.ordered_entry_ids_locked(
+                            &mut st,
+                            selected_country,
+                            avoid_entries,
+                            avoid_entries.is_empty(),
+                        );
+                        ids.into_iter()
+                            .filter_map(|id| {
+                                st.entries
+                                    .iter()
+                                    .find(|e| e.spec.id == id)
+                                    .map(|e| e.spec.clone())
+                            })
+                            .collect()
+                    };
+                    let mut last_err = String::from("no healthy entry tunnels");
+                    for entry_slot in ordered_specs {
+                        match entry_factory(&entry_slot) {
+                            Ok(dialer) => return Ok((dialer, entry_slot.id)),
+                            Err(e) => {
+                                let msg = e.to_string();
+                                let mut st = self.inner.state.lock().unwrap();
+                                *st.metrics
+                                    .entry_failures
+                                    .entry(EntryFailureReason::Open)
+                                    .or_default() += 1;
+                                if let Some(entry) =
+                                    st.entries.iter_mut().find(|en| en.spec.id == entry_slot.id)
+                                {
+                                    penalize_entry(entry, &msg, self.inner.opts.failure_cooldown);
+                                }
+                                last_err = msg;
+                            }
+                        }
+                    }
+                    return Err(PoolError::Upstream(last_err));
+                }
+                let (entry_id, tunnel) = self
+                    .ensure_entry_open(selected_country, avoid_entries)
+                    .await?;
                 let dialer = Arc::new(RelaySocksDialer {
                     pool: self.clone(),
                     entry_id: entry_id.clone(),
@@ -1383,14 +1491,67 @@ impl Pool {
         Ok(())
     }
 
-    fn pick_best_entry_id(&self, exit_country: &str) -> Option<String> {
+    fn ordered_entry_ids_locked(
+        &self,
+        st: &mut PoolState,
+        exit_country: &str,
+        avoid_entries: &HashSet<String>,
+        allow_explore: bool,
+    ) -> Vec<String> {
         let now = Instant::now();
-        let st = self.inner.state.lock().unwrap();
-        st.entries
+        let mut candidates: Vec<(usize, Duration)> = st
+            .entries
             .iter()
-            .filter(|e| e.disabled_until.is_none_or(|u| now >= u))
-            .min_by_key(|e| e.score(exit_country))
-            .map(|e| e.spec.id.clone())
+            .enumerate()
+            .filter(|(_, e)| {
+                e.disabled_until.is_none_or(|u| now >= u) && !avoid_entries.contains(&e.spec.id)
+            })
+            .map(|(idx, e)| (idx, e.score(exit_country)))
+            .collect();
+        if candidates.is_empty() && !avoid_entries.is_empty() {
+            // Prefer non-avoided entries (even if cooling down) over entries
+            // that already failed in this request.
+            candidates = st
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| !avoid_entries.contains(&e.spec.id))
+                .map(|(idx, e)| (idx, e.score(exit_country)))
+                .collect();
+        }
+        if candidates.is_empty() {
+            // Fall back to all entries if all are temporarily cooling down or avoided.
+            candidates = st
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(idx, e)| (idx, e.score(exit_country)))
+                .collect();
+        }
+        candidates.sort_by_key(|&(_, score)| score);
+        if allow_explore
+            && candidates.len() > 1
+            && self.inner.opts.entry_explore_rate > 0.0
+            && st.rng.random_range(0.0..1.0) < self.inner.opts.entry_explore_rate
+        {
+            let swap_idx = st.rng.random_range(1..candidates.len());
+            candidates.swap(0, swap_idx);
+        }
+        candidates
+            .into_iter()
+            .map(|(idx, _)| st.entries[idx].spec.id.clone())
+            .collect()
+    }
+
+    fn pick_best_entry_id(
+        &self,
+        exit_country: &str,
+        avoid_entries: &HashSet<String>,
+    ) -> Option<String> {
+        let mut st = self.inner.state.lock().unwrap();
+        self.ordered_entry_ids_locked(&mut st, exit_country, avoid_entries, false)
+            .into_iter()
+            .next()
     }
 
     async fn ensure_wg_open(&self, spec: &Spec) -> Result<Arc<Tunnel>, PoolError> {
@@ -1508,38 +1669,16 @@ impl Pool {
     async fn ensure_entry_open(
         &self,
         exit_country: &str,
+        avoid_entries: &HashSet<String>,
     ) -> Result<(String, Arc<Tunnel>), PoolError> {
         let ordered_ids: Vec<String> = {
-            let now = Instant::now();
             let mut st = self.inner.state.lock().unwrap();
-            let mut candidates: Vec<(usize, Duration)> = st
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| e.disabled_until.is_none_or(|u| now >= u))
-                .map(|(idx, e)| (idx, e.score(exit_country)))
-                .collect();
-            if candidates.is_empty() {
-                // Fall back to all entries if all are temporarily cooling down.
-                candidates = st
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, e)| (idx, e.score(exit_country)))
-                    .collect();
-            }
-            candidates.sort_by_key(|&(_, score)| score);
-            if candidates.len() > 1
-                && self.inner.opts.entry_explore_rate > 0.0
-                && st.rng.random_range(0.0..1.0) < self.inner.opts.entry_explore_rate
-            {
-                let swap_idx = st.rng.random_range(1..candidates.len());
-                candidates.swap(0, swap_idx);
-            }
-            candidates
-                .into_iter()
-                .map(|(idx, _)| st.entries[idx].spec.id.clone())
-                .collect()
+            self.ordered_entry_ids_locked(
+                &mut st,
+                exit_country,
+                avoid_entries,
+                avoid_entries.is_empty(),
+            )
         };
 
         let mut last_err = String::from("no healthy entry tunnels");
@@ -1681,10 +1820,7 @@ impl Pool {
     /// entry tunnel (when entry-side fault) or the exit slot (when
     /// [`SocksDialError::DestinationRefused`] proves the entry worked).
     pub fn note_dial_failure(&self, lease: &Lease, err: &io::Error) {
-        let is_dest_refused = err
-            .get_ref()
-            .and_then(|inner| inner.downcast_ref::<SocksDialError>())
-            .is_some_and(SocksDialError::is_destination_refused);
+        let is_dest_refused = is_destination_refused(err);
 
         if !lease.entry_id.is_empty() && !is_dest_refused {
             let mut st = self.inner.state.lock().unwrap();
@@ -2450,8 +2586,15 @@ impl Pool {
         };
 
         let pol = Policy::default();
+        let empty_avoid = HashSet::new();
         let dialer = match self
-            .ensure_dialer(&spec, &pol, &spec.country, spec.tor_session.as_deref())
+            .ensure_dialer(
+                &spec,
+                &pol,
+                &spec.country,
+                spec.tor_session.as_deref(),
+                &empty_avoid,
+            )
             .await
         {
             Ok((d, _)) => d,
@@ -3291,6 +3434,84 @@ impl Pool {
             entry.record_latency(exit_country, observed);
         }
     }
+}
+
+pub(crate) fn is_destination_refused(err: &io::Error) -> bool {
+    err.get_ref()
+        .and_then(|inner| inner.downcast_ref::<SocksDialError>())
+        .is_some_and(SocksDialError::is_destination_refused)
+}
+
+/// Filters `candidates` down to those with the fewest active live sticky
+/// sessions bound to their `slot_id` and non-rotating measured `public_ip`.
+/// Candidates with 0 active sessions on both slot and IP rank strictly first.
+fn filter_least_used_session_candidates(
+    st: &PoolState,
+    candidates: Vec<String>,
+    session_name: &str,
+    now: Instant,
+) -> Vec<String> {
+    if candidates.len() <= 1 {
+        return candidates;
+    }
+
+    let mut slot_sessions: HashMap<&str, usize> = HashMap::new();
+    let mut ip_sessions: HashMap<IpAddr, usize> = HashMap::new();
+
+    for (name, binding) in &st.sessions {
+        if now >= binding.expires_at || name == session_name {
+            continue;
+        }
+        *slot_sessions.entry(binding.slot_id.as_str()).or_default() += 1;
+        if let Some(slot) = st.slots.get(&binding.slot_id)
+            && !slot.spec.rotating
+            && let Some(ip) = slot.public_ip
+        {
+            *ip_sessions.entry(ip).or_default() += 1;
+        }
+    }
+    for (name, sid) in &st.pending_sessions {
+        if name == session_name || st.sessions.contains_key(name) {
+            continue;
+        }
+        *slot_sessions.entry(sid.as_str()).or_default() += 1;
+        if let Some(slot) = st.slots.get(sid)
+            && !slot.spec.rotating
+            && let Some(ip) = slot.public_ip
+        {
+            *ip_sessions.entry(ip).or_default() += 1;
+        }
+    }
+
+    let mut best_key: Option<(usize, usize)> = None;
+    let mut best: Vec<String> = Vec::new();
+    for sid in candidates {
+        let slot_cnt = slot_sessions.get(sid.as_str()).copied().unwrap_or(0);
+        let ip_cnt = st
+            .slots
+            .get(&sid)
+            .filter(|s| !s.spec.rotating)
+            .and_then(|s| s.public_ip)
+            .and_then(|ip| ip_sessions.get(&ip).copied())
+            .unwrap_or(0);
+        let key = (ip_cnt.max(slot_cnt), slot_cnt);
+        match best_key {
+            None => {
+                best_key = Some(key);
+                best.push(sid);
+            }
+            Some(cur) if key < cur => {
+                best_key = Some(key);
+                best.clear();
+                best.push(sid);
+            }
+            Some(cur) if key == cur => {
+                best.push(sid);
+            }
+            Some(_) => {}
+        }
+    }
+    best
 }
 
 fn slot_supports_background_ip_refresh(slot: &SlotState, mono_now: Instant) -> bool {
@@ -4653,5 +4874,194 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    fn jp_dispersion_specs() -> Vec<Spec> {
+        specs_from_exits(vec![
+            ExitSpec {
+                id: "jp-tyo-001".into(),
+                country: "jp".into(),
+                city: "tyo".into(),
+                provider: "mullvad".into(),
+                socks_addr: "10.124.0.1:1080".into(),
+            },
+            ExitSpec {
+                id: "jp-tyo-002".into(),
+                country: "jp".into(),
+                city: "tyo".into(),
+                provider: "mullvad".into(),
+                socks_addr: "10.124.0.2:1080".into(),
+            },
+            ExitSpec {
+                id: "jp-tyo-003".into(),
+                country: "jp".into(),
+                city: "tyo".into(),
+                provider: "mullvad".into(),
+                socks_addr: "10.124.0.3:1080".into(),
+            },
+            ExitSpec {
+                id: "jp-tyo-004".into(),
+                country: "jp".into(),
+                city: "tyo".into(),
+                provider: "mullvad".into(),
+                socks_addr: "10.124.0.4:1080".into(),
+            },
+        ])
+    }
+
+    #[tokio::test]
+    async fn brand_new_sticky_sessions_disperse_across_distinct_slots_and_ips_ignoring_preferred() {
+        for seed in 0..8u64 {
+            let mut opts = test_opts();
+            opts.rng_seed = Some(seed);
+            let pool = Pool::new_with_specs(
+                jp_dispersion_specs(),
+                vec![dummy_entry("jp-entry", "jp")],
+                opts,
+            )
+            .unwrap();
+
+            // jp-tyo-001 and jp-tyo-002 deliberately share one public IP so the test
+            // verifies both distinct-slot AND distinct-IP dispersion.
+            pool.set_known_ip("jp-tyo-001", "198.51.100.1".parse().unwrap(), Utc::now());
+            pool.set_known_ip("jp-tyo-002", "198.51.100.1".parse().unwrap(), Utc::now());
+            pool.set_known_ip("jp-tyo-003", "198.51.100.2".parse().unwrap(), Utc::now());
+            pool.set_known_ip("jp-tyo-004", "198.51.100.3".parse().unwrap(), Utc::now());
+
+            // Warm the preferred ring for the target host onto jp-tyo-001.
+            pool.prefer(PreferInput {
+                slot: "jp-tyo-001".into(),
+                target: "api.example.com".into(),
+                ttl: Some(Duration::from_secs(300)),
+                ..Default::default()
+            })
+            .unwrap();
+
+            // Non-sticky requests must still use the warm preferred slot.
+            let plain_pol = Policy::parse("provider=mullvad;cc=jp").unwrap();
+            let plain = pool.acquire(&plain_pol, "api.example.com").await.unwrap();
+            assert_eq!(plain.slot.id, "jp-tyo-001", "seed {seed}");
+            plain.release();
+
+            // 3 distinct brand-new sticky sessions targeting the same host must bind
+            // to 3 distinct slots AND all 3 distinct public IPs.
+            let mut bound: Vec<(String, String, IpAddr)> = Vec::new();
+            let mut seen_slots = HashSet::new();
+            let mut seen_ips = HashSet::new();
+            for i in 1..=3 {
+                let sess = format!("acc-{i}");
+                let pol = Policy::parse(&format!("provider=mullvad;cc=jp;sess={sess}")).unwrap();
+                let lease = pool.acquire(&pol, "api.example.com").await.unwrap();
+                let ip = lease.public_ip.expect("known public ip");
+                assert!(
+                    seen_slots.insert(lease.slot.id.clone()),
+                    "seed {seed}: duplicate slot {} for {sess}",
+                    lease.slot.id
+                );
+                assert!(
+                    seen_ips.insert(ip),
+                    "seed {seed}: duplicate IP {ip} for {sess}"
+                );
+                bound.push((sess, lease.slot.id.clone(), ip));
+                lease.release();
+            }
+            assert_eq!(seen_slots.len(), 3);
+            assert_eq!(seen_ips.len(), 3);
+
+            // Repeated requests for each sticky session stay strictly pinned to its bound slot.
+            for (sess, expected_slot, expected_ip) in &bound {
+                let pol = Policy::parse(&format!("provider=mullvad;cc=jp;sess={sess}")).unwrap();
+                for _ in 0..2 {
+                    let lease = pool.acquire(&pol, "api.example.com").await.unwrap();
+                    assert_eq!(lease.slot.id, *expected_slot, "seed {seed} sess {sess}");
+                    assert_eq!(
+                        lease.public_ip,
+                        Some(*expected_ip),
+                        "seed {seed} sess {sess}"
+                    );
+                    lease.release();
+                }
+            }
+
+            // A 4th brand-new sticky session prefers the remaining unused slot
+            // (0 slot bindings) even though all 3 distinct IPs already have 1 session.
+            let pol4 = Policy::parse("provider=mullvad;cc=jp;sess=acc-4").unwrap();
+            let l4 = pool.acquire(&pol4, "api.example.com").await.unwrap();
+            assert!(
+                seen_slots.insert(l4.slot.id.clone()),
+                "seed {seed}: 4th session should pick unused 4th slot, got {}",
+                l4.slot.id
+            );
+            l4.release();
+
+            // Non-sticky requests targeting the same host still use the preferred slot.
+            let plain2 = pool.acquire(&plain_pol, "api.example.com").await.unwrap();
+            assert_eq!(plain2.slot.id, "jp-tyo-001", "seed {seed}");
+            plain2.release();
+        }
+    }
+
+    #[tokio::test]
+    async fn brand_new_sticky_sessions_disperse_without_known_ips_and_while_pending() {
+        let mut opts = test_opts();
+        opts.rng_seed = Some(11);
+        let pool = Pool::new_with_specs(
+            jp_dispersion_specs(),
+            vec![dummy_entry("jp-entry", "jp")],
+            opts,
+        )
+        .unwrap();
+
+        // Even before any IP probe populates public_ip, distinct brand-new sessions
+        // spread across distinct slots.
+        let mut seen = HashSet::new();
+        for i in 1..=4 {
+            let pol = Policy::parse(&format!("cc=jp;sess=unprobed-{i}")).unwrap();
+            let lease = pool.acquire(&pol, "api.example.com").await.unwrap();
+            assert!(seen.insert(lease.slot.id.clone()));
+            lease.release();
+        }
+        assert_eq!(seen.len(), 4);
+
+        // Concurrent brand-new sessions still in pending_sessions (picked, not yet
+        // committed) also disperse across distinct slots and IPs.
+        let pool2 = Pool::new_with_specs(
+            jp_dispersion_specs(),
+            vec![dummy_entry("jp-entry", "jp")],
+            test_opts(),
+        )
+        .unwrap();
+        pool2.set_known_ip("jp-tyo-001", "198.51.100.1".parse().unwrap(), Utc::now());
+        pool2.set_known_ip("jp-tyo-002", "198.51.100.1".parse().unwrap(), Utc::now());
+        pool2.set_known_ip("jp-tyo-003", "198.51.100.2".parse().unwrap(), Utc::now());
+        pool2.set_known_ip("jp-tyo-004", "198.51.100.3".parse().unwrap(), Utc::now());
+
+        let pol_a = Policy::parse("cc=jp;sess=conc-a").unwrap();
+        let pol_b = Policy::parse("cc=jp;sess=conc-b").unwrap();
+        let pol_c = Policy::parse("cc=jp;sess=conc-c").unwrap();
+
+        let (spec_a, res_a, ip_a, _, _) = pool2.pick(&pol_a, "api.example.com").unwrap();
+        let (spec_b, res_b, ip_b, _, _) = pool2.pick(&pol_b, "api.example.com").unwrap();
+        let (spec_c, res_c, ip_c, _, _) = pool2.pick(&pol_c, "api.example.com").unwrap();
+
+        let pending_slots: HashSet<_> = [spec_a.id, spec_b.id, spec_c.id].into_iter().collect();
+        let pending_ips: HashSet<_> = [ip_a.unwrap(), ip_b.unwrap(), ip_c.unwrap()]
+            .into_iter()
+            .collect();
+        assert_eq!(pending_slots.len(), 3);
+        assert_eq!(pending_ips.len(), 3);
+
+        pool2.rollback_acquisition(&res_a);
+        pool2.rollback_acquisition(&res_b);
+        pool2.rollback_acquisition(&res_c);
+        assert!(
+            pool2
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .pending_sessions
+                .is_empty()
+        );
     }
 }
