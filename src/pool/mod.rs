@@ -4114,7 +4114,9 @@ mod tests {
             "global_egress_request_duration_seconds_count{result=\"success\",entry=\"de-entry\"} 3"
         ));
         assert!(
-            !prom.contains("global_egress_request_duration_seconds_bucket{result=\"success\",country="),
+            !prom.contains(
+                "global_egress_request_duration_seconds_bucket{result=\"success\",country="
+            ),
             "duration histogram should not explode cardinality with country labels:\n{prom}"
         );
     }
