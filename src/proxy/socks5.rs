@@ -1,7 +1,7 @@
 //! Async RFC 1928 / RFC 1929 SOCKS5 proxy listener.
 
 use crate::proxy::{
-    ParsePolicyError, ProxyDeps, bind_addr_or_zero, log_session_finished, relay_bidirectional,
+    ParsePolicyError, ProxyDeps, bind_addr_or_zero, log_session_finished, relay_tcp_to_boxed,
 };
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -108,7 +108,7 @@ async fn handle_conn(mut stream: TcpStream, peer: SocketAddr, deps: Arc<ProxyDep
     }
 
     let started = Instant::now();
-    let (sent, received) = relay_bidirectional(stream, dialed.stream, deps.idle_timeout).await;
+    let (sent, received) = relay_tcp_to_boxed(stream, dialed.stream, deps.idle_timeout).await;
     deps.pool.record_traffic(&lease, sent, received);
     log_session_finished("socks5", &lease, &pol, sent, received, started.elapsed());
     lease.release();

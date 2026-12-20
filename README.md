@@ -116,7 +116,7 @@ the pool itself imports no provider module. If your provider has no relay proxie
 `mode = "wireguard"` already works today.
 
 Two smaller conventions lean on Mullvad and degrade gracefully elsewhere: country
-and city labels are parsed from file names like `us-lax-wg-001.conf`, and the
+and city labels are parsed from file names like `us-lax-wg-002.conf`, and the
 default public-IP check calls `am.i.mullvad.net`. Unparsed names simply leave
 `cc=`/`city=` filters with nothing to match, and the check URL is configurable.
 
@@ -216,7 +216,7 @@ curl -x http://egress.example.internal:3128 --proxy-user 'provider=external-exam
 | `any=1` | No location constraint, chosen deliberately |
 | `cc=jp` | Restrict to a country. Several: `cc=jp\|us` |
 | `city=us-lax` | Restrict to a city |
-| `slot=us-lax-wg-001` | Pin one specific slot, mainly for debugging |
+| `slot=us-lax-wg-002` | Pin one specific slot, mainly for debugging |
 | `provider=external-example` | Select a configured provider by ID |
 | `sess=name` | Sticky: reuse the same exit IP for this session |
 | `ttl=600` | Session lifetime in seconds (or `10m`) |
@@ -368,7 +368,7 @@ cannot immediately offer the same quota-burned IP:
 curl -X POST http://egress.example.internal:8080/v1/report \
   -H 'Authorization: Bearer CONTROL_TOKEN' \
   -H 'Content-Type: application/json' \
-  -d '{"slot":"jp-tyo-wg-001","public_ip":"203.0.113.10","scope":"opencode-zen.deepseek-v4-flash-0731","reason":"zen_free_quota","cooldown":"24h"}'
+  -d '{"slot":"jp-tyo-wg-101","public_ip":"203.0.113.10","scope":"opencode-zen.deepseek-v4-flash-0731","reason":"zen_free_quota","cooldown":"24h"}'
 ```
 
 Report a successful measured IP to put it in the bounded, least-loaded ring:
@@ -377,7 +377,7 @@ Report a successful measured IP to put it in the bounded, least-loaded ring:
 curl -X POST http://egress.example.internal:8080/v1/prefer \
   -H 'Authorization: Bearer CONTROL_TOKEN' \
   -H 'Content-Type: application/json' \
-  -d '{"slot":"us-lax-wg-001","public_ip":"203.0.113.11","scope":"opencode-zen.deepseek-v4-flash-0731","ttl":"30m"}'
+  -d '{"slot":"us-lax-wg-002","public_ip":"203.0.113.11","scope":"opencode-zen.deepseek-v4-flash-0731","ttl":"30m"}'
 ```
 
 Active failures dominate later success reports until cooldown expiry. Equal-load

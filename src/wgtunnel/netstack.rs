@@ -31,12 +31,18 @@ use tokio::net::UdpSocket;
 use tokio::sync::futures::OwnedNotified;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
-const TCP_RX_BUFFER_BYTES: usize = 128 * 1024;
-const TCP_TX_BUFFER_BYTES: usize = 128 * 1024;
-const STREAM_MAX_QUEUED_WRITE: usize = 256 * 1024;
+const TCP_RX_BUFFER_BYTES: usize = 512 * 1024;
+const TCP_TX_BUFFER_BYTES: usize = 512 * 1024;
+const STREAM_MAX_QUEUED_WRITE: usize = 512 * 1024;
 const STREAM_READ_CHANNEL_CAP: usize = 32;
+const STREAM_WRITE_CHANNEL_CAP: usize = 16;
+const STREAM_WRITE_CHUNK_BYTES: usize = 32 * 1024;
+const WG_UDP_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
+const UDP_RECV_DRAIN_CAP: usize = 128;
 const WG_TIMER_INTERVAL: Duration = Duration::from_millis(250);
 const DEFAULT_KEEPALIVE_SECS: u16 = 25;
+const EPHEMERAL_PORT_START: u16 = 49152;
+const EPHEMERAL_PORT_END: u16 = 65534;
 
 /// Configuration required to spawn a userspace WireGuard + smoltcp reactor.
 pub struct ReactorConfig {
@@ -85,20 +91,17 @@ enum Cmd {
         name: String,
         reply: oneshot::Sender<io::Result<Vec<IpAddr>>>,
     },
-    WriteData {
-        id: u64,
-        data: Bytes,
-        ack: oneshot::Sender<io::Result<usize>>,
-    },
-    CloseWrite {
-        id: u64,
-    },
+}
+
+enum WriteMsg {
+    Data(Bytes),
+    Close,
 }
 
 struct VirtualIpDevice {
     mtu: usize,
-    rx_queue: VecDeque<Vec<u8>>,
-    tx_queue: VecDeque<Vec<u8>>,
+    rx_queue: VecDeque<Packet>,
+    tx_queue: VecDeque<BytesMut>,
 }
 
 impl VirtualIpDevice {
@@ -111,23 +114,23 @@ impl VirtualIpDevice {
     }
 }
 
-struct VirtualRxToken(Vec<u8>);
+struct VirtualRxToken(Packet);
 impl RxToken for VirtualRxToken {
     fn consume<R, F>(self, f: F) -> R
     where
         F: FnOnce(&[u8]) -> R,
     {
-        f(&self.0)
+        f(self.0.as_ref())
     }
 }
 
-struct VirtualTxToken<'a>(&'a mut VecDeque<Vec<u8>>);
+struct VirtualTxToken<'a>(&'a mut VecDeque<BytesMut>);
 impl<'a> TxToken for VirtualTxToken<'a> {
     fn consume<R, F>(self, len: usize, f: F) -> R
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buf = vec![0u8; len];
+        let mut buf = BytesMut::zeroed(len);
         let res = f(&mut buf);
         self.0.push_back(buf);
         res
@@ -164,12 +167,22 @@ struct StreamEntry {
     remote_addr: Option<SocketAddr>,
     pending_connect: Option<oneshot::Sender<io::Result<WgTcpStream>>>,
     read_tx: Option<mpsc::Sender<Bytes>>,
-    write_buf: VecDeque<u8>,
-    pending_writes: VecDeque<(Bytes, oneshot::Sender<io::Result<usize>>)>,
+    write_rx: Option<mpsc::Receiver<WriteMsg>>,
+    write_space_notify: Arc<Notify>,
+    write_chunks: VecDeque<Bytes>,
+    write_front_offset: usize,
+    write_queued_bytes: usize,
     write_closed: bool,
     fin_sent: bool,
     is_listener: bool,
     dropped_at: Option<Instant>,
+}
+
+impl Drop for StreamEntry {
+    fn drop(&mut self) {
+        self.write_rx = None;
+        self.write_space_notify.notify_waiters();
+    }
 }
 
 struct PendingDns {
@@ -179,23 +192,30 @@ struct PendingDns {
     reply: oneshot::Sender<io::Result<Vec<IpAddr>>>,
 }
 
-/// Async TCP stream running inside a userspace `gotatun` + `smoltcp` tunnel.
-pub struct WgTcpStream {
+struct StreamDropGuard {
     id: u64,
-    local_addr: SocketAddr,
-    remote_addr: SocketAddr,
-    cmd_tx: mpsc::Sender<Cmd>,
     drop_tx: mpsc::UnboundedSender<u64>,
     wake: Arc<Notify>,
-    cmd_space_notify: Arc<Notify>,
-    cmd_space_wait: Option<Pin<Box<OwnedNotified>>>,
-    read_rx: mpsc::Receiver<Bytes>,
-    read_stash: Bytes,
-    write_fut: Option<oneshot::Receiver<io::Result<usize>>>,
-    shutdown_sent: bool,
 }
 
-impl WgTcpStream {
+impl Drop for StreamDropGuard {
+    fn drop(&mut self) {
+        let _ = self.drop_tx.send(self.id);
+        self.wake.notify_one();
+    }
+}
+
+/// Owned read half of a [`WgTcpStream`] obtained via [`WgTcpStream::into_split`].
+pub struct WgTcpReadHalf {
+    local_addr: SocketAddr,
+    remote_addr: SocketAddr,
+    wake: Arc<Notify>,
+    read_rx: mpsc::Receiver<Bytes>,
+    read_stash: Bytes,
+    _drop_guard: Arc<StreamDropGuard>,
+}
+
+impl WgTcpReadHalf {
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
@@ -203,65 +223,15 @@ impl WgTcpStream {
     pub fn peer_addr(&self) -> SocketAddr {
         self.remote_addr
     }
-
-    fn poll_send_cmd(&mut self, cx: &mut Context<'_>, mut cmd: Cmd) -> Poll<io::Result<()>> {
-        loop {
-            match self.cmd_tx.try_send(cmd) {
-                Ok(()) => {
-                    self.cmd_space_wait = None;
-                    self.wake.notify_one();
-                    return Poll::Ready(Ok(()));
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    self.cmd_space_wait = None;
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "wgtunnel closed",
-                    )));
-                }
-                Err(mpsc::error::TrySendError::Full(returned)) => {
-                    cmd = returned;
-                    self.wake.notify_one();
-                    let waiter = self.cmd_space_wait.get_or_insert_with(|| {
-                        Box::pin(Arc::clone(&self.cmd_space_notify).notified_owned())
-                    });
-                    match waiter.as_mut().poll(cx) {
-                        Poll::Ready(()) => {
-                            self.cmd_space_wait = None;
-                            continue;
-                        }
-                        Poll::Pending => match self.cmd_tx.try_send(cmd) {
-                            Ok(()) => {
-                                self.cmd_space_wait = None;
-                                self.wake.notify_one();
-                                return Poll::Ready(Ok(()));
-                            }
-                            Err(mpsc::error::TrySendError::Closed(_)) => {
-                                self.cmd_space_wait = None;
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::BrokenPipe,
-                                    "wgtunnel closed",
-                                )));
-                            }
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                return Poll::Pending;
-                            }
-                        },
-                    }
-                }
-            }
-        }
-    }
 }
 
-impl Drop for WgTcpStream {
+impl Drop for WgTcpReadHalf {
     fn drop(&mut self) {
-        let _ = self.drop_tx.send(self.id);
         self.wake.notify_one();
     }
 }
 
-impl AsyncRead for WgTcpStream {
+impl AsyncRead for WgTcpReadHalf {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -289,90 +259,121 @@ impl AsyncRead for WgTcpStream {
     }
 }
 
-impl AsyncWrite for WgTcpStream {
+/// Owned write half of a [`WgTcpStream`] obtained via [`WgTcpStream::into_split`].
+pub struct WgTcpWriteHalf {
+    local_addr: SocketAddr,
+    remote_addr: SocketAddr,
+    wake: Arc<Notify>,
+    write_tx: mpsc::Sender<WriteMsg>,
+    write_space_notify: Arc<Notify>,
+    write_space_wait: Option<Pin<Box<OwnedNotified>>>,
+    shutdown_sent: bool,
+    _drop_guard: Arc<StreamDropGuard>,
+}
+
+impl WgTcpWriteHalf {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn peer_addr(&self) -> SocketAddr {
+        self.remote_addr
+    }
+
+    fn poll_send_msg(
+        &mut self,
+        cx: &mut Context<'_>,
+        make_msg: impl FnOnce() -> WriteMsg,
+    ) -> Poll<io::Result<()>> {
+        let mut make_msg = Some(make_msg);
+        loop {
+            match self.write_tx.try_reserve() {
+                Ok(permit) => {
+                    self.write_space_wait = None;
+                    permit.send((make_msg.take().unwrap())());
+                    self.wake.notify_one();
+                    return Poll::Ready(Ok(()));
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    self.write_space_wait = None;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "wgtunnel closed",
+                    )));
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    self.wake.notify_one();
+                    let waiter = self.write_space_wait.get_or_insert_with(|| {
+                        Box::pin(Arc::clone(&self.write_space_notify).notified_owned())
+                    });
+                    match waiter.as_mut().poll(cx) {
+                        Poll::Ready(()) => {
+                            self.write_space_wait = None;
+                            continue;
+                        }
+                        Poll::Pending => match self.write_tx.try_reserve() {
+                            Ok(permit) => {
+                                self.write_space_wait = None;
+                                permit.send((make_msg.take().unwrap())());
+                                self.wake.notify_one();
+                                return Poll::Ready(Ok(()));
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                self.write_space_wait = None;
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::BrokenPipe,
+                                    "wgtunnel closed",
+                                )));
+                            }
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                return Poll::Pending;
+                            }
+                        },
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for WgTcpWriteHalf {
+    fn drop(&mut self) {
+        self.wake.notify_one();
+    }
+}
+
+impl AsyncWrite for WgTcpWriteHalf {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if let Some(ref mut rx) = self.write_fut {
-            return match Pin::new(rx).poll(cx) {
-                Poll::Ready(Ok(res)) => {
-                    self.write_fut = None;
-                    Poll::Ready(res)
-                }
-                Poll::Ready(Err(_)) => {
-                    self.write_fut = None;
-                    Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "wgtunnel closed",
-                    )))
-                }
-                Poll::Pending => Poll::Pending,
-            };
-        }
-
-        let chunk = Bytes::copy_from_slice(&buf[..buf.len().min(32 * 1024)]);
-        let (ack_tx, mut ack_rx) = oneshot::channel();
         let this = self.get_mut();
-        match this.poll_send_cmd(
-            cx,
-            Cmd::WriteData {
-                id: this.id,
-                data: chunk,
-                ack: ack_tx,
-            },
-        ) {
-            Poll::Ready(Ok(())) => match Pin::new(&mut ack_rx).poll(cx) {
-                Poll::Ready(Ok(res)) => Poll::Ready(res),
-                Poll::Ready(Err(_)) => Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "wgtunnel closed",
-                ))),
-                Poll::Pending => {
-                    this.write_fut = Some(ack_rx);
-                    Poll::Pending
-                }
-            },
+        if this.shutdown_sent {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "stream write closed",
+            )));
+        }
+        let take = buf.len().min(STREAM_WRITE_CHUNK_BYTES);
+        match this.poll_send_msg(cx, || WriteMsg::Data(Bytes::copy_from_slice(&buf[..take]))) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(take)),
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             Poll::Pending => Poll::Pending,
         }
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(ref mut rx) = self.write_fut {
-            return match Pin::new(rx).poll(cx) {
-                Poll::Ready(Ok(Ok(_))) => {
-                    self.write_fut = None;
-                    Poll::Ready(Ok(()))
-                }
-                Poll::Ready(Ok(Err(e))) => {
-                    self.write_fut = None;
-                    Poll::Ready(Err(e))
-                }
-                Poll::Ready(Err(_)) => {
-                    self.write_fut = None;
-                    Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "wgtunnel closed",
-                    )))
-                }
-                Poll::Pending => Poll::Pending,
-            };
-        }
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.as_mut().poll_flush(cx)?.is_pending() {
-            return Poll::Pending;
-        }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if !this.shutdown_sent {
-            match this.poll_send_cmd(cx, Cmd::CloseWrite { id: this.id }) {
+            match this.poll_send_msg(cx, || WriteMsg::Close) {
                 Poll::Ready(Ok(())) => {
                     this.shutdown_sent = true;
                 }
@@ -384,6 +385,55 @@ impl AsyncWrite for WgTcpStream {
     }
 }
 
+/// Async TCP stream running inside a userspace `gotatun` + `smoltcp` tunnel.
+pub struct WgTcpStream {
+    read: WgTcpReadHalf,
+    write: WgTcpWriteHalf,
+}
+
+impl WgTcpStream {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.read.local_addr
+    }
+
+    pub fn peer_addr(&self) -> SocketAddr {
+        self.read.remote_addr
+    }
+
+    /// Splits this stream into lock-free owned read and write halves.
+    pub fn into_split(self) -> (WgTcpReadHalf, WgTcpWriteHalf) {
+        (self.read, self.write)
+    }
+}
+
+impl AsyncRead for WgTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.read).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for WgTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.write).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.write).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.write).poll_shutdown(cx)
+    }
+}
+
 impl NetstackHandle {
     /// Spawns a new userspace `gotatun` + `smoltcp` tunnel reactor task.
     pub async fn spawn(cfg: ReactorConfig) -> io::Result<Self> {
@@ -392,6 +442,9 @@ impl NetstackHandle {
             SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
         });
         let udp = UdpSocket::bind(bind_addr).await?;
+        let sock_ref = socket2::SockRef::from(&udp);
+        let _ = sock_ref.set_recv_buffer_size(WG_UDP_SOCKET_BUF_BYTES);
+        let _ = sock_ref.set_send_buffer_size(WG_UDP_SOCKET_BUF_BYTES);
         let local_udp_addr = udp.local_addr()?;
         udp.connect(cfg.endpoint).await?;
 
@@ -411,10 +464,8 @@ impl NetstackHandle {
         let wake = Arc::new(Notify::new());
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_notify = Arc::new(Notify::new());
-        let cmd_space_notify = Arc::new(Notify::new());
         let (handshake_tx, handshake_rx) = watch::channel(None);
 
-        let reactor_cmd_tx = cmd_tx.clone();
         let reactor_wake = wake.clone();
         let reactor_shutdown = shutdown.clone();
         let reactor_shutdown_notify = shutdown_notify.clone();
@@ -429,13 +480,11 @@ impl NetstackHandle {
                 cfg.mtu,
                 cfg.initiate_handshake,
                 cmd_rx,
-                reactor_cmd_tx,
                 drop_rx,
                 drop_tx,
                 reactor_wake,
                 reactor_shutdown,
                 reactor_shutdown_notify,
-                cmd_space_notify,
                 handshake_tx,
             )
             .await;
@@ -601,14 +650,6 @@ impl NetstackHandle {
     }
 }
 
-struct NotifyOnDrop(Arc<Notify>);
-
-impl Drop for NotifyOnDrop {
-    fn drop(&mut self) {
-        self.0.notify_waiters();
-    }
-}
-
 fn install_routes(
     iface: &mut Interface,
     local_v4: Option<Ipv4Addr>,
@@ -688,21 +729,14 @@ async fn run_reactor(
     dns_servers: Vec<IpAddr>,
     mtu: u16,
     initiate_handshake: bool,
-    cmd_rx: mpsc::Receiver<Cmd>,
-    cmd_tx_for_streams: mpsc::Sender<Cmd>,
+    mut cmd_rx: mpsc::Receiver<Cmd>,
     mut drop_rx: mpsc::UnboundedReceiver<u64>,
     drop_tx_for_streams: mpsc::UnboundedSender<u64>,
     wake: Arc<Notify>,
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
-    cmd_space_notify: Arc<Notify>,
     handshake_tx: watch::Sender<Option<Instant>>,
 ) {
-    // Declared BEFORE `cmd_rx` so on exit/panic `cmd_rx` drops first (closing the
-    // channel) and then `_notify_on_exit` wakes any streams parked on `cmd_space_notify`.
-    let _notify_on_exit = NotifyOnDrop(Arc::clone(&cmd_space_notify));
-    let mut cmd_rx = cmd_rx;
-
     let started = Instant::now();
     let smol_now = |start: Instant| -> SmolInstant {
         SmolInstant::from_micros(start.elapsed().as_micros() as i64)
@@ -751,8 +785,8 @@ async fn run_reactor(
     let mut streams: HashMap<u64, StreamEntry> = HashMap::new();
     let mut dns_queries: Vec<PendingDns> = Vec::new();
     let mut next_stream_id: u64 = 1;
-    let mut next_ephemeral_port: u16 = 49152 + (rand::random::<u16>() % 16000);
-    let mut udp_buf = vec![0u8; 65536];
+    let mut next_ephemeral_port: u16 = EPHEMERAL_PORT_START + (rand::random::<u16>() % 16000);
+    let mut udp_rx_buf = BytesMut::with_capacity(65536 * 2);
     let mut wg_timer = tokio::time::interval(WG_TIMER_INTERVAL);
     wg_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -772,14 +806,7 @@ async fn run_reactor(
         flush_tx_to_wg(&udp, &mut tunn, &mut device, mtu).await;
 
         // 2. Pump TCP streams (connects, reads, writes, closes).
-        pump_streams(
-            &mut sockets,
-            &mut streams,
-            &cmd_tx_for_streams,
-            &drop_tx_for_streams,
-            &wake,
-            &cmd_space_notify,
-        );
+        pump_streams(&mut sockets, &mut streams, &drop_tx_for_streams, &wake);
 
         // 3. Pump in-tunnel DNS queries.
         if let Some(dh) = dns_handle {
@@ -801,11 +828,20 @@ async fn run_reactor(
             break;
         }
 
+        let max_poll_delay = if streams.is_empty() && dns_queries.is_empty() {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(50)
+        };
         let poll_delay = iface
             .poll_delay(smol_now(started), &sockets)
             .map(|d| Duration::from_micros(d.total_micros()))
-            .unwrap_or(Duration::from_millis(50))
-            .min(Duration::from_millis(50));
+            .unwrap_or(max_poll_delay)
+            .min(max_poll_delay);
+
+        if udp_rx_buf.capacity() < 65536 {
+            udp_rx_buf.reserve(65536);
+        }
 
         tokio::select! {
             _ = shutdown_notify.notified() => {
@@ -821,11 +857,12 @@ async fn run_reactor(
                 }
             }
 
-            recv = udp.recv(&mut udp_buf) => {
+            recv = udp.recv_buf(&mut udp_rx_buf) => {
                 match recv {
                     Ok(n) if n > 0 => {
+                        let pkt_bytes = udp_rx_buf.split();
                         handle_udp_packet(
-                            &udp_buf[..n],
+                            pkt_bytes,
                             &slot_id,
                             &udp,
                             &mut tunn,
@@ -834,14 +871,18 @@ async fn run_reactor(
                             &handshake_tx,
                         )
                         .await;
-                        for _ in 0..32 {
+                        for _ in 0..UDP_RECV_DRAIN_CAP {
                             if shutdown.load(Ordering::Acquire) {
                                 break;
                             }
-                            match udp.try_recv(&mut udp_buf) {
+                            if udp_rx_buf.capacity() < 65536 {
+                                udp_rx_buf.reserve(65536);
+                            }
+                            match udp.try_recv_buf(&mut udp_rx_buf) {
                                 Ok(m) if m > 0 => {
+                                    let pkt_bytes = udp_rx_buf.split();
                                     handle_udp_packet(
-                                        &udp_buf[..m],
+                                        pkt_bytes,
                                         &slot_id,
                                         &udp,
                                         &mut tunn,
@@ -855,8 +896,11 @@ async fn run_reactor(
                             }
                         }
                     }
-                    Ok(_) => {}
+                    Ok(_) => {
+                        udp_rx_buf.clear();
+                    }
                     Err(e) => {
+                        udp_rx_buf.clear();
                         tracing::debug!(slot = %slot_id, error = %e, "wgtunnel udp recv error");
                     }
                 }
@@ -894,7 +938,6 @@ async fn run_reactor(
                         break;
                     }
                 }
-                cmd_space_notify.notify_waiters();
             }
 
             _ = wg_timer.tick() => {
@@ -910,9 +953,7 @@ async fn run_reactor(
             }
 
             _ = wake.notified() => {
-                let mut drained = false;
                 while let Ok(more) = cmd_rx.try_recv() {
-                    drained = true;
                     handle_cmd(
                         more,
                         &mut iface,
@@ -929,9 +970,6 @@ async fn run_reactor(
                         break;
                     }
                 }
-                if drained {
-                    cmd_space_notify.notify_waiters();
-                }
             }
 
             _ = tokio::time::sleep(poll_delay) => {}
@@ -942,10 +980,12 @@ async fn run_reactor(
 fn handle_drop_stream(id: u64, streams: &mut HashMap<u64, StreamEntry>) {
     if let Some(entry) = streams.get_mut(&id) {
         // Graceful TCP linger: stop pushing into the caller's read channel
-        // and trigger FIN once buffered TX data finishes draining, rather
-        // than immediately RST-aborting in-flight bytes.
+        // and let `write_rx` finish draining queued chunks before sending FIN,
+        // rather than immediately RST-aborting in-flight bytes.
         entry.read_tx = None;
-        entry.write_closed = true;
+        if entry.write_rx.is_none() {
+            entry.write_closed = true;
+        }
         if entry.dropped_at.is_none() {
             entry.dropped_at = Some(Instant::now());
         }
@@ -1002,7 +1042,13 @@ fn handle_cmd(
             tcp_sock.set_timeout(Some(smoltcp::time::Duration::from_secs(60)));
             tcp_sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
 
-            let local_port = alloc_port(next_ephemeral_port);
+            let Some(local_port) = alloc_port(next_ephemeral_port, streams) else {
+                let _ = reply.send(Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    "wgtunnel ephemeral port space exhausted",
+                )));
+                return;
+            };
             let local_ep = IpEndpoint::new(to_smol_ip(local_ip), local_port);
             let remote_ep = IpEndpoint::new(to_smol_ip(remote.ip()), remote.port());
             if let Err(e) = tcp_sock.connect(iface.context(), remote_ep, local_ep) {
@@ -1020,8 +1066,11 @@ fn handle_cmd(
                     remote_addr: Some(remote),
                     pending_connect: Some(reply),
                     read_tx: None,
-                    write_buf: VecDeque::new(),
-                    pending_writes: VecDeque::new(),
+                    write_rx: None,
+                    write_space_notify: Arc::new(Notify::new()),
+                    write_chunks: VecDeque::new(),
+                    write_front_offset: 0,
+                    write_queued_bytes: 0,
                     write_closed: false,
                     fin_sent: false,
                     is_listener: false,
@@ -1058,8 +1107,11 @@ fn handle_cmd(
                     remote_addr: None,
                     pending_connect: Some(reply),
                     read_tx: None,
-                    write_buf: VecDeque::new(),
-                    pending_writes: VecDeque::new(),
+                    write_rx: None,
+                    write_space_notify: Arc::new(Notify::new()),
+                    write_chunks: VecDeque::new(),
+                    write_front_offset: 0,
+                    write_queued_bytes: 0,
                     write_closed: false,
                     fin_sent: false,
                     is_listener: true,
@@ -1099,38 +1151,14 @@ fn handle_cmd(
                 }
             }
         }
-        Cmd::WriteData { id, data, ack } => {
-            if let Some(entry) = streams.get_mut(&id) {
-                if entry.write_closed {
-                    let _ = ack.send(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "stream write closed",
-                    )));
-                } else {
-                    entry.pending_writes.push_back((data, ack));
-                }
-            } else {
-                let _ = ack.send(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "stream gone",
-                )));
-            }
-        }
-        Cmd::CloseWrite { id } => {
-            if let Some(entry) = streams.get_mut(&id) {
-                entry.write_closed = true;
-            }
-        }
     }
 }
 
 fn pump_streams(
     sockets: &mut SocketSet<'static>,
     streams: &mut HashMap<u64, StreamEntry>,
-    cmd_tx: &mpsc::Sender<Cmd>,
     drop_tx: &mpsc::UnboundedSender<u64>,
     wake: &Arc<Notify>,
-    cmd_space_notify: &Arc<Notify>,
 ) {
     let mut to_remove = Vec::new();
     for (&id, entry) in streams.iter_mut() {
@@ -1157,20 +1185,33 @@ fn pump_streams(
                 let remote = remote.unwrap_or(entry.local_addr);
                 entry.remote_addr = Some(remote);
                 let (read_tx, read_rx) = mpsc::channel(STREAM_READ_CHANNEL_CAP);
+                let (write_tx, write_rx) = mpsc::channel(STREAM_WRITE_CHANNEL_CAP);
                 entry.read_tx = Some(read_tx);
-                let stream = WgTcpStream {
+                entry.write_rx = Some(write_rx);
+                let drop_guard = Arc::new(StreamDropGuard {
                     id,
-                    local_addr: entry.local_addr,
-                    remote_addr: remote,
-                    cmd_tx: cmd_tx.clone(),
                     drop_tx: drop_tx.clone(),
                     wake: wake.clone(),
-                    cmd_space_notify: cmd_space_notify.clone(),
-                    cmd_space_wait: None,
-                    read_rx,
-                    read_stash: Bytes::new(),
-                    write_fut: None,
-                    shutdown_sent: false,
+                });
+                let stream = WgTcpStream {
+                    read: WgTcpReadHalf {
+                        local_addr: entry.local_addr,
+                        remote_addr: remote,
+                        wake: wake.clone(),
+                        read_rx,
+                        read_stash: Bytes::new(),
+                        _drop_guard: Arc::clone(&drop_guard),
+                    },
+                    write: WgTcpWriteHalf {
+                        local_addr: entry.local_addr,
+                        remote_addr: remote,
+                        wake: wake.clone(),
+                        write_tx,
+                        write_space_notify: Arc::clone(&entry.write_space_notify),
+                        write_space_wait: None,
+                        shutdown_sent: false,
+                        _drop_guard: drop_guard,
+                    },
                 };
                 if let Some(tx) = entry.pending_connect.take()
                     && tx.send(Ok(stream)).is_err()
@@ -1191,52 +1232,73 @@ fn pump_streams(
             }
         }
 
-        // 2. Pump writes into smoltcp TX buffer with backpressure.
-        while let Some((chunk, _)) = entry.pending_writes.front() {
-            if entry.write_buf.len() + chunk.len() > STREAM_MAX_QUEUED_WRITE {
+        // 2. Pump writes into smoltcp TX buffer directly from VecDeque<Bytes> with backpressure.
+        let mut drained_write_msgs = false;
+        loop {
+            while sock.can_send() {
+                let Some(front) = entry.write_chunks.front() else {
+                    break;
+                };
+                let slice = &front[entry.write_front_offset..];
+                match sock.send_slice(slice) {
+                    Ok(0) | Err(_) => break,
+                    Ok(sent) => {
+                        entry.write_front_offset += sent;
+                        entry.write_queued_bytes = entry.write_queued_bytes.saturating_sub(sent);
+                        if entry.write_front_offset >= front.len() {
+                            entry.write_chunks.pop_front();
+                            entry.write_front_offset = 0;
+                        }
+                    }
+                }
+            }
+
+            if entry.write_queued_bytes >= STREAM_MAX_QUEUED_WRITE {
                 break;
             }
-            let (chunk, ack) = entry.pending_writes.pop_front().unwrap();
-            let n = chunk.len();
-            entry.write_buf.extend(chunk.iter().copied());
-            let _ = ack.send(Ok(n));
-        }
-
-        if sock.can_send() && !entry.write_buf.is_empty() {
-            let (s1, _) = entry.write_buf.as_slices();
-            if !s1.is_empty()
-                && let Ok(sent) = sock.send_slice(s1)
-                && sent > 0
-            {
-                entry.write_buf.drain(..sent);
-            }
-            if sock.can_send() && !entry.write_buf.is_empty() {
-                let (s1, _) = entry.write_buf.as_slices();
-                if !s1.is_empty()
-                    && let Ok(sent) = sock.send_slice(s1)
-                    && sent > 0
-                {
-                    entry.write_buf.drain(..sent);
+            let Some(rx) = entry.write_rx.as_mut() else {
+                break;
+            };
+            match rx.try_recv() {
+                Ok(WriteMsg::Data(chunk)) => {
+                    drained_write_msgs = true;
+                    if !chunk.is_empty() {
+                        entry.write_queued_bytes += chunk.len();
+                        entry.write_chunks.push_back(chunk);
+                    }
+                }
+                Ok(WriteMsg::Close) => {
+                    drained_write_msgs = true;
+                    entry.write_closed = true;
+                    entry.write_rx = None;
+                    break;
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    entry.write_closed = true;
+                    entry.write_rx = None;
+                    break;
                 }
             }
         }
-
-        // If socket cannot send anymore, fail pending writes.
-        if !sock.may_send() && (!entry.pending_writes.is_empty() || !entry.write_buf.is_empty()) {
-            entry.write_buf.clear();
-            while let Some((_, ack)) = entry.pending_writes.pop_front() {
-                let _ = ack.send(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "wgtunnel TCP peer closed",
-                )));
-            }
+        if drained_write_msgs {
+            entry.write_space_notify.notify_waiters();
         }
 
-        // 3. Send TCP FIN once caller requested shutdown and write buffer drained.
+        // If socket cannot send anymore, drop write receiver so callers see BrokenPipe.
+        if !sock.may_send() && (entry.write_rx.is_some() || !entry.write_chunks.is_empty()) {
+            entry.write_chunks.clear();
+            entry.write_front_offset = 0;
+            entry.write_queued_bytes = 0;
+            entry.write_rx = None;
+            entry.write_space_notify.notify_waiters();
+        }
+
+        // 3. Send TCP FIN once caller requested shutdown and all queued chunks drained.
         if entry.write_closed
             && !entry.fin_sent
-            && entry.write_buf.is_empty()
-            && entry.pending_writes.is_empty()
+            && entry.write_chunks.is_empty()
+            && entry.write_rx.is_none()
         {
             sock.close();
             entry.fin_sent = true;
@@ -1244,23 +1306,32 @@ fn pump_streams(
 
         // 4. Pump reads out of smoltcp RX buffer into bounded channel (native TCP flow control!).
         if let Some(ref read_tx) = entry.read_tx {
+            let mut rx_closed = false;
             while sock.can_recv() {
-                let Ok(permit) = read_tx.try_reserve() else {
-                    // Reader channel full: stop pulling so smoltcp shrinks TCP window naturally.
-                    break;
-                };
-                let data = sock
-                    .recv(|buf| {
-                        let take = buf.len().min(32 * 1024);
-                        (take, Bytes::copy_from_slice(&buf[..take]))
-                    })
-                    .unwrap_or_default();
-                if data.is_empty() {
-                    break;
+                match read_tx.try_reserve() {
+                    Ok(permit) => {
+                        let data = sock
+                            .recv(|buf| {
+                                let take = buf.len().min(32 * 1024);
+                                (take, Bytes::copy_from_slice(&buf[..take]))
+                            })
+                            .unwrap_or_default();
+                        if data.is_empty() {
+                            break;
+                        }
+                        permit.send(data);
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        // Reader channel full: stop pulling so smoltcp shrinks TCP window naturally.
+                        break;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        rx_closed = true;
+                        break;
+                    }
                 }
-                permit.send(data);
             }
-            if !sock.may_recv() && !sock.can_recv() {
+            if rx_closed || (!sock.may_recv() && !sock.can_recv()) {
                 // Drop sender to signal clean EOF to WgTcpStream::poll_read.
                 entry.read_tx = None;
             }
@@ -1276,9 +1347,8 @@ fn pump_streams(
         }
 
         if let Some(dropped_at) = entry.dropped_at {
-            let drained = entry.write_buf.is_empty()
-                && entry.pending_writes.is_empty()
-                && sock.send_queue() == 0;
+            let drained =
+                entry.write_chunks.is_empty() && entry.write_rx.is_none() && sock.send_queue() == 0;
             let done_state = matches!(state, tcp::State::Closed | tcp::State::TimeWait);
             if (drained && done_state) || dropped_at.elapsed() >= Duration::from_secs(5) {
                 if state != tcp::State::Closed {
@@ -1291,12 +1361,8 @@ fn pump_streams(
 
         if state == tcp::State::Closed && entry.pending_connect.is_none() {
             entry.read_tx = None;
-            while let Some((_, ack)) = entry.pending_writes.pop_front() {
-                let _ = ack.send(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "wgtunnel TCP closed",
-                )));
-            }
+            entry.write_rx = None;
+            entry.write_space_notify.notify_waiters();
             to_remove.push(id);
         }
     }
@@ -1359,7 +1425,7 @@ fn pump_dns(
 }
 
 async fn handle_udp_packet(
-    raw: &[u8],
+    raw: BytesMut,
     slot_id: &str,
     udp: &UdpSocket,
     tunn: &mut Tunn,
@@ -1367,7 +1433,7 @@ async fn handle_udp_packet(
     mtu: u16,
     handshake_tx: &watch::Sender<Option<Instant>>,
 ) {
-    let pkt = Packet::from_bytes(BytesMut::from(raw));
+    let pkt = Packet::from_bytes(raw);
     if let Ok(wg_kind) = pkt.try_into_wg() {
         match tunn.handle_incoming_packet(wg_kind) {
             TunnResult::WriteToNetwork(resp) => {
@@ -1383,7 +1449,7 @@ async fn handle_udp_packet(
                 if handshake_tx.borrow().is_none() && tunn.stats().0.is_some() {
                     let _ = handshake_tx.send(Some(Instant::now()));
                 }
-                device.rx_queue.push_back(ip_pkt.to_vec());
+                device.rx_queue.push_back(ip_pkt.into_bytes());
             }
             TunnResult::Done => {}
             TunnResult::Err(err) => {
@@ -1395,7 +1461,7 @@ async fn handle_udp_packet(
 
 async fn flush_tx_to_wg(udp: &UdpSocket, tunn: &mut Tunn, device: &mut VirtualIpDevice, mtu: u16) {
     while let Some(raw_ip) = device.tx_queue.pop_front() {
-        let pkt = Packet::from_bytes(BytesMut::from(raw_ip.as_slice()));
+        let pkt = Packet::from_bytes(raw_ip);
         if let Some(wg_pkt) = tunn.handle_outgoing_packet(pkt, || mtu) {
             let _ = send_wg(udp, wg_pkt).await;
         }
@@ -1412,10 +1478,20 @@ async fn send_wg(udp: &UdpSocket, pkt: WgKind) -> io::Result<usize> {
     udp.send(&raw).await
 }
 
-fn alloc_port(next: &mut u16) -> u16 {
-    let p = *next;
-    *next = if *next >= 65534 { 49152 } else { *next + 1 };
-    p
+fn alloc_port(next: &mut u16, streams: &HashMap<u64, StreamEntry>) -> Option<u16> {
+    let total = usize::from(EPHEMERAL_PORT_END - EPHEMERAL_PORT_START) + 1;
+    for _ in 0..total {
+        let candidate = *next;
+        *next = if *next >= EPHEMERAL_PORT_END {
+            EPHEMERAL_PORT_START
+        } else {
+            *next + 1
+        };
+        if !streams.values().any(|s| s.local_addr.port() == candidate) {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn to_smol_ip(ip: IpAddr) -> IpAddress {
@@ -1508,35 +1584,51 @@ mod tests {
 
     #[test]
     fn poll_write_and_shutdown_park_without_spinning_and_drop_uses_unbounded_channel() {
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+        let (write_tx, mut write_rx) = mpsc::channel(1);
         let (drop_tx, mut drop_rx) = mpsc::unbounded_channel();
         let wake = Arc::new(Notify::new());
-        let cmd_space_notify = Arc::new(Notify::new());
+        let write_space_notify = Arc::new(Notify::new());
         let (_read_tx, read_rx) = mpsc::channel(4);
 
-        // Fill the bounded command channel to capacity.
-        cmd_tx.try_send(Cmd::CloseWrite { id: 999 }).unwrap();
+        // Fill the bounded per-stream write channel to capacity.
+        write_tx
+            .try_send(WriteMsg::Data(Bytes::from_static(b"prefill")))
+            .unwrap();
+
+        let drop_guard = Arc::new(StreamDropGuard {
+            id: 42,
+            drop_tx,
+            wake: Arc::clone(&wake),
+        });
+        let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 64, 0, 2)), 50000);
+        let remote_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 64, 0, 1)), 8080);
 
         let mut stream = WgTcpStream {
-            id: 42,
-            local_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 64, 0, 2)), 50000),
-            remote_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 64, 0, 1)), 8080),
-            cmd_tx: cmd_tx.clone(),
-            drop_tx,
-            wake,
-            cmd_space_notify: Arc::clone(&cmd_space_notify),
-            cmd_space_wait: None,
-            read_rx,
-            read_stash: Bytes::new(),
-            write_fut: None,
-            shutdown_sent: false,
+            read: WgTcpReadHalf {
+                local_addr,
+                remote_addr,
+                wake: Arc::clone(&wake),
+                read_rx,
+                read_stash: Bytes::new(),
+                _drop_guard: Arc::clone(&drop_guard),
+            },
+            write: WgTcpWriteHalf {
+                local_addr,
+                remote_addr,
+                wake,
+                write_tx: write_tx.clone(),
+                write_space_notify: Arc::clone(&write_space_notify),
+                write_space_wait: None,
+                shutdown_sent: false,
+                _drop_guard: drop_guard,
+            },
         };
 
         let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
         let waker = Waker::from(Arc::clone(&counter));
         let mut cx = Context::from_waker(&waker);
 
-        // 1. poll_write must park cleanly (no self-wake busy-loop) when cmd_tx is full.
+        // 1. poll_write must park cleanly (no self-wake busy-loop) when write_tx is full.
         assert!(matches!(
             Pin::new(&mut stream).poll_write(&mut cx, b"hello"),
             Poll::Pending
@@ -1544,64 +1636,89 @@ mod tests {
         assert_eq!(
             counter.0.load(Ordering::SeqCst),
             0,
-            "poll_write must not busy-loop wake itself when cmd_tx is full"
+            "poll_write must not busy-loop wake itself when write_tx is full"
         );
 
         // Reactor drains channel and notifies space waiters.
-        let _ = cmd_rx.try_recv().unwrap();
-        cmd_space_notify.notify_waiters();
+        let _ = write_rx.try_recv().unwrap();
+        write_space_notify.notify_waiters();
         assert_eq!(counter.0.load(Ordering::SeqCst), 1);
 
-        // Retry poll_write: enqueues WriteData and awaits ack.
-        assert!(matches!(
-            Pin::new(&mut stream).poll_write(&mut cx, b"hello"),
-            Poll::Pending
-        ));
-        match cmd_rx.try_recv().unwrap() {
-            Cmd::WriteData { id, data, ack } => {
-                assert_eq!(id, 42);
-                assert_eq!(&data[..], b"hello");
-                ack.send(Ok(5)).unwrap();
-            }
-            _ => panic!("expected Cmd::WriteData"),
-        }
+        // Retry poll_write: enqueues WriteMsg::Data and returns Ready immediately without oneshot RPC.
         assert!(matches!(
             Pin::new(&mut stream).poll_write(&mut cx, b"hello"),
             Poll::Ready(Ok(5))
         ));
+        match write_rx.try_recv().unwrap() {
+            WriteMsg::Data(data) => assert_eq!(&data[..], b"hello"),
+            WriteMsg::Close => panic!("expected WriteMsg::Data"),
+        }
 
-        // 2. Refill cmd_tx; poll_shutdown must NOT set shutdown_sent or spin.
-        cmd_tx.try_send(Cmd::CloseWrite { id: 999 }).unwrap();
+        // 2. Refill write_tx; poll_shutdown must NOT set shutdown_sent or spin.
+        write_tx
+            .try_send(WriteMsg::Data(Bytes::from_static(b"prefill2")))
+            .unwrap();
         counter.0.store(0, Ordering::SeqCst);
         assert!(matches!(
             Pin::new(&mut stream).poll_shutdown(&mut cx),
             Poll::Pending
         ));
-        assert!(!stream.shutdown_sent);
+        assert!(!stream.write.shutdown_sent);
         assert_eq!(
             counter.0.load(Ordering::SeqCst),
             0,
-            "poll_shutdown must not busy-loop wake itself when cmd_tx is full"
+            "poll_shutdown must not busy-loop wake itself when write_tx is full"
         );
 
-        // Drain channel and notify waiters; retry poll_shutdown succeeds and sends CloseWrite.
-        let _ = cmd_rx.try_recv().unwrap();
-        cmd_space_notify.notify_waiters();
+        // Drain channel and notify waiters; retry poll_shutdown succeeds and sends WriteMsg::Close.
+        let _ = write_rx.try_recv().unwrap();
+        write_space_notify.notify_waiters();
         assert_eq!(counter.0.load(Ordering::SeqCst), 1);
         assert!(matches!(
             Pin::new(&mut stream).poll_shutdown(&mut cx),
             Poll::Ready(Ok(()))
         ));
-        assert!(stream.shutdown_sent);
-        match cmd_rx.try_recv().unwrap() {
-            Cmd::CloseWrite { id } => assert_eq!(id, 42),
-            _ => panic!("expected Cmd::CloseWrite"),
-        }
+        assert!(stream.write.shutdown_sent);
+        assert!(matches!(write_rx.try_recv().unwrap(), WriteMsg::Close));
 
-        // 3. Refill cmd_tx completely; Drop for WgTcpStream still delivers drop id reliably.
-        cmd_tx.try_send(Cmd::CloseWrite { id: 999 }).unwrap();
-        drop(stream);
+        // 3. into_split only delivers drop_id once BOTH halves drop.
+        let (read_half, write_half) = stream.into_split();
+        drop(write_half);
+        assert!(drop_rx.try_recv().is_err());
+        drop(read_half);
         assert_eq!(drop_rx.try_recv().unwrap(), 42);
+    }
+
+    #[test]
+    fn alloc_port_skips_occupied_ports() {
+        let mut sockets = SocketSet::new(Vec::new());
+        let mut streams = HashMap::new();
+        let handle = sockets.add(tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 64]),
+            tcp::SocketBuffer::new(vec![0u8; 64]),
+        ));
+        streams.insert(
+            1,
+            StreamEntry {
+                handle,
+                local_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 64, 0, 2)), 50000),
+                remote_addr: None,
+                pending_connect: None,
+                read_tx: None,
+                write_rx: None,
+                write_space_notify: Arc::new(Notify::new()),
+                write_chunks: VecDeque::new(),
+                write_front_offset: 0,
+                write_queued_bytes: 0,
+                write_closed: false,
+                fin_sent: false,
+                is_listener: false,
+                dropped_at: None,
+            },
+        );
+        let mut next = 50000;
+        assert_eq!(alloc_port(&mut next, &streams), Some(50001));
+        assert_eq!(next, 50002);
     }
 
     #[test]
@@ -1643,18 +1760,9 @@ mod tests {
         // Caller times out and drops its oneshot::Receiver before SYN-ACK arrives.
         drop(reply_rx);
 
-        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
         let (drop_tx, _drop_rx) = mpsc::unbounded_channel();
         let wake = Arc::new(Notify::new());
-        let cmd_space_notify = Arc::new(Notify::new());
-        pump_streams(
-            &mut sockets,
-            &mut streams,
-            &cmd_tx,
-            &drop_tx,
-            &wake,
-            &cmd_space_notify,
-        );
+        pump_streams(&mut sockets, &mut streams, &drop_tx, &wake);
 
         assert!(
             streams.is_empty(),
@@ -1693,8 +1801,12 @@ mod tests {
 
         let watcher = handle.closed_watcher();
         // Saturate cmd_tx up to its bounded capacity before dropping the handle.
-        for i in 0..256 {
-            let _ = handle.cmd_tx.try_send(Cmd::CloseWrite { id: i });
+        for _ in 0..256 {
+            let (tx, _rx) = oneshot::channel();
+            let _ = handle.cmd_tx.try_send(Cmd::ResolveDns {
+                name: "noop.invalid".into(),
+                reply: tx,
+            });
         }
 
         drop(handle);

@@ -1,14 +1,15 @@
 //! Entry tunnel selection for `relay-socks` mode: explicit slot resolution with
 //! live-relay replacement and deterministic region-spread auto-selection.
 
-use crate::catalog::{Bundle, Slot, split_host_port};
+use crate::catalog::{Bundle, Slot, parse_location_from_id, split_host_port};
 use crate::georoute::{self, Region};
 use crate::mullvad::{Relay, RelayList};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Resolves configured entry tunnel names (or selects `auto` region-spread
-/// entries) and replaces any retired or endpoint-mismatched entry with an
-/// active catalog slot from the same city, country, or region.
+/// entries) and replaces any missing, retired, or endpoint-mismatched entry
+/// with an active catalog slot from the same city, country, or region.
 pub fn resolve_active_entries(
     bundle: &Bundle,
     names: &[String],
@@ -19,60 +20,104 @@ pub fn resolve_active_entries(
     let active = active_mullvad_relays(list);
 
     if !names.is_empty() {
-        let mut raw_slots: Vec<Slot> = Vec::with_capacity(names.len());
+        let mut requested: Vec<&str> = Vec::with_capacity(names.len());
         let mut seen = HashSet::new();
         for raw in names {
             let name = raw.trim();
             if name.is_empty() {
                 continue;
             }
-            let Some(&slot) = by_id.get(name) else {
-                return Err(format!("entries.slots: {name:?} is not in the catalog"));
-            };
-            if seen.insert(name.to_string()) {
-                raw_slots.push(slot.clone());
+            if seen.insert(name) {
+                requested.push(name);
             }
         }
-        if raw_slots.is_empty() {
+        if requested.is_empty() {
             return Err("entries.slots contained no usable names".into());
         }
-        if active.is_empty() {
-            return Ok(raw_slots);
+        if bundle.slots.is_empty() {
+            return Err("entries.slots: catalog is empty".into());
         }
 
+        // Pre-reserve all explicitly configured slots that are present and active
+        // so replacements for missing/retired entries never steal them.
         let mut chosen: HashSet<String> = HashSet::new();
-        for slot in &raw_slots {
-            if slot_active_in_relays(slot, &active) {
+        for &name in &requested {
+            if let Some(&slot) = by_id.get(name)
+                && (active.is_empty() || slot_active_in_relays(slot, &active))
+            {
                 chosen.insert(slot.id.clone());
             }
         }
 
-        let mut out = Vec::with_capacity(raw_slots.len());
-        for slot in raw_slots {
-            if slot_active_in_relays(&slot, &active) {
-                out.push(slot);
-                continue;
-            }
-            if let Some(replacement) =
-                pick_entry_replacement(&bundle.slots, &slot, &active, &chosen)
-            {
-                tracing::warn!(
-                    configured = %slot.id,
-                    replacement = %replacement.id,
-                    city = %replacement.city,
-                    country = %replacement.country,
-                    "retired entry slot replaced with active catalog slot"
-                );
-                chosen.insert(replacement.id.clone());
-                out.push(replacement);
+        let mut out = Vec::with_capacity(requested.len());
+        for &name in &requested {
+            if let Some(&slot) = by_id.get(name) {
+                if active.is_empty() || slot_active_in_relays(slot, &active) {
+                    chosen.insert(slot.id.clone());
+                    out.push(slot.clone());
+                    continue;
+                }
+                if let Some(replacement) = pick_entry_replacement(
+                    &bundle.slots,
+                    &slot.country,
+                    &slot.city,
+                    &active,
+                    &chosen,
+                ) {
+                    tracing::warn!(
+                        configured = %slot.id,
+                        replacement = %replacement.id,
+                        city = %replacement.city,
+                        country = %replacement.country,
+                        "retired entry slot replaced with active catalog slot"
+                    );
+                    chosen.insert(replacement.id.clone());
+                    out.push(replacement);
+                } else {
+                    tracing::warn!(
+                        entry = %slot.id,
+                        "configured entry slot is not active in relay list and no active replacement was found"
+                    );
+                    chosen.insert(slot.id.clone());
+                    out.push(slot.clone());
+                }
             } else {
-                tracing::warn!(
-                    entry = %slot.id,
-                    "configured entry slot is not active in relay list and no active replacement was found"
-                );
-                chosen.insert(slot.id.clone());
-                out.push(slot);
+                let (country, city) = infer_missing_slot_location(name, list);
+                let replacement =
+                    pick_entry_replacement(&bundle.slots, &country, &city, &active, &chosen)
+                        .or_else(|| {
+                            if active.is_empty() {
+                                None
+                            } else {
+                                pick_entry_replacement(
+                                    &bundle.slots,
+                                    &country,
+                                    &city,
+                                    &HashMap::new(),
+                                    &chosen,
+                                )
+                            }
+                        });
+                if let Some(replacement) = replacement {
+                    tracing::warn!(
+                        configured = %name,
+                        replacement = %replacement.id,
+                        city = %replacement.city,
+                        country = %replacement.country,
+                        "configured entry slot missing from catalog; substituted active catalog slot"
+                    );
+                    chosen.insert(replacement.id.clone());
+                    out.push(replacement);
+                } else {
+                    tracing::warn!(
+                        configured = %name,
+                        "configured entry slot missing from catalog and no replacement slot was found"
+                    );
+                }
             }
+        }
+        if out.is_empty() {
+            return Err("entries.slots: no usable catalog slots matched".into());
         }
         return Ok(out);
     }
@@ -88,7 +133,7 @@ pub fn resolve_active_entries(
             .cloned()
             .collect();
         if !filtered.is_empty() {
-            return Ok(auto_entries(&filtered, auto));
+            return Ok(auto_entries_ranked(&filtered, auto, &active));
         }
         tracing::warn!(
             catalog_slots = bundle.slots.len(),
@@ -99,15 +144,35 @@ pub fn resolve_active_entries(
     Ok(auto_entries(&bundle.slots, auto))
 }
 
+fn infer_missing_slot_location(name: &str, list: Option<&RelayList>) -> (String, String) {
+    if let Some(list) = list
+        && let Some(relay) = list.relays.iter().find(|r| r.hostname == name)
+    {
+        return (relay.country.clone(), relay.city());
+    }
+    parse_location_from_id(name)
+}
+
 fn active_mullvad_relays(list: Option<&RelayList>) -> HashMap<&str, &Relay> {
     let Some(list) = list else {
         return HashMap::new();
     };
     list.relays
         .iter()
-        .filter(|r| r.active && !r.hostname.is_empty())
+        .filter(|r| r.active && !r.hostname.is_empty() && r.weight != Some(0))
         .map(|r| (r.hostname.as_str(), r))
         .collect()
+}
+
+fn relay_rank_key<'a>(
+    slot: &'a Slot,
+    active: &HashMap<&str, &Relay>,
+) -> (bool, Reverse<u32>, &'a str) {
+    let (owned, speed) = active
+        .get(slot.id.as_str())
+        .map(|r| (r.owned, r.network_port_speed))
+        .unwrap_or((false, 0));
+    (!owned, Reverse(speed), slot.id.as_str())
 }
 
 fn slot_active_in_relays(slot: &Slot, active: &HashMap<&str, &Relay>) -> bool {
@@ -130,20 +195,21 @@ fn slot_active_in_relays(slot: &Slot, active: &HashMap<&str, &Relay>) -> bool {
 
 fn pick_entry_replacement(
     slots: &[Slot],
-    retired: &Slot,
+    country: &str,
+    city: &str,
     active: &HashMap<&str, &Relay>,
     chosen: &HashSet<String>,
 ) -> Option<Slot> {
-    let retired_region = georoute::region_of(&retired.country);
+    let retired_region = georoute::region_of(country);
     let mut tiers: [Vec<&Slot>; 4] = Default::default();
 
     for cand in slots {
         if chosen.contains(&cand.id) || !slot_active_in_relays(cand, active) {
             continue;
         }
-        if !retired.city.is_empty() && cand.city == retired.city {
+        if !city.is_empty() && cand.city == city {
             tiers[0].push(cand);
-        } else if !retired.country.is_empty() && cand.country == retired.country {
+        } else if !country.is_empty() && cand.country == country {
             tiers[1].push(cand);
         } else if retired_region != Region::Unknown
             && georoute::region_of(&cand.country) == retired_region
@@ -158,7 +224,7 @@ fn pick_entry_replacement(
         if tier.is_empty() {
             continue;
         }
-        tier.sort_by(|a, b| a.id.cmp(&b.id));
+        tier.sort_by(|a, b| relay_rank_key(a, active).cmp(&relay_rank_key(b, active)));
         return Some(tier[0].clone());
     }
     None
@@ -167,13 +233,17 @@ fn pick_entry_replacement(
 /// Deterministically selects `count` entries spread across geographic regions
 /// (largest regions first, lowest slot ID within each region).
 pub fn auto_entries(slots: &[Slot], count: usize) -> Vec<Slot> {
+    auto_entries_ranked(slots, count, &HashMap::new())
+}
+
+fn auto_entries_ranked(slots: &[Slot], count: usize, active: &HashMap<&str, &Relay>) -> Vec<Slot> {
     let mut by_region: BTreeMap<Region, Vec<Slot>> = BTreeMap::new();
     for slot in slots {
         let region = georoute::region_of(&slot.country);
         by_region.entry(region).or_default().push(slot.clone());
     }
     for list in by_region.values_mut() {
-        list.sort_by(|a, b| a.id.cmp(&b.id));
+        list.sort_by(|a, b| relay_rank_key(a, active).cmp(&relay_rank_key(b, active)));
     }
 
     let mut regions: Vec<Region> = by_region.keys().copied().collect();
@@ -240,6 +310,32 @@ mod tests {
             socks_port: 1080,
             active,
             owned: true,
+            network_port_speed: 0,
+            weight: None,
+            ipv4_addr_in: ip.into(),
+        }
+    }
+
+    fn make_relay_meta(
+        hostname: &str,
+        country: &str,
+        city_code: &str,
+        ip: &str,
+        owned: bool,
+        speed: u32,
+        weight: Option<u32>,
+    ) -> Relay {
+        Relay {
+            hostname: hostname.into(),
+            country: country.into(),
+            city_code: city_code.into(),
+            city_name: city_code.into(),
+            socks_name: format!("{hostname}-socks5.relays.mullvad.net"),
+            socks_port: 1080,
+            active: true,
+            owned,
+            network_port_speed: speed,
+            weight,
             ipv4_addr_in: ip.into(),
         }
     }
@@ -436,5 +532,112 @@ mod tests {
                 "au-syd-wg-001"
             ]
         );
+    }
+
+    #[test]
+    fn missing_configured_slot_falls_back_gracefully_by_city_and_country() {
+        // Fresh catalog no longer has jp-tyo-wg-001 or us-lax-wg-001.
+        let bundle = bundle_of(vec![
+            make_slot("jp-tyo-wg-101", "jp", "jp-tyo", "198.51.100.101"),
+            make_slot("us-sjc-wg-003", "us", "us-sjc", "198.51.100.203"),
+            make_slot("nl-ams-wg-004", "nl", "nl-ams", "198.51.100.4"),
+        ]);
+        let list = relay_list(vec![
+            make_relay("jp-tyo-wg-101", "jp", "tyo", "198.51.100.101", true),
+            make_relay("us-sjc-wg-003", "us", "sjc", "198.51.100.203", true),
+            make_relay("nl-ams-wg-004", "nl", "ams", "198.51.100.4", true),
+        ]);
+
+        // jp-tyo-wg-001 -> same city (jp-tyo-wg-101);
+        // us-lax-wg-001 -> same country (us-sjc-wg-003);
+        // nl-ams-wg-004 -> exact active match preserved.
+        let picked = resolve_active_entries(
+            &bundle,
+            &[
+                "jp-tyo-wg-001".into(),
+                "us-lax-wg-001".into(),
+                "nl-ams-wg-004".into(),
+            ],
+            0,
+            Some(&list),
+        )
+        .unwrap();
+        let ids: Vec<&str> = picked.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["jp-tyo-wg-101", "us-sjc-wg-003", "nl-ams-wg-004"]);
+
+        // Without a relay list (offline startup), missing slots still substitute by city/country.
+        let offline = resolve_active_entries(
+            &bundle,
+            &["jp-tyo-wg-001".into(), "nl-ams-wg-004".into()],
+            0,
+            None,
+        )
+        .unwrap();
+        let offline_ids: Vec<&str> = offline.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(offline_ids, vec!["jp-tyo-wg-101", "nl-ams-wg-004"]);
+    }
+
+    #[test]
+    fn replacement_and_auto_prefer_owned_higher_speed_and_skip_zero_weight() {
+        let bundle = bundle_of(vec![
+            make_slot("jp-tyo-wg-001", "jp", "jp-tyo", "198.51.100.1"),
+            make_slot("jp-tyo-wg-101", "jp", "jp-tyo", "198.51.100.101"),
+            make_slot("jp-tyo-wg-102", "jp", "jp-tyo", "198.51.100.102"),
+            make_slot("jp-tyo-wg-103", "jp", "jp-tyo", "198.51.100.103"),
+            make_slot("jp-tyo-wg-104", "jp", "jp-tyo", "198.51.100.104"),
+        ]);
+        let list = relay_list(vec![
+            // Rented 10G (lowest ID among active)
+            make_relay_meta(
+                "jp-tyo-wg-101",
+                "jp",
+                "tyo",
+                "198.51.100.101",
+                false,
+                10,
+                Some(100),
+            ),
+            // Owned 1G
+            make_relay_meta(
+                "jp-tyo-wg-102",
+                "jp",
+                "tyo",
+                "198.51.100.102",
+                true,
+                1,
+                Some(100),
+            ),
+            // Owned 10G -> should win!
+            make_relay_meta(
+                "jp-tyo-wg-103",
+                "jp",
+                "tyo",
+                "198.51.100.103",
+                true,
+                10,
+                Some(100),
+            ),
+            // Owned 40G but weight == Some(0) -> must be excluded!
+            make_relay_meta(
+                "jp-tyo-wg-104",
+                "jp",
+                "tyo",
+                "198.51.100.104",
+                true,
+                40,
+                Some(0),
+            ),
+        ]);
+
+        // Replacement picks owned + highest speed (jp-tyo-wg-103), skipping weight=0 and rented.
+        let replaced =
+            resolve_active_entries(&bundle, &["jp-tyo-wg-001".into()], 0, Some(&list)).unwrap();
+        assert_eq!(replaced.len(), 1);
+        assert_eq!(replaced[0].id, "jp-tyo-wg-103");
+
+        // Auto-selection orders owned+fast first, then owned+slower, then rented, excluding weight=0.
+        let auto = resolve_active_entries(&bundle, &[], 4, Some(&list)).unwrap();
+        let ids: Vec<&str> = auto.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["jp-tyo-wg-103", "jp-tyo-wg-102", "jp-tyo-wg-101"]);
     }
 }

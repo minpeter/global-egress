@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 use thiserror::Error;
 
@@ -351,9 +352,7 @@ pub struct LoadOptions {
     pub allow_stale: bool,
 }
 
-/// Downloads the NordVPN server list, refusing cross-host redirects.
-pub async fn fetch(url: &str) -> Result<ServerList, NordVpnError> {
-    let target = if url.is_empty() { DEFAULT_URL } else { url };
+fn build_http_client(target: &str) -> Result<reqwest::Client, NordVpnError> {
     let origin =
         url::Url::parse(target).map_err(|_| NordVpnError("nordvpn: invalid server URL".into()))?;
     let origin_scheme = origin.scheme().to_string();
@@ -371,12 +370,32 @@ pub async fn fetch(url: &str) -> Result<ServerList, NordVpnError> {
         attempt.follow()
     });
 
-    let client = reqwest::Client::builder()
+    reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .user_agent("global-egress/serverlist")
         .redirect(policy)
         .build()
-        .map_err(|_| NordVpnError("nordvpn: build HTTP client failed".into()))?;
+        .map_err(|_| NordVpnError("nordvpn: build HTTP client failed".into()))
+}
+
+fn shared_default_http_client() -> Result<&'static reqwest::Client, NordVpnError> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| build_http_client(DEFAULT_URL).map_err(|e| e.0))
+        .as_ref()
+        .map_err(|e| NordVpnError(e.clone()))
+}
+
+/// Downloads the NordVPN server list, refusing cross-host redirects.
+pub async fn fetch(url: &str) -> Result<ServerList, NordVpnError> {
+    let target = if url.is_empty() { DEFAULT_URL } else { url };
+    let owned_client;
+    let client = if target == DEFAULT_URL {
+        shared_default_http_client()?
+    } else {
+        owned_client = build_http_client(target)?;
+        &owned_client
+    };
 
     let resp = client
         .get(target)

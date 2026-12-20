@@ -3,7 +3,7 @@
 # Multi-stage build: single binary (gotatun + smoltcp + arti-client)
 # into a minimal distroless image. No /dev/net/tun, NET_ADMIN, tor sidecar, or root.
 
-ARG RUST_VERSION=1
+ARG RUST_VERSION=1.100
 
 FROM rust:${RUST_VERSION}-bookworm AS build
 WORKDIR /src

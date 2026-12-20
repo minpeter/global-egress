@@ -227,8 +227,9 @@ impl TorBackend {
     ///
     /// - When `session_key` is `Some(k)`, reuses a persistent `isolated_client()`
     ///   bound to `k` so requests stay sticky to one Tor circuit/Exit IP.
-    /// - When `session_key` is `None`, creates a fresh `isolated_client()` with
-    ///   `isolate_every_stream()` so each connection picks a fresh Tor circuit.
+    /// - When `session_key` is `None`, uses the shared root client with
+    ///   `isolate_every_stream()` so each connection picks a fresh Tor circuit
+    ///   without allocating a throwaway isolated `TorClient`.
     /// - When `country` is `Some(cc)` (or `tor.country` is configured), applies
     ///   Arti's built-in GeoIP `StreamPrefs::exit_country(cc)`.
     pub async fn dial(
@@ -275,7 +276,7 @@ impl TorBackend {
             }
             _ => {
                 prefs.isolate_every_stream();
-                root.isolated_client()
+                Arc::clone(&root)
             }
         };
 

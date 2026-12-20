@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 use thiserror::Error;
 
@@ -39,6 +40,10 @@ pub struct Relay {
     pub active: bool,
     #[serde(default)]
     pub owned: bool,
+    #[serde(default)]
+    pub network_port_speed: u32,
+    #[serde(default)]
+    pub weight: Option<u32>,
     #[serde(default)]
     pub ipv4_addr_in: String,
 }
@@ -89,12 +94,12 @@ pub struct RelayList {
 }
 
 impl RelayList {
-    /// Returns active relays exposing a SOCKS proxy, sorted by slot ID.
+    /// Returns active relays exposing a SOCKS proxy (excluding zero-weight relays), sorted by slot ID.
     pub fn usable(&self) -> Vec<Relay> {
         let mut out: Vec<Relay> = self
             .relays
             .iter()
-            .filter(|r| r.active && !r.socks_name.is_empty())
+            .filter(|r| r.active && !r.socks_name.is_empty() && r.weight != Some(0))
             .cloned()
             .collect();
         out.sort_by_key(Relay::slot_id);
@@ -139,14 +144,24 @@ impl RelayList {
     }
 }
 
+fn shared_http_client() -> Result<&'static reqwest::Client, MullvadError> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .user_agent("global-egress/relaylist")
+                .build()
+                .map_err(|_| "mullvad: build HTTP client failed".to_string())
+        })
+        .as_ref()
+        .map_err(|e| MullvadError(e.clone()))
+}
+
 /// Downloads Mullvad's relay list. Errors redact network details.
 pub async fn fetch(url: &str) -> Result<RelayList, MullvadError> {
     let target = if url.is_empty() { DEFAULT_URL } else { url };
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .user_agent("global-egress/relaylist")
-        .build()
-        .map_err(|_| MullvadError("mullvad: build HTTP client failed".into()))?;
+    let client = shared_http_client()?;
     let resp = client
         .get(target)
         .send()
@@ -263,18 +278,22 @@ mod tests {
     #[test]
     fn filters_active_relays_with_socks() {
         let json = br#"[
-            {"hostname":"us-lax-wg-001","country_code":"us","city_code":"lax","socks_name":"us-lax-wg-socks5-001.relays.mullvad.net","socks_port":1080,"active":true},
-            {"hostname":"jp-tyo-wg-001","country_code":"jp","city_code":"tyo","socks_name":"","socks_port":1080,"active":true},
-            {"hostname":"de-fra-wg-001","country_code":"de","city_code":"fra","socks_name":"de-fra-wg-socks5-001.relays.mullvad.net","socks_port":0,"active":false}
+            {"hostname":"us-lax-wg-002","country_code":"us","city_code":"lax","socks_name":"us-lax-wg-socks5-002.relays.mullvad.net","socks_port":1080,"active":true,"owned":true,"network_port_speed":10,"weight":100},
+            {"hostname":"jp-tyo-wg-101","country_code":"jp","city_code":"tyo","socks_name":"","socks_port":1080,"active":true},
+            {"hostname":"de-fra-wg-001","country_code":"de","city_code":"fra","socks_name":"de-fra-wg-socks5-001.relays.mullvad.net","socks_port":0,"active":false},
+            {"hostname":"nl-ams-wg-004","country_code":"nl","city_code":"ams","socks_name":"nl-ams-wg-socks5-004.relays.mullvad.net","socks_port":1080,"active":true,"weight":0}
         ]"#;
         let list = parse_blob(json).unwrap();
         let usable = list.usable();
         assert_eq!(usable.len(), 1);
-        assert_eq!(usable[0].slot_id(), "us-lax-wg-socks5-001");
+        assert_eq!(usable[0].slot_id(), "us-lax-wg-socks5-002");
         assert_eq!(usable[0].city(), "us-lax");
+        assert!(usable[0].owned);
+        assert_eq!(usable[0].network_port_speed, 10);
+        assert_eq!(usable[0].weight, Some(100));
         assert_eq!(
             usable[0].socks_addr(),
-            "us-lax-wg-socks5-001.relays.mullvad.net:1080"
+            "us-lax-wg-socks5-002.relays.mullvad.net:1080"
         );
     }
 
