@@ -12,7 +12,7 @@
 use crate::catalog::split_host_port;
 use crate::pool::inventory::shared_tls_config;
 use crate::proxy::{
-    ParsePolicyError, ProxyDeps, log_session_finished, relay_bidirectional, valid_header_value,
+    ParsePolicyError, ProxyDeps, log_session_finished, relay_tcp_to_boxed, valid_header_value,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -261,7 +261,7 @@ async fn handle_connect(
         pre_sent = pipelined.len() as u64;
     }
 
-    let (sent, received) = relay_bidirectional(client, dialed.stream, deps.idle_timeout).await;
+    let (sent, received) = relay_tcp_to_boxed(client, dialed.stream, deps.idle_timeout).await;
     let total_sent = sent.saturating_add(pre_sent);
     deps.pool.record_traffic(&lease, total_sent, received);
     log_session_finished(

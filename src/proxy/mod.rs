@@ -9,16 +9,18 @@ pub mod socks5;
 use crate::netguard::{self, Guard, GuardError};
 use crate::policy::Policy;
 use crate::pool::metrics::{RequestObservation, RequestResult, TimeoutPhase};
-use crate::pool::spec::{DialedConn, Kind};
+use crate::pool::spec::{BoxedStream, DialedConn, Kind};
 use crate::pool::{Lease, Pool, PoolError};
 use ipnet::IpNet;
 use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 const RELAY_BUF_BYTES: usize = 32 * 1024;
 
@@ -127,6 +129,12 @@ impl ProxyDeps {
                 Ok(l) => l,
                 Err(err) => {
                     let result = result_for_pool_error(&err);
+                    tracing::warn!(
+                        result = result.as_str(),
+                        policy = %pol.log_string(),
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "proxy acquisition failed"
+                    );
                     self.pool.observe_request(RequestObservation {
                         result,
                         requested_country: req_cc,
@@ -180,18 +188,10 @@ impl ProxyDeps {
                     if is_entry_error {
                         avoid_entries.insert(lease.entry_id.clone());
                     }
-                    tracing::debug!(
-                        attempt = attempt + 1,
-                        policy = %pol.log_string(),
-                        slot = %lease.slot.id,
-                        entry = %lease.entry_id,
-                        elapsed_ms = acq_start.elapsed().as_millis() as u64,
-                        error_kind = ?io_err.kind(),
-                        "upstream dial failed"
-                    );
                     let slot_id = lease.slot.id.clone();
+                    let entry_id = lease.entry_id.clone();
                     let selected_cc = lease.selected_country.clone();
-                    let entry_opt = (!lease.entry_id.is_empty()).then(|| lease.entry_id.clone());
+                    let entry_opt = (!entry_id.is_empty()).then(|| entry_id.clone());
                     lease.release();
 
                     let can_retry = if attempt + 1 >= attempts {
@@ -209,12 +209,23 @@ impl ProxyDeps {
                     };
 
                     if !can_retry {
+                        let final_result = if is_timeout {
+                            RequestResult::Timeout
+                        } else {
+                            RequestResult::DialFailure
+                        };
+                        tracing::warn!(
+                            result = final_result.as_str(),
+                            attempt = attempt + 1,
+                            policy = %pol.log_string(),
+                            slot = %slot_id,
+                            entry = %entry_id,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            error_kind = ?io_err.kind(),
+                            "upstream dial failed"
+                        );
                         self.pool.observe_request(RequestObservation {
-                            result: if is_timeout {
-                                RequestResult::Timeout
-                            } else {
-                                RequestResult::DialFailure
-                            },
+                            result: final_result,
                             requested_country: req_cc,
                             selected_country: Some(selected_cc),
                             entry: entry_opt,
@@ -228,6 +239,15 @@ impl ProxyDeps {
                         });
                         return Err(UpstreamError::Dial(io_err));
                     }
+                    tracing::debug!(
+                        attempt = attempt + 1,
+                        policy = %pol.log_string(),
+                        slot = %slot_id,
+                        entry = %entry_id,
+                        elapsed_ms = acq_start.elapsed().as_millis() as u64,
+                        error_kind = ?io_err.kind(),
+                        "upstream dial attempt failed; retrying"
+                    );
                     last_err = Some(UpstreamError::Dial(io_err));
                 }
             }
@@ -305,12 +325,10 @@ impl UpstreamError {
 fn result_for_pool_error(err: &PoolError) -> RequestResult {
     match err {
         PoolError::NoCandidate | PoolError::Policy(_) => RequestResult::NoCandidate,
-        PoolError::Busy
-        | PoolError::Capacity
-        | PoolError::TunnelBudget
-        | PoolError::Exhausted
-        | PoolError::BatchFull
-        | PoolError::SessionFull => RequestResult::Busy,
+        PoolError::Busy | PoolError::Capacity | PoolError::TunnelBudget => RequestResult::Busy,
+        PoolError::Exhausted => RequestResult::Exhausted,
+        PoolError::BatchFull => RequestResult::BatchFull,
+        PoolError::SessionFull => RequestResult::SessionFull,
         _ => RequestResult::UpstreamFailure,
     }
 }
@@ -336,8 +354,23 @@ where
 
     let c2u = copy_with_idle(&mut c_read, &mut u_write, idle_timeout);
     let u2c = copy_with_idle(&mut u_read, &mut c_write, idle_timeout);
-    let (sent, received) = tokio::join!(c2u, u2c);
-    (sent, received)
+    tokio::join!(c2u, u2c)
+}
+
+/// Lock-free bidirectional relay between a client `TcpStream` and a `BoxedStream`
+/// (`WgTcpStream`, `TcpStream`, or `DataStream`), avoiding `tokio::io::split`
+/// bi-lock contention on both sides.
+pub(crate) async fn relay_tcp_to_boxed(
+    client: TcpStream,
+    upstream: BoxedStream,
+    idle_timeout: Duration,
+) -> (u64, u64) {
+    let (mut c_read, mut c_write) = client.into_split();
+    let (mut u_read, mut u_write) = Pin::into_inner(upstream).split_boxed();
+
+    let c2u = copy_with_idle(&mut c_read, &mut u_write, idle_timeout);
+    let u2c = copy_with_idle(&mut u_read, &mut c_write, idle_timeout);
+    tokio::join!(c2u, u2c)
 }
 
 async fn copy_with_idle<R, W>(reader: &mut R, writer: &mut W, idle: Duration) -> u64
@@ -347,47 +380,78 @@ where
 {
     let mut buf = vec![0u8; RELAY_BUF_BYTES];
     let mut total = 0u64;
+    let mut need_flush = false;
+    let mut writer_ok = true;
     loop {
+        let read_fut = std::future::poll_fn(|cx| {
+            let mut read_buf = tokio::io::ReadBuf::new(&mut buf);
+            match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
+                std::task::Poll::Ready(Ok(())) => {
+                    std::task::Poll::Ready(Ok(read_buf.filled().len()))
+                }
+                std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
+                std::task::Poll::Pending => {
+                    if need_flush {
+                        match Pin::new(&mut *writer).poll_flush(cx) {
+                            std::task::Poll::Ready(Ok(())) => {
+                                need_flush = false;
+                            }
+                            std::task::Poll::Ready(Err(e)) => {
+                                return std::task::Poll::Ready(Err(e));
+                            }
+                            std::task::Poll::Pending => {}
+                        }
+                    }
+                    std::task::Poll::Pending
+                }
+            }
+        });
+
         let read_res = if !idle.is_zero() {
-            match tokio::time::timeout(idle, reader.read(&mut buf)).await {
+            match tokio::time::timeout(idle, read_fut).await {
                 Ok(r) => r,
                 Err(_) => break,
             }
         } else {
-            reader.read(&mut buf).await
+            read_fut.await
         };
 
         match read_res {
             Ok(0) => break,
             Ok(n) => {
                 let write_res = if !idle.is_zero() {
-                    match tokio::time::timeout(idle, async {
-                        writer.write_all(&buf[..n]).await?;
-                        writer.flush().await
-                    })
-                    .await
-                    {
+                    match tokio::time::timeout(idle, writer.write_all(&buf[..n])).await {
                         Ok(r) => r,
-                        Err(_) => break,
+                        Err(_) => {
+                            writer_ok = false;
+                            break;
+                        }
                     }
                 } else {
-                    match writer.write_all(&buf[..n]).await {
-                        Ok(()) => writer.flush().await,
-                        Err(e) => Err(e),
-                    }
+                    writer.write_all(&buf[..n]).await
                 };
                 if write_res.is_err() {
+                    writer_ok = false;
                     break;
                 }
+                need_flush = true;
                 total = total.saturating_add(n as u64);
             }
             Err(_) => break,
         }
     }
-    if !idle.is_zero() {
-        let _ = tokio::time::timeout(idle, writer.shutdown()).await;
-    } else {
-        let _ = writer.shutdown().await;
+    if writer_ok {
+        let finish = async {
+            if need_flush {
+                let _ = writer.flush().await;
+            }
+            let _ = writer.shutdown().await;
+        };
+        if !idle.is_zero() {
+            let _ = tokio::time::timeout(idle, finish).await;
+        } else {
+            finish.await;
+        }
     }
     total
 }
@@ -402,7 +466,7 @@ pub(crate) fn log_session_finished(
     received: u64,
     duration: Duration,
 ) {
-    tracing::info!(
+    tracing::debug!(
         proto,
         slot = %lease.slot.id,
         provider = %lease.slot.provider,
@@ -481,6 +545,35 @@ mod tests {
         assert_eq!(
             UpstreamError::Pool(PoolError::SessionFull).http_status().0,
             503
+        );
+    }
+
+    #[test]
+    fn result_for_pool_error_splits_capacity_from_policy_exhaustion() {
+        assert_eq!(result_for_pool_error(&PoolError::Busy), RequestResult::Busy);
+        assert_eq!(
+            result_for_pool_error(&PoolError::Capacity),
+            RequestResult::Busy
+        );
+        assert_eq!(
+            result_for_pool_error(&PoolError::TunnelBudget),
+            RequestResult::Busy
+        );
+        assert_eq!(
+            result_for_pool_error(&PoolError::Exhausted),
+            RequestResult::Exhausted
+        );
+        assert_eq!(
+            result_for_pool_error(&PoolError::BatchFull),
+            RequestResult::BatchFull
+        );
+        assert_eq!(
+            result_for_pool_error(&PoolError::SessionFull),
+            RequestResult::SessionFull
+        );
+        assert_eq!(
+            result_for_pool_error(&PoolError::NoCandidate),
+            RequestResult::NoCandidate
         );
     }
 

@@ -38,7 +38,7 @@ cache = "relays.json"
 refresh = "24h"
 
 [providers.entries]
-slots = ["jp-tyo-wg-001", "nl-ams-wg-001", "us-lax-wg-001"]
+slots = ["jp-tyo-wg-101", "nl-ams-wg-004", "us-lax-wg-002"]
 auto = 2
 
 # For a rotating Decodo endpoint, set sessions to the number of logical

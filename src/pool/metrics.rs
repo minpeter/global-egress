@@ -11,9 +11,12 @@ pub const TUNNEL_DURATION_BUCKETS: &[f64] =
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RequestResult {
+    BatchFull,
     Busy,
     DialFailure,
+    Exhausted,
     NoCandidate,
+    SessionFull,
     Success,
     Timeout,
     UpstreamFailure,
@@ -24,6 +27,9 @@ impl RequestResult {
         match self {
             Self::Success => "success",
             Self::Busy => "busy",
+            Self::Exhausted => "exhausted",
+            Self::BatchFull => "batch_full",
+            Self::SessionFull => "session_full",
             Self::NoCandidate => "no_candidate",
             Self::DialFailure => "dial_failure",
             Self::UpstreamFailure => "upstream_failure",

@@ -355,7 +355,7 @@ pub fn parse_conf(name: &str, raw: &[u8]) -> Result<Slot, CatalogError> {
     Ok(slot)
 }
 
-fn parse_location_from_id(id: &str) -> (String, String) {
+pub(crate) fn parse_location_from_id(id: &str) -> (String, String) {
     let mut parts = id.splitn(3, '-');
     let (Some(cc), Some(city), Some(_rest)) = (parts.next(), parts.next(), parts.next()) else {
         return (String::new(), String::new());

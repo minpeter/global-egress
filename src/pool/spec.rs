@@ -4,6 +4,7 @@ use crate::catalog::{Bundle, Slot};
 use crate::config::{ProviderCapabilities, Socks5ProviderConfig};
 use crate::socksdial::SocksAuth;
 use crate::tor::TorBackend;
+use crate::wgtunnel::netstack::WgTcpStream;
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -13,10 +14,48 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+/// Type-erased async read half returned by [`AsyncStream::split_boxed`].
+pub type BoxedRead = Pin<Box<dyn AsyncRead + Send + Unpin>>;
+
+/// Type-erased async write half returned by [`AsyncStream::split_boxed`].
+pub type BoxedWrite = Pin<Box<dyn AsyncWrite + Send + Unpin>>;
+
 /// Unified async stream trait implemented by `TcpStream`, `WgTcpStream`,
 /// `arti_client::DataStream`, and in-memory test duplex streams.
-pub trait AsyncStream: AsyncRead + AsyncWrite + Send + Unpin {}
-impl<T: AsyncRead + AsyncWrite + Send + Unpin> AsyncStream for T {}
+pub trait AsyncStream: AsyncRead + AsyncWrite + Send + Unpin {
+    /// Splits this stream into independent read and write halves.
+    /// Concrete implementations (`TcpStream`, `WgTcpStream`, `DataStream`)
+    /// use native lock-free splits instead of `tokio::io::split` bi-locks.
+    fn split_boxed(self: Box<Self>) -> (BoxedRead, BoxedWrite);
+}
+
+impl AsyncStream for tokio::net::TcpStream {
+    fn split_boxed(self: Box<Self>) -> (BoxedRead, BoxedWrite) {
+        let (r, w) = (*self).into_split();
+        (Box::pin(r), Box::pin(w))
+    }
+}
+
+impl AsyncStream for WgTcpStream {
+    fn split_boxed(self: Box<Self>) -> (BoxedRead, BoxedWrite) {
+        let (r, w) = (*self).into_split();
+        (Box::pin(r), Box::pin(w))
+    }
+}
+
+impl AsyncStream for arti_client::DataStream {
+    fn split_boxed(self: Box<Self>) -> (BoxedRead, BoxedWrite) {
+        let (r, w) = (*self).split();
+        (Box::pin(r), Box::pin(w))
+    }
+}
+
+impl AsyncStream for tokio::io::DuplexStream {
+    fn split_boxed(self: Box<Self>) -> (BoxedRead, BoxedWrite) {
+        let (r, w) = tokio::io::split(*self);
+        (Box::pin(r), Box::pin(w))
+    }
+}
 
 /// Type-erased async stream returned by every egress dialer.
 pub type BoxedStream = Pin<Box<dyn AsyncStream>>;

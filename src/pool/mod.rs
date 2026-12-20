@@ -210,6 +210,7 @@ pub fn ip_refresh_check_interval(ip_refresh_interval: Duration) -> Duration {
 }
 
 const IP_REFRESH_PERSIST_BATCH: usize = 25;
+const PICK_EXPIRE_MIN_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Feedback input for `POST /v1/report`.
 #[derive(Debug, Clone, Default)]
@@ -537,6 +538,7 @@ struct PoolState {
     reports: u64,
     failures: u64,
     refused_busy: u64,
+    last_expire: Option<Instant>,
     country_acquisitions: BTreeMap<String, u64>,
     metrics: MetricsState,
     rng: StdRng,
@@ -627,6 +629,7 @@ impl Pool {
                 reports: 0,
                 failures: 0,
                 refused_busy: 0,
+                last_expire: None,
                 country_acquisitions: BTreeMap::new(),
                 metrics: MetricsState::default(),
                 rng,
@@ -768,7 +771,12 @@ impl Pool {
                 crate::policy::format_go_duration(self.inner.opts.max_batch_ttl),
             )));
         }
-        self.expire_locked(&mut st, now);
+        if st
+            .last_expire
+            .is_none_or(|prev| now.duration_since(prev) >= PICK_EXPIRE_MIN_INTERVAL)
+        {
+            self.expire_locked(&mut st, now);
+        }
 
         // 1. Existing sticky session?
         if !pol.session.is_empty()
@@ -791,7 +799,7 @@ impl Pool {
             });
             if matches_policy && healthy {
                 // Verify per-exit & global capacity before reserving.
-                self.check_capacity_locked(&st, &sid)?;
+                self.check_capacity_locked(&mut st, &sid)?;
                 let (spec, public_ip, selected_cc) = {
                     let slot = st.slots.get(&sid).unwrap();
                     let cc = effective_country(&slot.spec, pol, None);
@@ -822,10 +830,10 @@ impl Pool {
             if !self.slot_available_locked(&st, slot, pol, target, now, true) {
                 return Err(PoolError::Exhausted);
             }
-            self.check_capacity_locked(&st, &sid)?;
             let needs_wg = slot.spec.kind == Kind::WireGuard && !slot.is_open();
             let spec = slot.spec.clone();
             let public_ip = (!slot.spec.rotating).then_some(slot.public_ip).flatten();
+            self.check_capacity_locked(&mut st, &sid)?;
             if needs_wg {
                 self.ensure_open_slot_capacity_locked(&mut st, now)?;
             }
@@ -840,7 +848,7 @@ impl Pool {
             && pol.unique_batch.is_empty()
             && pol.session.is_empty()
             && let Some(pref_sid) = self.pick_preferred_locked(&mut st, pol, target, now, wall_now)
-            && self.check_capacity_locked(&st, &pref_sid).is_ok()
+            && self.is_under_capacity_locked(&st, &pref_sid)
         {
             let needs_wg =
                 st.slots[&pref_sid].spec.kind == Kind::WireGuard && !st.slots[&pref_sid].is_open();
@@ -1104,13 +1112,18 @@ impl Pool {
         true
     }
 
-    fn check_capacity_locked(&self, st: &PoolState, sid: &str) -> Result<(), PoolError> {
+    fn is_under_capacity_locked(&self, st: &PoolState, sid: &str) -> bool {
         if self.inner.opts.max_concurrent_conns > 0
             && st.active_leases >= self.inner.opts.max_concurrent_conns
         {
-            return Err(PoolError::Busy);
+            return false;
         }
-        if !self.slot_under_cap(st, sid) {
+        self.slot_under_cap(st, sid)
+    }
+
+    fn check_capacity_locked(&self, st: &mut PoolState, sid: &str) -> Result<(), PoolError> {
+        if !self.is_under_capacity_locked(st, sid) {
+            st.refused_busy += 1;
             return Err(PoolError::Busy);
         }
         Ok(())
@@ -1225,7 +1238,10 @@ impl Pool {
                 && st.sessions.len() + st.pending_sessions.len() >= self.inner.opts.max_sessions
                 && !st.pending_sessions.contains_key(&pol.session)
             {
-                return Err(PoolError::SessionFull);
+                self.expire_locked(st, now);
+                if st.sessions.len() + st.pending_sessions.len() >= self.inner.opts.max_sessions {
+                    return Err(PoolError::SessionFull);
+                }
             }
             if let std::collections::hash_map::Entry::Vacant(entry) =
                 st.pending_sessions.entry(pol.session.clone())
@@ -1246,10 +1262,14 @@ impl Pool {
                 if self.inner.opts.max_batches > 0
                     && st.batches.len() >= self.inner.opts.max_batches
                 {
-                    if let Some(ref s) = pending_session {
-                        st.pending_sessions.remove(s);
+                    self.expire_locked(st, now);
+                    if st.batches.len() >= self.inner.opts.max_batches {
+                        if let Some(ref s) = pending_session {
+                            st.pending_sessions.remove(s);
+                        }
+                        st.refused_busy += 1;
+                        return Err(PoolError::Busy);
                     }
-                    return Err(PoolError::Busy);
                 }
                 let generation = st.next_batch_gen;
                 st.next_batch_gen += 1;
@@ -3378,6 +3398,7 @@ impl Pool {
     }
 
     fn expire_locked(&self, st: &mut PoolState, now: Instant) {
+        st.last_expire = Some(now);
         let expired_sessions: Vec<String> = st
             .sessions
             .iter()
@@ -5063,5 +5084,98 @@ mod tests {
                 .pending_sessions
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn check_capacity_increments_refused_busy_for_sticky_and_explicit_slots() {
+        let mut opts = test_opts();
+        opts.max_conns_per_exit = 1;
+        let pool = Pool::new_with_specs(
+            jp_dispersion_specs(),
+            vec![dummy_entry("jp-entry", "jp")],
+            opts,
+        )
+        .unwrap();
+
+        // 1. Explicit slot refusal increments refused_busy.
+        let pinned = Policy::parse("slot=jp-tyo-001").unwrap();
+        let l1 = pool.acquire(&pinned, "api.example.com").await.unwrap();
+        let err = pool
+            .acquire(&pinned, "api.example.com")
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, PoolError::Busy));
+        assert_eq!(pool.stats().refused_busy, 1);
+
+        // 2. Existing sticky session bound to a saturated slot increments refused_busy.
+        l1.release();
+        let sticky = Policy::parse("slot=jp-tyo-001;sess=busy-sess").unwrap();
+        let l2 = pool.acquire(&sticky, "api.example.com").await.unwrap();
+        let sticky_reuse = Policy::parse("cc=jp;sess=busy-sess").unwrap();
+        let err = pool
+            .acquire(&sticky_reuse, "api.example.com")
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, PoolError::Busy));
+        assert_eq!(pool.stats().refused_busy, 2);
+
+        // 3. Preferred ring slot at capacity falls through to another healthy slot
+        // without spuriously incrementing refused_busy.
+        pool.set_known_ip("jp-tyo-001", "198.51.100.1".parse().unwrap(), Utc::now());
+        pool.prefer(PreferInput {
+            slot: "jp-tyo-001".into(),
+            public_ip: Some("198.51.100.1".parse().unwrap()),
+            session: String::new(),
+            target: "api.example.com".into(),
+            ttl: Some(Duration::from_secs(60)),
+        })
+        .unwrap();
+        let fallback = pool
+            .acquire(&Policy::parse("cc=jp").unwrap(), "api.example.com")
+            .await
+            .unwrap();
+        assert_ne!(fallback.slot.id, "jp-tyo-001");
+        assert_eq!(pool.stats().refused_busy, 2);
+
+        fallback.release();
+        l2.release();
+    }
+
+    #[tokio::test]
+    async fn pick_throttles_expire_locked_while_still_pruning_before_capacity_limits() {
+        let mut opts = test_opts();
+        opts.max_sessions = 1;
+        opts.session_ttl = Duration::from_millis(25);
+        let pool = Pool::new_with_specs(
+            jp_dispersion_specs(),
+            vec![dummy_entry("jp-entry", "jp")],
+            opts,
+        )
+        .unwrap();
+
+        let p1 = Policy::parse("cc=jp;sess=s1").unwrap();
+        let l1 = pool.acquire(&p1, "api.example.com").await.unwrap();
+        let first_expire = pool.inner.state.lock().unwrap().last_expire.unwrap();
+        l1.release();
+
+        // Immediate second acquire (< 1s) reuses existing session without re-running expire_locked.
+        let l2 = pool.acquire(&p1, "api.example.com").await.unwrap();
+        assert_eq!(
+            pool.inner.state.lock().unwrap().last_expire.unwrap(),
+            first_expire
+        );
+        l2.release();
+
+        // After short session TTL expires (< 1s), a brand-new session triggers fallback
+        // expiry before enforcing max_sessions=1 and succeeds instead of returning SessionFull.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let p2 = Policy::parse("cc=jp;sess=s2").unwrap();
+        let l3 = pool
+            .acquire(&p2, "api.example.com")
+            .await
+            .expect("expired session should be pruned before SessionFull");
+        l3.release();
     }
 }
