@@ -164,7 +164,7 @@ pub(crate) struct PayloadTotals {
 #[derive(Debug, Default)]
 pub(crate) struct MetricsState {
     pub requests: BTreeMap<(RequestResult, String, String), u64>,
-    pub request_durations: BTreeMap<(RequestResult, String, String), HistogramMetric>,
+    pub request_durations: BTreeMap<(RequestResult, String), HistogramMetric>,
     pub request_timeouts: BTreeMap<(TimeoutPhase, String, String), u64>,
     pub requested_countries: BTreeMap<String, u64>,
     pub selected_countries: BTreeMap<String, u64>,
@@ -204,7 +204,6 @@ pub struct RequestMetric {
 #[derive(Debug, Clone)]
 pub struct RequestDurationMetric {
     pub result: RequestResult,
-    pub country: String,
     pub entry: String,
     pub buckets: Vec<MetricBucket>,
     pub sum: f64,
@@ -349,9 +348,8 @@ pub fn render_prometheus(snapshot: &MetricsSnapshot) -> String {
     );
     for m in &snapshot.request_durations {
         let labels = format!(
-            "result={},country={},entry={}",
+            "result={},entry={}",
             prom_label(m.result.as_str()),
-            prom_label(&m.country),
             prom_label(&m.entry)
         );
         for b in &m.buckets {

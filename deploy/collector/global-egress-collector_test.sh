@@ -35,10 +35,10 @@ printf '%s\n' \
   'global_egress_request_results_total{result="success",country="jp",entry="entry-jp"} 3' \
   '# HELP global_egress_request_duration_seconds Request setup duration until upstream readiness.' \
   '# TYPE global_egress_request_duration_seconds histogram' \
-  'global_egress_request_duration_seconds_bucket{result="success",country="jp",entry="entry-jp",le="0.25"} 3' \
-  'global_egress_request_duration_seconds_bucket{result="success",country="jp",entry="entry-jp",le="+Inf"} 3' \
-  'global_egress_request_duration_seconds_sum{result="success",country="jp",entry="entry-jp"} 0.375' \
-  'global_egress_request_duration_seconds_count{result="success",country="jp",entry="entry-jp"} 3' \
+  'global_egress_request_duration_seconds_bucket{result="success",entry="entry-jp",le="0.25"} 3' \
+  'global_egress_request_duration_seconds_bucket{result="success",entry="entry-jp",le="+Inf"} 3' \
+  'global_egress_request_duration_seconds_sum{result="success",entry="entry-jp"} 0.375' \
+  'global_egress_request_duration_seconds_count{result="success",entry="entry-jp"} 3' \
   'global_egress_requested_country_total{country="jp"} 3' \
   'global_egress_selected_country_total{country="jp"} 3' \
   'global_egress_country_fallback_total{requested="us",selected="jp"} 1' \
@@ -81,7 +81,7 @@ fi
 grep -Fx 'global_egress_country_acquisitions_total{country="jp"} 3' "$METRICS"
 grep -Fx 'global_egress_country_acquisitions_total{country="us"} 1' "$METRICS"
 grep -Fx 'global_egress_request_results_total{result="success",country="jp",entry="entry-jp"} 3' "$METRICS"
-grep -Fx 'global_egress_request_duration_seconds_count{result="success",country="jp",entry="entry-jp"} 3' "$METRICS"
+grep -Fx 'global_egress_request_duration_seconds_count{result="success",entry="entry-jp"} 3' "$METRICS"
 grep -Fx 'global_egress_requested_country_total{country="jp"} 3' "$METRICS"
 grep -Fx 'global_egress_selected_country_total{country="jp"} 3' "$METRICS"
 grep -Fx 'global_egress_country_fallback_total{requested="us",selected="jp"} 1' "$METRICS"
