@@ -109,7 +109,7 @@ Series it produces:
 | `global_egress_bytes_sent_total`, `global_egress_bytes_received_total` | payload relayed, counted at the proxy |
 | `global_egress_country_acquisitions_total{country}` | successful exit selections by country |
 | `global_egress_request_results_total{result,country,entry}` | completed proxy requests by bounded outcome |
-| `global_egress_request_duration_seconds{result,country,entry}` | request setup duration histogram |
+| `global_egress_request_duration_seconds{result,entry}` | request setup duration histogram |
 | `global_egress_requested_country_total{country}`, `global_egress_selected_country_total{country}` | requested policy versus actual selected exit country |
 | `global_egress_country_fallback_total{requested,selected}` | selected country differed from a single requested country |
 | `global_egress_payload_bytes_total{direction,country,entry}` | relayed payload attributed to selected country and entry |

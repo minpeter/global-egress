@@ -1904,7 +1904,7 @@ impl Pool {
             .or_default() += 1;
         st.metrics
             .request_durations
-            .entry((obs.result, selected_cc.clone(), entry.clone()))
+            .entry((obs.result, entry.clone()))
             .or_default()
             .observe(REQUEST_DURATION_BUCKETS, obs.duration.as_secs_f64());
         if obs.result == RequestResult::Timeout {
@@ -2487,9 +2487,8 @@ impl Pool {
                 .metrics
                 .request_durations
                 .iter()
-                .map(|((result, country, entry), h)| RequestDurationMetric {
+                .map(|((result, entry), h)| RequestDurationMetric {
                     result: *result,
-                    country: country.clone(),
                     entry: entry.clone(),
                     buckets: h.snapshot(REQUEST_DURATION_BUCKETS),
                     sum: h.sum,
@@ -4080,6 +4079,46 @@ mod tests {
         let prom = render_prometheus(&pool.metrics_snapshot());
         assert!(prom.contains("global_egress_entry_failures_total{reason=\"dial\"} 3"));
         assert!(prom.contains("global_egress_entry_state{state=\"disabled\"} 1"));
+    }
+
+    #[test]
+    fn request_duration_histogram_aggregates_across_countries() {
+        use crate::pool::metrics::{RequestObservation, RequestResult, TimeoutPhase};
+
+        let pool = Pool::new_with_specs(
+            relay_specs(),
+            vec![dummy_entry("de-entry", "de")],
+            test_opts(),
+        )
+        .unwrap();
+
+        for cc in ["us", "jp", "de"] {
+            pool.observe_request(RequestObservation {
+                result: RequestResult::Success,
+                requested_country: cc.into(),
+                selected_country: Some(cc.into()),
+                entry: Some("de-entry".into()),
+                has_lease: true,
+                duration: Duration::from_millis(120),
+                timeout_phase: TimeoutPhase::Unknown,
+            });
+        }
+
+        let snap = pool.metrics_snapshot();
+        assert_eq!(snap.request_durations.len(), 1);
+        assert_eq!(snap.request_durations[0].count, 3);
+        assert_eq!(snap.request_durations[0].entry, "de-entry");
+
+        let prom = render_prometheus(&snap);
+        assert!(prom.contains(
+            "global_egress_request_duration_seconds_count{result=\"success\",entry=\"de-entry\"} 3"
+        ));
+        assert!(
+            !prom.contains(
+                "global_egress_request_duration_seconds_bucket{result=\"success\",country="
+            ),
+            "duration histogram should not explode cardinality with country labels:\n{prom}"
+        );
     }
 
     #[tokio::test]
