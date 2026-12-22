@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.png" alt="global-egress — Route any request out of any country, without root." width="100%" />
+</p>
+
 # global-egress
 
 [![ci](https://github.com/minpeter/global-egress/actions/workflows/ci.yaml/badge.svg)](https://github.com/minpeter/global-egress/actions/workflows/ci.yaml)
