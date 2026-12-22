@@ -1,11 +1,11 @@
 cargo-root:version:
-  - version: 0.2.1
+  - version: 0.3.0
 core:changelogs:
-  - content: "---\npackages:\n  global-egress:\n    type: patch\n---\n\n### Proactive background exit-IP refresh\n\nFix missing proactive background IP refresh loop in `serve` so `uniq=` and `not=` policies never expire after `pool.ip_refresh_interval`:\n\n- Wire `pool.ip_check_concurrency` into `PoolOptions` and run a cancellation-safe background IP refresh loop on startup (once entry/preopen tunnels are ready, without blocking on Tor bootstrap) and periodically every `clamp(ip_refresh_interval / 4, 1m..30m)`.\n- Proactively re-probe only eligible static slots whose cached exit IP is missing or older than `ip_refresh_interval / 2` (oldest first), skipping rotating slots, Tor slots, unopened direct WireGuard tunnels, and disabled slots.\n- Persist `inventory.json` atomically with unique temporary files (eliminating concurrent save races) both during long sweeps and on completion/cancellation.\n- Make `mullvad` relay catalog refresh prompt-cancellable on shutdown and guard relay cache writes on successful reconciliation.\n"
-    filename: 2026-12-13-background-ip-refresh.md
+  - content: "---\npackages:\n  global-egress:\n    type: minor\n---\n\n### Sticky session dispersion, entry failover, and dataplane performance\n\n- **Sticky session dispersion & pinned entry retry (#63)**: Disperse new sticky sessions (`sess=`) across candidate slots with the fewest live/pending sessions across both `slot_id` and measured public IP, and retry pinned `slot=` `relay-socks` requests across alternate healthy WireGuard entry tunnels on entry-side dial errors.\n- **Netstack & proxy dataplane optimization (#64)**: Replace per-write oneshot RPCs in `WgTcpStream` with bounded `mpsc` + `VecDeque<Bytes>` and lock-free `into_split()`, eliminate unnecessary copies in `VirtualIpDevice <-> gotatun`, raise TCP/UDP socket buffers (512 KiB TCP / 4 MiB UDP), coalesce writer flushes, and reuse the root `TorClient` for non-sticky Tor requests.\n- **Mullvad metadata ranking & observability (#64, #65)**: Prefer owned and higher-port-speed Mullvad relays during entry selection/replacement (excluding `weight == 0`), split `RequestResult` refusal labels (`busy`, `exhausted`, `batch_full`, `session_full`), promote terminal dial failures to redacted `WARN` logs, and drop the `country` label from the request duration histogram to bound Prometheus cardinality.\n- **Dependencies & build (#50-#67)**: Remove transitional Go/v2 references, migrate to `rand 0.10`, and update Cargo/npm/GitHub Actions dependencies (`rust:1.100-bookworm` builder).\n"
+    filename: 2026-12-22-dataplane-perf-and-sticky-dispersion.md
     v: 0.0.0
 core:packages:
   - changelogIds:
-      - 2026-12-13-background-ip-refresh.md
+      - 2026-12-22-dataplane-perf-and-sticky-dispersion.md
     id: cargo:global-egress
     updated: true
