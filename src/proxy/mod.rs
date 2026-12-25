@@ -289,6 +289,7 @@ impl UpstreamError {
             ) => 0x01, // general SOCKS server failure
             UpstreamError::Pool(_) => 0x01,
             UpstreamError::Dial(e) => match e.kind() {
+                io::ErrorKind::PermissionDenied => 0x02,
                 io::ErrorKind::ConnectionRefused => 0x05,
                 io::ErrorKind::TimedOut => 0x06,
                 io::ErrorKind::HostUnreachable | io::ErrorKind::NotFound => 0x04,
@@ -1069,6 +1070,23 @@ mod tests {
                 vec!["jp-tyo-wg-201".to_string(), "us-lax-wg-001".to_string()]
             );
             lease.release();
+        }
+
+        #[test]
+        fn socks5_reply_and_http_status_preserve_destination_error_kinds() {
+            let cases = [
+                (io::ErrorKind::PermissionDenied, 0x02u8, 502u16),
+                (io::ErrorKind::NetworkUnreachable, 0x03, 502),
+                (io::ErrorKind::HostUnreachable, 0x04, 502),
+                (io::ErrorKind::ConnectionRefused, 0x05, 502),
+                (io::ErrorKind::TimedOut, 0x06, 504),
+                (io::ErrorKind::Other, 0x01, 502),
+            ];
+            for (kind, expected_rep, expected_http) in cases {
+                let err = UpstreamError::Dial(io::Error::new(kind, "test"));
+                assert_eq!(err.socks5_reply_code(), expected_rep, "kind={kind:?}");
+                assert_eq!(err.http_status().0, expected_http, "kind={kind:?}");
+            }
         }
     }
 }

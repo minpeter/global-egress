@@ -215,6 +215,10 @@ const PICK_EXPIRE_MIN_INTERVAL: Duration = Duration::from_secs(1);
 /// blackholed entry tunnel fails over rapidly instead of stalling for the full
 /// destination dial timeout.
 const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// In-tunnel DNS cache TTL for Mullvad relay SOCKS5 hostnames (`*.relays.mullvad.net`).
+/// Relay internal mesh IPs are long-lived, and failed TCP connects immediately
+/// invalidate the cached entry in `Tunnel::dial_tcp_measured`.
+const RELAY_DNS_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 
 /// Feedback input for `POST /v1/report`.
 #[derive(Debug, Clone, Default)]
@@ -1888,8 +1892,7 @@ impl Pool {
 
     /// Attributes an upstream dial failure on a leased slot to either the shared
     /// entry tunnel (when entry-side fault) or the exit slot (when
-    /// [`SocksDialError::DestinationRefused`] or
-    /// [`SocksDialError::ConnectTimeout`] proves the entry worked).
+    /// [`SocksDialError::proved_proxy_alive`] proves the entry worked).
     pub fn note_dial_failure(&self, lease: &Lease, err: &io::Error) {
         let entry_proved_alive = proved_entry_alive(err);
 
@@ -3515,12 +3518,7 @@ pub(crate) fn proved_entry_alive(err: &io::Error) -> bool {
 }
 
 fn socks_dial_error_to_io(err: SocksDialError) -> io::Error {
-    match err {
-        SocksDialError::Timeout | SocksDialError::ConnectTimeout => {
-            io::Error::new(io::ErrorKind::TimedOut, err)
-        }
-        other => io::Error::other(other),
-    }
+    io::Error::new(err.io_error_kind(), err)
 }
 
 /// Filters `candidates` down to those with the fewest active live sticky
@@ -3809,14 +3807,18 @@ impl Dialer for RelaySocksDialer {
             let (proxy_host, proxy_port) = crate::catalog::split_host_port(&self.socks_addr)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
             let connect_timeout = timeout.min(RELAY_CONNECT_TIMEOUT);
-            let started = Instant::now();
-            let mut stream = self
+            // Measure only the pure entry->exit TCP connect RTT (excluding
+            // in-tunnel DNS lookup latency) so DNS cache misses and slow
+            // third-party origins never distort entry routing EWMAs.
+            let (mut stream, entry_exit_rtt) = self
                 .tunnel
-                .dial_tcp(proxy_host, proxy_port, connect_timeout)
+                .dial_tcp_measured(
+                    proxy_host,
+                    proxy_port,
+                    connect_timeout,
+                    Some(RELAY_DNS_CACHE_TTL),
+                )
                 .await?;
-            // Measure only the entry->exit backbone TCP connect RTT so slow
-            // third-party origin handshakes never poison entry routing EWMAs.
-            let entry_exit_rtt = started.elapsed();
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 return Err(io::Error::new(
@@ -4207,6 +4209,34 @@ mod tests {
         assert!(!proved_entry_alive(&greeting_to_err));
         pool.note_dial_failure(&lease, &greeting_to_err);
         assert_eq!(pool.entries()[0].failures, 1);
+
+        // RFC 1928 CONNECT replies (including 0x01 general failure and 0x02..=0x06)
+        // prove the entry tunnel reached the SOCKS5 proxy, preserve io::ErrorKind,
+        // and blame the exit slot rather than incrementing entry failures.
+        let proxy_reply_err =
+            socks_dial_error_to_io(SocksDialError::ProxyReply("general failure".into()));
+        assert_eq!(proxy_reply_err.kind(), io::ErrorKind::Other);
+        assert!(proved_entry_alive(&proxy_reply_err));
+        pool.note_dial_failure(&lease, &proxy_reply_err);
+        assert_eq!(pool.entries()[0].failures, 1);
+
+        let ttl_err =
+            socks_dial_error_to_io(SocksDialError::DestinationRefused("TTL expired".into()));
+        assert_eq!(ttl_err.kind(), io::ErrorKind::TimedOut);
+        assert!(proved_entry_alive(&ttl_err));
+
+        let refused_err = socks_dial_error_to_io(SocksDialError::DestinationRefused(
+            "connection refused".into(),
+        ));
+        assert_eq!(refused_err.kind(), io::ErrorKind::ConnectionRefused);
+        assert!(proved_entry_alive(&refused_err));
+
+        let unreachable_err = socks_dial_error_to_io(SocksDialError::DestinationRefused(
+            "host unreachable".into(),
+        ));
+        assert_eq!(unreachable_err.kind(), io::ErrorKind::HostUnreachable);
+        assert!(proved_entry_alive(&unreachable_err));
+
         lease.release();
     }
 

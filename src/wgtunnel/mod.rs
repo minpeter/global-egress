@@ -67,16 +67,26 @@ impl DnsCache {
         None
     }
 
+    #[cfg(test)]
     fn insert(&self, name: &str, addrs: Vec<IpAddr>) {
-        self.insert_at(name, addrs, Instant::now());
+        self.insert_with_ttl_at(name, addrs, self.ttl, Instant::now());
     }
 
+    fn insert_with_ttl(&self, name: &str, addrs: Vec<IpAddr>, ttl: Duration) {
+        self.insert_with_ttl_at(name, addrs, ttl, Instant::now());
+    }
+
+    #[cfg(test)]
     fn insert_at(&self, name: &str, addrs: Vec<IpAddr>, now: Instant) {
-        if addrs.is_empty() || self.max_entries == 0 {
+        self.insert_with_ttl_at(name, addrs, self.ttl, now);
+    }
+
+    fn insert_with_ttl_at(&self, name: &str, addrs: Vec<IpAddr>, ttl: Duration, now: Instant) {
+        if addrs.is_empty() || self.max_entries == 0 || ttl.is_zero() {
             return;
         }
         let key = Self::normalize(name);
-        let expires_at = now + self.ttl;
+        let expires_at = now + ttl;
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.contains_key(&key) && guard.len() >= self.max_entries {
             guard.retain(|_, (_, exp)| *exp > now);
@@ -90,6 +100,12 @@ impl DnsCache {
             }
         }
         guard.insert(key, (addrs, expires_at));
+    }
+
+    fn invalidate(&self, name: &str) {
+        let key = Self::normalize(name);
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&key);
     }
 
     #[cfg(test)]
@@ -183,13 +199,33 @@ impl Tunnel {
         port: u16,
         timeout: Duration,
     ) -> io::Result<WgTcpStream> {
+        self.dial_tcp_measured(host, port, timeout, None)
+            .await
+            .map(|(stream, _)| stream)
+    }
+
+    /// Opens a TCP connection to `host:port` through the tunnel and returns
+    /// both the connected stream and the pure TCP connect RTT (excluding
+    /// in-tunnel DNS resolution latency).
+    ///
+    /// When `dns_ttl` is `Some`, newly resolved DNS entries are cached for that
+    /// duration instead of the default 5-minute TTL. If a cached IP fails TCP
+    /// connect, its cache entry is immediately invalidated so subsequent dials
+    /// re-resolve fresh addresses.
+    pub async fn dial_tcp_measured(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+        dns_ttl: Option<Duration>,
+    ) -> io::Result<(WgTcpStream, Duration)> {
         let deadline = tokio::time::Instant::now() + timeout;
         let clean = host.trim_start_matches('[').trim_end_matches(']');
-        let target_ip: IpAddr = if let Ok(ip) = clean.parse::<IpAddr>() {
-            ip
+        let (target_ip, from_cache): (IpAddr, bool) = if let Ok(ip) = clean.parse::<IpAddr>() {
+            (ip, false)
         } else {
-            let addrs = if let Some(cached) = self.dns_cache.get(clean) {
-                cached
+            let (addrs, cached_hit) = if let Some(cached) = self.dns_cache.get(clean) {
+                (cached, true)
             } else {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
@@ -200,16 +236,18 @@ impl Tunnel {
                 }
                 let resolved = self.handle.resolve_dns(clean, remaining).await?;
                 if !resolved.is_empty() {
-                    self.dns_cache.insert(clean, resolved.clone());
+                    let ttl = dns_ttl.unwrap_or(self.dns_cache.ttl);
+                    self.dns_cache.insert_with_ttl(clean, resolved.clone(), ttl);
                 }
-                resolved
+                (resolved, false)
             };
-            select_tunnel_ip(&addrs, &self.slot.addresses).ok_or_else(|| {
+            let ip = select_tunnel_ip(&addrs, &self.slot.addresses).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
                     "in-tunnel DNS returned no usable address",
                 )
-            })?
+            })?;
+            (ip, cached_hit)
         };
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -218,9 +256,20 @@ impl Tunnel {
                 "wgtunnel TCP dial timed out",
             ));
         }
-        self.handle
+        let tcp_started = Instant::now();
+        match self
+            .handle
             .dial_tcp(SocketAddr::new(target_ip, port), remaining)
             .await
+        {
+            Ok(stream) => Ok((stream, tcp_started.elapsed())),
+            Err(err) => {
+                if from_cache {
+                    self.dns_cache.invalidate(clean);
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Gracefully shuts down the tunnel reactor.
@@ -625,20 +674,88 @@ mod tests {
             })
         };
 
-        let mut stream = tunnel
-            .dial_tcp(
+        let (mut stream, connect_rtt) = tunnel
+            .dial_tcp_measured(
                 "US-LAX-WG-001.relays.mullvad.net.",
                 8081,
                 Duration::from_secs(5),
+                Some(Duration::from_secs(3600)),
             )
             .await
             .expect("cached hostname dial should succeed without DNS");
+        assert!(connect_rtt < Duration::from_secs(5));
         let mut resp = Vec::new();
         stream.read_to_end(&mut resp).await.unwrap();
         assert_eq!(resp, b"pong");
 
+        // Dialing a cached hostname whose port refuses connection must invalidate
+        // the cached DNS entry so stale relay IPs self-heal on retry.
+        assert!(
+            tunnel
+                .dns_cache
+                .get("us-lax-wg-001.relays.mullvad.net")
+                .is_some()
+        );
+        let refused = tunnel
+            .dial_tcp_measured(
+                "us-lax-wg-001.relays.mullvad.net",
+                8082,
+                Duration::from_secs(2),
+                Some(Duration::from_secs(3600)),
+            )
+            .await;
+        assert!(refused.is_err());
+        assert!(
+            tunnel
+                .dns_cache
+                .get("us-lax-wg-001.relays.mullvad.net")
+                .is_none(),
+            "failed TCP connect on cached IP must invalidate DNS cache entry"
+        );
+
         server_task.await.unwrap();
         drop(tunnel);
         server.close().await;
+    }
+
+    #[test]
+    fn dns_cache_custom_ttl_and_invalidate() {
+        let cache = DnsCache::with_limits(Duration::from_secs(60), 8);
+        let base = Instant::now();
+        let ip = vec![IpAddr::V4(Ipv4Addr::new(10, 124, 0, 5))];
+        cache.insert_with_ttl_at(
+            "de-fra-wg-socks5-001.relays.mullvad.net",
+            ip.clone(),
+            Duration::from_secs(3600),
+            base,
+        );
+        // Still fresh well past the default 60s TTL.
+        assert_eq!(
+            cache.get_at(
+                "DE-FRA-WG-SOCKS5-001.relays.mullvad.net.",
+                base + Duration::from_secs(1800)
+            ),
+            Some(ip)
+        );
+        // Expired past custom 3600s TTL.
+        assert_eq!(
+            cache.get_at(
+                "de-fra-wg-socks5-001.relays.mullvad.net",
+                base + Duration::from_secs(3601)
+            ),
+            None
+        );
+
+        cache.insert_with_ttl_at(
+            "no-svg-wg-socks5-001.relays.mullvad.net",
+            vec![IpAddr::V4(Ipv4Addr::new(10, 124, 0, 6))],
+            Duration::from_secs(3600),
+            base,
+        );
+        cache.invalidate("NO-SVG-WG-SOCKS5-001.relays.mullvad.net.");
+        assert_eq!(
+            cache.get_at("no-svg-wg-socks5-001.relays.mullvad.net", base),
+            None
+        );
     }
 }

@@ -1,6 +1,7 @@
 //! Minimal async SOCKS5 client supporting no-auth and RFC 1929 username/password
 //! authentication over any `AsyncRead + AsyncWrite` transport.
 
+use std::io;
 use std::net::IpAddr;
 use std::time::Duration;
 use thiserror::Error;
@@ -31,6 +32,13 @@ pub enum SocksDialError {
     #[error("socksdial: destination connect timed out")]
     ConnectTimeout,
 
+    /// The SOCKS5 proxy responded cleanly to greeting/auth and returned a valid
+    /// RFC 1928 non-destination error reply (e.g., `0x01 general failure`,
+    /// `0x07 command not supported`, `0x08 address type not supported`), proving
+    /// the path to the proxy itself is alive.
+    #[error("socksdial: {0}")]
+    ProxyReply(String),
+
     /// Transport, protocol, or authentication error with the proxy itself.
     #[error("socksdial: {0}")]
     Proxy(String),
@@ -50,7 +58,28 @@ impl SocksDialError {
     /// handshake before failing to connect to the destination, proving the
     /// path to the proxy itself is alive.
     pub fn proved_proxy_alive(&self) -> bool {
-        matches!(self, Self::DestinationRefused(_) | Self::ConnectTimeout)
+        matches!(
+            self,
+            Self::DestinationRefused(_) | Self::ConnectTimeout | Self::ProxyReply(_)
+        )
+    }
+
+    /// Maps the SOCKS5 error to the closest standard [`io::ErrorKind`] so
+    /// downstream HTTP/SOCKS5 listeners, metrics, and redacted logs preserve
+    /// destination failure semantics instead of collapsing them into `Other`.
+    pub fn io_error_kind(&self) -> io::ErrorKind {
+        match self {
+            Self::Timeout | Self::ConnectTimeout => io::ErrorKind::TimedOut,
+            Self::DestinationRefused(msg) => match msg.as_str() {
+                "connection not allowed" => io::ErrorKind::PermissionDenied,
+                "network unreachable" => io::ErrorKind::NetworkUnreachable,
+                "host unreachable" => io::ErrorKind::HostUnreachable,
+                "connection refused" => io::ErrorKind::ConnectionRefused,
+                "TTL expired" => io::ErrorKind::TimedOut,
+                _ => io::ErrorKind::Other,
+            },
+            Self::ProxyReply(_) | Self::Proxy(_) => io::ErrorKind::Other,
+        }
     }
 }
 
@@ -308,7 +337,7 @@ fn classify_reply_error(code: u8) -> SocksDialError {
     let msg = reply_message(code).to_string();
     match code {
         0x02..=0x06 => SocksDialError::DestinationRefused(msg),
-        _ => SocksDialError::Proxy(msg),
+        _ => SocksDialError::ProxyReply(msg),
     }
 }
 
@@ -422,10 +451,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rep_0x01_maps_to_proxy_error() {
+    async fn rep_0x01_maps_to_proxy_reply_and_proves_proxy_alive() {
         let err = negotiate_with_reply_code(0x01).await;
-        assert!(matches!(err, SocksDialError::Proxy(_)), "got {err:?}");
+        assert!(matches!(err, SocksDialError::ProxyReply(_)), "got {err:?}");
         assert!(!err.is_destination_refused());
+        assert!(err.proved_proxy_alive());
+        assert_eq!(err.io_error_kind(), io::ErrorKind::Other);
     }
 
     #[tokio::test]
@@ -436,27 +467,43 @@ mod tests {
             "got {err:?}"
         );
         assert!(err.is_destination_refused());
+        assert!(err.proved_proxy_alive());
+        assert_eq!(err.io_error_kind(), io::ErrorKind::ConnectionRefused);
     }
 
     #[test]
     fn classifies_all_reply_codes() {
-        for code in 0x02..=0x06 {
+        let expected_dest = [
+            (0x02, io::ErrorKind::PermissionDenied),
+            (0x03, io::ErrorKind::NetworkUnreachable),
+            (0x04, io::ErrorKind::HostUnreachable),
+            (0x05, io::ErrorKind::ConnectionRefused),
+            (0x06, io::ErrorKind::TimedOut),
+        ];
+        for (code, expected_kind) in expected_dest {
             let err = classify_reply_error(code);
             assert!(
                 matches!(err, SocksDialError::DestinationRefused(_)),
                 "code 0x{code:02x} should map to DestinationRefused, got {err:?}"
             );
             assert!(err.is_destination_refused());
+            assert!(err.proved_proxy_alive());
+            assert_eq!(err.io_error_kind(), expected_kind);
         }
         for code in [0x01, 0x07, 0x08, 0x09, 0xff] {
             let err = classify_reply_error(code);
             assert!(
-                matches!(err, SocksDialError::Proxy(_)),
-                "code 0x{code:02x} should map to Proxy, got {err:?}"
+                matches!(err, SocksDialError::ProxyReply(_)),
+                "code 0x{code:02x} should map to ProxyReply, got {err:?}"
             );
             assert!(!err.is_destination_refused());
-            assert!(!err.proved_proxy_alive());
+            assert!(err.proved_proxy_alive());
+            assert_eq!(err.io_error_kind(), io::ErrorKind::Other);
         }
+        let transport_err = SocksDialError::Proxy("read greeting reply: eof".into());
+        assert!(!transport_err.is_destination_refused());
+        assert!(!transport_err.proved_proxy_alive());
+        assert_eq!(transport_err.io_error_kind(), io::ErrorKind::Other);
     }
 
     #[tokio::test]
