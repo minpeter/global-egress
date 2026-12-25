@@ -168,6 +168,7 @@ impl ProxyDeps {
                         return Err(UpstreamError::Guard(gerr));
                     }
 
+                    self.pool.note_dial_success(&lease);
                     self.pool.observe_request(RequestObservation {
                         result: RequestResult::Success,
                         requested_country: req_cc,
@@ -183,7 +184,7 @@ impl ProxyDeps {
                     let is_timeout = io_err.kind() == io::ErrorKind::TimedOut;
                     let is_entry_error = lease.slot.kind == Kind::RelaySocks
                         && !lease.entry_id.is_empty()
-                        && !crate::pool::is_destination_refused(&io_err);
+                        && !crate::pool::proved_entry_alive(&io_err);
                     self.pool.note_dial_failure(&lease, &io_err);
                     if is_entry_error {
                         avoid_entries.insert(lease.entry_id.clone());
@@ -205,7 +206,11 @@ impl ProxyDeps {
                                 &avoid_entries,
                             )
                     } else {
-                        true
+                        is_entry_error
+                            || pol.session.is_empty()
+                            || !self
+                                .pool
+                                .session_still_bound_to(&pol.session, &slot_id, pol, host)
                     };
 
                     if !can_retry {
@@ -605,6 +610,7 @@ mod tests {
             EntryBrokenPipe,
             EntryTimeout,
             DestinationRefused,
+            ConnectTimeout,
         }
 
         struct RecordingDialer {
@@ -633,6 +639,10 @@ mod tests {
                     }
                     DialOutcome::DestinationRefused => Some(io::Error::other(
                         SocksDialError::DestinationRefused("connection refused".into()),
+                    )),
+                    DialOutcome::ConnectTimeout => Some(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        SocksDialError::ConnectTimeout,
                     )),
                 };
                 Box::pin(async move {
@@ -953,6 +963,112 @@ mod tests {
                     .is_err()
             );
             assert_eq!(*log.lock().unwrap(), vec!["s5-ext".to_string()]);
+        }
+
+        #[tokio::test]
+        async fn sticky_session_does_not_repeat_connect_timeout_on_same_slot_and_maps_504() {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let log_clone = Arc::clone(&log);
+
+            let opts = PoolOptions {
+                rng_seed: Some(6),
+                entry_explore_rate: 0.0,
+                failure_threshold: 3,
+                entry_dialer_factory: Some(Arc::new(move |entry| {
+                    Ok(Arc::new(RecordingDialer {
+                        label: entry.id.clone(),
+                        log: Arc::clone(&log_clone),
+                        outcome: DialOutcome::ConnectTimeout,
+                    }))
+                })),
+                ..PoolOptions::default()
+            };
+
+            let pool = Pool::new_with_specs(
+                jp_relay_specs(),
+                vec![
+                    dummy_entry("jp-tyo-wg-201", "jp"),
+                    dummy_entry("us-lax-wg-001", "us"),
+                ],
+                opts,
+            )
+            .unwrap();
+
+            let deps = test_deps(pool.clone(), 3);
+            let pol = Policy::parse("cc=jp;sess=sticky-to").unwrap();
+            let err = deps
+                .connect_upstream(&pol, "example.com", 443)
+                .await
+                .err()
+                .expect("ConnectTimeout must fail");
+            assert_eq!(err.http_status().0, 504);
+            assert_eq!(err.socks5_reply_code(), 0x06);
+
+            // Must NOT retry the exact same healthy sticky slot 3 times.
+            assert_eq!(log.lock().unwrap().len(), 1);
+            // Must NOT blame entry tunnel.
+            assert!(pool.entries().into_iter().all(|e| e.failures == 0));
+            // Must increment only 1 strike on the sticky slot.
+            let bound = pool.session("sticky-to").expect("session bound");
+            let slot = pool
+                .slots(&SlotFilter::default())
+                .into_iter()
+                .find(|s| s.id == bound.slot)
+                .unwrap();
+            assert_eq!(slot.failures, 1);
+
+            // Metrics must classify it as timeout, not dial_failure.
+            let prom = crate::pool::metrics::render_prometheus(&pool.metrics_snapshot());
+            assert!(prom.contains("result=\"timeout\""));
+            assert!(prom.contains("global_egress_request_timeouts_total{phase=\"upstream\""));
+        }
+
+        #[tokio::test]
+        async fn sticky_session_retries_alternate_entry_on_entry_failure_and_clears_slot_failures()
+        {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let log_clone = Arc::clone(&log);
+
+            let opts = PoolOptions {
+                rng_seed: Some(7),
+                entry_explore_rate: 0.0,
+                entry_dialer_factory: Some(Arc::new(move |entry| {
+                    let outcome = if entry.id == "jp-tyo-wg-201" {
+                        DialOutcome::EntryBrokenPipe
+                    } else {
+                        DialOutcome::Ok
+                    };
+                    Ok(Arc::new(RecordingDialer {
+                        label: entry.id.clone(),
+                        log: Arc::clone(&log_clone),
+                        outcome,
+                    }))
+                })),
+                ..PoolOptions::default()
+            };
+
+            let pool = Pool::new_with_specs(
+                jp_relay_specs(),
+                vec![
+                    dummy_entry("jp-tyo-wg-201", "jp"),
+                    dummy_entry("us-lax-wg-001", "us"),
+                ],
+                opts,
+            )
+            .unwrap();
+
+            let deps = test_deps(pool.clone(), 3);
+            let pol = Policy::parse("cc=jp;sess=sticky-entry-failover").unwrap();
+            let (lease, _conn) = deps
+                .connect_upstream(&pol, "example.com", 443)
+                .await
+                .expect("sticky session must fail over to healthy entry");
+            assert_eq!(lease.entry_id, "us-lax-wg-001");
+            assert_eq!(
+                *log.lock().unwrap(),
+                vec!["jp-tyo-wg-201".to_string(), "us-lax-wg-001".to_string()]
+            );
+            lease.release();
         }
     }
 }

@@ -25,11 +25,17 @@ pub enum SocksDialError {
     #[error("socksdial: destination refused: {0}")]
     DestinationRefused(String),
 
+    /// Timed out waiting for the proxy's CONNECT reply after greeting (and
+    /// authentication, if any) already succeeded, proving the path to the proxy
+    /// is alive.
+    #[error("socksdial: destination connect timed out")]
+    ConnectTimeout,
+
     /// Transport, protocol, or authentication error with the proxy itself.
     #[error("socksdial: {0}")]
     Proxy(String),
 
-    /// Timed out during SOCKS5 negotiation.
+    /// Timed out before the proxy completed greeting/authentication.
     #[error("socksdial: negotiation timed out")]
     Timeout,
 }
@@ -38,6 +44,13 @@ impl SocksDialError {
     /// Reports whether the error was a destination refusal rather than an entry/proxy fault.
     pub fn is_destination_refused(&self) -> bool {
         matches!(self, Self::DestinationRefused(_))
+    }
+
+    /// Reports whether the SOCKS5 proxy responded cleanly to the initial
+    /// handshake before failing to connect to the destination, proving the
+    /// path to the proxy itself is alive.
+    pub fn proved_proxy_alive(&self) -> bool {
+        matches!(self, Self::DestinationRefused(_) | Self::ConnectTimeout)
     }
 }
 
@@ -62,27 +75,53 @@ pub async fn negotiate<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let fut = negotiate_inner(stream, host, port, auth);
-    match timeout {
-        Some(dur) if !dur.is_zero() => tokio::time::timeout(dur, fut)
+    let deadline = timeout
+        .filter(|dur| !dur.is_zero())
+        .map(|dur| tokio::time::Instant::now() + dur);
+
+    if port == 0 {
+        return Err(SocksDialError::Proxy("invalid port 0".into()));
+    }
+    let req = build_connect(host, port)?;
+
+    with_deadline(
+        deadline,
+        || SocksDialError::Timeout,
+        negotiate_greeting_and_auth(stream, auth),
+    )
+    .await?;
+
+    with_deadline(
+        deadline,
+        || SocksDialError::ConnectTimeout,
+        negotiate_connect(stream, &req),
+    )
+    .await
+}
+
+async fn with_deadline<F, T>(
+    deadline: Option<tokio::time::Instant>,
+    on_timeout: impl FnOnce() -> SocksDialError,
+    fut: F,
+) -> Result<T, SocksDialError>
+where
+    F: std::future::Future<Output = Result<T, SocksDialError>>,
+{
+    match deadline {
+        Some(dl) => tokio::time::timeout_at(dl, fut)
             .await
-            .map_err(|_| SocksDialError::Timeout)?,
-        _ => fut.await,
+            .map_err(|_| on_timeout())?,
+        None => fut.await,
     }
 }
 
-async fn negotiate_inner<S>(
+async fn negotiate_greeting_and_auth<S>(
     stream: &mut S,
-    host: &str,
-    port: u16,
     auth: Option<&SocksAuth>,
 ) -> Result<(), SocksDialError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    if port == 0 {
-        return Err(SocksDialError::Proxy("invalid port 0".into()));
-    }
     let greeting: [u8; 3] = match auth {
         Some(creds) => {
             if creds.username.is_empty()
@@ -103,6 +142,10 @@ where
         .write_all(&greeting)
         .await
         .map_err(|e| SocksDialError::Proxy(format!("write greeting: {e}")))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| SocksDialError::Proxy(format!("flush greeting: {e}")))?;
 
     let mut reply = [0u8; 2];
     stream
@@ -129,6 +172,10 @@ where
                 .write_all(&buf)
                 .await
                 .map_err(|e| SocksDialError::Proxy(format!("write auth: {e}")))?;
+            stream
+                .flush()
+                .await
+                .map_err(|e| SocksDialError::Proxy(format!("flush auth: {e}")))?;
 
             let mut auth_reply = [0u8; 2];
             stream
@@ -154,9 +201,15 @@ where
         }
     }
 
-    let req = build_connect(host, port)?;
+    Ok(())
+}
+
+async fn negotiate_connect<S>(stream: &mut S, req: &[u8]) -> Result<(), SocksDialError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     stream
-        .write_all(&req)
+        .write_all(req)
         .await
         .map_err(|e| SocksDialError::Proxy(format!("write connect request: {e}")))?;
     stream
@@ -402,6 +455,58 @@ mod tests {
                 "code 0x{code:02x} should map to Proxy, got {err:?}"
             );
             assert!(!err.is_destination_refused());
+            assert!(!err.proved_proxy_alive());
         }
+    }
+
+    #[tokio::test]
+    async fn greeting_timeout_returns_timeout_without_proxy_alive_proof() {
+        let (mut client, mut server) = duplex(1024);
+        let srv = tokio::spawn(async move {
+            let mut g = [0u8; 3];
+            let _ = server.read_exact(&mut g).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        });
+
+        let err = negotiate(
+            &mut client,
+            "example.com",
+            443,
+            None,
+            Some(Duration::from_millis(40)),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SocksDialError::Timeout), "got {err:?}");
+        assert!(!err.proved_proxy_alive());
+        assert!(!err.is_destination_refused());
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn connect_reply_timeout_returns_connect_timeout_and_proves_proxy_alive() {
+        let (mut client, mut server) = duplex(1024);
+        let srv = tokio::spawn(async move {
+            let mut g = [0u8; 3];
+            server.read_exact(&mut g).await.unwrap();
+            server.write_all(&[5, 0]).await.unwrap();
+            let mut req = [0u8; 4];
+            let _ = server.read_exact(&mut req).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        });
+
+        let err = negotiate(
+            &mut client,
+            "example.com",
+            443,
+            None,
+            Some(Duration::from_millis(40)),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SocksDialError::ConnectTimeout), "got {err:?}");
+        assert!(err.proved_proxy_alive());
+        assert!(!err.is_destination_refused());
+        srv.abort();
     }
 }

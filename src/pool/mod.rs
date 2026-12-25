@@ -211,6 +211,10 @@ pub fn ip_refresh_check_interval(ip_refresh_interval: Duration) -> Duration {
 
 const IP_REFRESH_PERSIST_BATCH: usize = 25;
 const PICK_EXPIRE_MIN_INTERVAL: Duration = Duration::from_secs(1);
+/// Upper bound on internal WireGuard-entry -> relay SOCKS5 TCP connect so a
+/// blackholed entry tunnel fails over rapidly instead of stalling for the full
+/// destination dial timeout.
+const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Feedback input for `POST /v1/report`.
 #[derive(Debug, Clone, Default)]
@@ -732,6 +736,41 @@ impl Pool {
         }
         st.entries.iter().any(|e| {
             e.disabled_until.is_none_or(|u| now >= u) && !avoid_entries.contains(&e.spec.id)
+        })
+    }
+
+    /// Reports whether `session` is still live and bound to `slot_id` with that
+    /// slot still healthy and matching `pol` for `target`.
+    ///
+    /// Used by proxy dial retry logic to avoid hammering the identical healthy
+    /// sticky slot repeatedly on a destination refusal or connect timeout.
+    pub(crate) fn session_still_bound_to(
+        &self,
+        session: &str,
+        slot_id: &str,
+        pol: &Policy,
+        target: &str,
+    ) -> bool {
+        if session.is_empty() || slot_id.is_empty() {
+            return false;
+        }
+        let health_target = if !pol.health_scope.is_empty() {
+            pol.health_scope.trim().to_ascii_lowercase()
+        } else {
+            target.trim().to_ascii_lowercase()
+        };
+        let now = Instant::now();
+        let wall_now = Utc::now();
+        let st = self.inner.state.lock().unwrap();
+        let Some(binding) = st.sessions.get(session) else {
+            return false;
+        };
+        if now >= binding.expires_at || binding.slot_id != slot_id {
+            return false;
+        }
+        st.slots.get(slot_id).is_some_and(|slot| {
+            self.slot_matches_filters(slot, pol, wall_now)
+                && self.slot_healthy_locked(&st, slot, pol, &health_target, now)
         })
     }
 
@@ -1836,13 +1875,25 @@ impl Pool {
         }
     }
 
+    /// Clears the consecutive failure streak on a slot after a successful dial.
+    pub fn note_dial_success(&self, lease: &Lease) {
+        let mut st = self.inner.state.lock().unwrap();
+        if let Some(slot) = st.slots.get_mut(&lease.slot.id)
+            && (slot.failures > 0 || !slot.last_error.is_empty())
+        {
+            slot.failures = 0;
+            slot.last_error.clear();
+        }
+    }
+
     /// Attributes an upstream dial failure on a leased slot to either the shared
     /// entry tunnel (when entry-side fault) or the exit slot (when
-    /// [`SocksDialError::DestinationRefused`] proves the entry worked).
+    /// [`SocksDialError::DestinationRefused`] or
+    /// [`SocksDialError::ConnectTimeout`] proves the entry worked).
     pub fn note_dial_failure(&self, lease: &Lease, err: &io::Error) {
-        let is_dest_refused = is_destination_refused(err);
+        let entry_proved_alive = proved_entry_alive(err);
 
-        if !lease.entry_id.is_empty() && !is_dest_refused {
+        if !lease.entry_id.is_empty() && !entry_proved_alive {
             let mut st = self.inner.state.lock().unwrap();
             *st.metrics
                 .entry_failures
@@ -2650,6 +2701,7 @@ impl Pool {
                         slot.public_ip = None;
                         slot.ip_checked_at = None;
                     }
+                    slot.failures = 0;
                     slot.last_error.clear();
                 }
                 if stored_static {
@@ -3456,10 +3508,19 @@ impl Pool {
     }
 }
 
-pub(crate) fn is_destination_refused(err: &io::Error) -> bool {
+pub(crate) fn proved_entry_alive(err: &io::Error) -> bool {
     err.get_ref()
         .and_then(|inner| inner.downcast_ref::<SocksDialError>())
-        .is_some_and(SocksDialError::is_destination_refused)
+        .is_some_and(SocksDialError::proved_proxy_alive)
+}
+
+fn socks_dial_error_to_io(err: SocksDialError) -> io::Error {
+    match err {
+        SocksDialError::Timeout | SocksDialError::ConnectTimeout => {
+            io::Error::new(io::ErrorKind::TimedOut, err)
+        }
+        other => io::Error::other(other),
+    }
 }
 
 /// Filters `candidates` down to those with the fewest active live sticky
@@ -3744,18 +3805,30 @@ struct RelaySocksDialer {
 impl Dialer for RelaySocksDialer {
     fn dial<'a>(&'a self, host: &'a str, port: u16, timeout: Duration) -> DialFuture<'a> {
         Box::pin(async move {
-            let started = Instant::now();
+            let deadline = tokio::time::Instant::now() + timeout;
             let (proxy_host, proxy_port) = crate::catalog::split_host_port(&self.socks_addr)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+            let connect_timeout = timeout.min(RELAY_CONNECT_TIMEOUT);
+            let started = Instant::now();
             let mut stream = self
                 .tunnel
-                .dial_tcp(proxy_host, proxy_port, timeout)
+                .dial_tcp(proxy_host, proxy_port, connect_timeout)
                 .await?;
-            socksdial::negotiate(&mut stream, host, port, None, Some(timeout))
+            // Measure only the entry->exit backbone TCP connect RTT so slow
+            // third-party origin handshakes never poison entry routing EWMAs.
+            let entry_exit_rtt = started.elapsed();
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "relay socks5 dial timed out",
+                ));
+            }
+            socksdial::negotiate(&mut stream, host, port, None, Some(remaining))
                 .await
-                .map_err(io::Error::other)?;
+                .map_err(socks_dial_error_to_io)?;
             self.pool
-                .record_entry_latency(&self.entry_id, &self.exit_country, started.elapsed());
+                .record_entry_latency(&self.entry_id, &self.exit_country, entry_exit_rtt);
             let local_addr = Some(stream.local_addr());
             Ok(DialedConn {
                 stream: Box::pin(stream),
@@ -3774,15 +3847,24 @@ struct DirectSocksDialer {
 impl Dialer for DirectSocksDialer {
     fn dial<'a>(&'a self, host: &'a str, port: u16, timeout: Duration) -> DialFuture<'a> {
         Box::pin(async move {
-            let mut stream = tokio::time::timeout(timeout, TcpStream::connect(&self.socks_addr))
-                .await
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::TimedOut, "direct socks5 connect timed out")
-                })??;
+            let deadline = tokio::time::Instant::now() + timeout;
+            let mut stream =
+                tokio::time::timeout_at(deadline, TcpStream::connect(&self.socks_addr))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "direct socks5 connect timed out")
+                    })??;
             let _ = stream.set_nodelay(true);
-            socksdial::negotiate(&mut stream, host, port, self.auth.as_ref(), Some(timeout))
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "direct socks5 dial timed out",
+                ));
+            }
+            socksdial::negotiate(&mut stream, host, port, self.auth.as_ref(), Some(remaining))
                 .await
-                .map_err(io::Error::other)?;
+                .map_err(socks_dial_error_to_io)?;
             let local_addr = stream.local_addr().ok();
             Ok(DialedConn {
                 stream: Box::pin(stream),
@@ -4079,6 +4161,53 @@ mod tests {
         let prom = render_prometheus(&pool.metrics_snapshot());
         assert!(prom.contains("global_egress_entry_failures_total{reason=\"dial\"} 3"));
         assert!(prom.contains("global_egress_entry_state{state=\"disabled\"} 1"));
+    }
+
+    #[tokio::test]
+    async fn connect_timeout_blames_slot_not_entry_and_preserves_timed_out_kind() {
+        let pool = Pool::new_with_specs(
+            relay_specs(),
+            vec![dummy_entry("de-entry", "de")],
+            test_opts(),
+        )
+        .unwrap();
+        let pol = Policy::parse("cc=de").unwrap();
+        let lease = pool.acquire(&pol, "").await.unwrap();
+
+        let connect_to_err = socks_dial_error_to_io(SocksDialError::ConnectTimeout);
+        assert_eq!(connect_to_err.kind(), io::ErrorKind::TimedOut);
+        assert!(proved_entry_alive(&connect_to_err));
+
+        pool.note_dial_failure(&lease, &connect_to_err);
+        assert_eq!(
+            pool.entries()[0].failures,
+            0,
+            "ConnectTimeout after successful greeting must not penalize entry tunnel"
+        );
+        let slot_before = pool
+            .slots(&SlotFilter::default())
+            .into_iter()
+            .find(|s| s.id == lease.slot.id)
+            .unwrap();
+        assert_eq!(slot_before.failures, 1);
+
+        // A subsequent successful dial must reset the slot's failure streak.
+        pool.note_dial_success(&lease);
+        let slot_after = pool
+            .slots(&SlotFilter::default())
+            .into_iter()
+            .find(|s| s.id == lease.slot.id)
+            .unwrap();
+        assert_eq!(slot_after.failures, 0);
+        assert!(slot_after.last_error.is_empty());
+
+        // Pre-greeting Timeout still blames the entry tunnel AND preserves TimedOut kind.
+        let greeting_to_err = socks_dial_error_to_io(SocksDialError::Timeout);
+        assert_eq!(greeting_to_err.kind(), io::ErrorKind::TimedOut);
+        assert!(!proved_entry_alive(&greeting_to_err));
+        pool.note_dial_failure(&lease, &greeting_to_err);
+        assert_eq!(pool.entries()[0].failures, 1);
+        lease.release();
     }
 
     #[test]
