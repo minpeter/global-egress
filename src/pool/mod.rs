@@ -1000,27 +1000,38 @@ impl Pool {
 
         // Prefer ready (already-open WG, RelaySocks, DirectSocks, Tor) slots over
         // opening a cold WireGuard tunnel unless no ready candidate exists.
+        // Also prefer healthy slots (`failures < failure_threshold`) over
+        // previously tripped degraded slots whose `disabled_until` has expired,
+        // falling back to degraded slots only when no healthy candidate remains
+        // (so recovery still works once a broken relay heals).
         // When binding a brand-new sticky session (`sess=`), prefer candidates
         // with the fewest active sticky sessions (slot and non-rotating public IP)
         // so distinct sticky sessions disperse across distinct slots and IPs.
-        let chosen_sid = if !ready_candidates.is_empty() {
-            let mut pool_candidates = if !pol.session.is_empty() {
-                filter_least_used_session_candidates(&st, ready_candidates, &pol.session, now)
-            } else {
-                ready_candidates
-            };
-            let idx = st.rng.random_range(0..pool_candidates.len());
-            pool_candidates.swap_remove(idx)
+        let failure_threshold = self.inner.opts.failure_threshold.max(1);
+        let has_healthy_ready = ready_candidates
+            .iter()
+            .any(|sid| st.slots[sid].failures < failure_threshold);
+        let has_healthy_cold = cold_candidates
+            .iter()
+            .any(|sid| st.slots[sid].failures < failure_threshold);
+        let selected_candidates = if has_healthy_ready {
+            filter_non_degraded_candidates(&st, ready_candidates, failure_threshold)
+        } else if has_healthy_cold {
+            self.ensure_open_slot_capacity_locked(&mut st, now)?;
+            filter_non_degraded_candidates(&st, cold_candidates, failure_threshold)
+        } else if !ready_candidates.is_empty() {
+            ready_candidates
         } else {
             self.ensure_open_slot_capacity_locked(&mut st, now)?;
-            let mut pool_candidates = if !pol.session.is_empty() {
-                filter_least_used_session_candidates(&st, cold_candidates, &pol.session, now)
-            } else {
-                cold_candidates
-            };
-            let idx = st.rng.random_range(0..pool_candidates.len());
-            pool_candidates.swap_remove(idx)
+            cold_candidates
         };
+        let mut pool_candidates = if !pol.session.is_empty() {
+            filter_least_used_session_candidates(&st, selected_candidates, &pol.session, now)
+        } else {
+            selected_candidates
+        };
+        let idx = st.rng.random_range(0..pool_candidates.len());
+        let chosen_sid = pool_candidates.swap_remove(idx);
 
         let pick_idx = if pol.countries.len() > 1 {
             Some(st.rng.random_range(0..pol.countries.len()))
@@ -1891,10 +1902,12 @@ impl Pool {
         st.failures += 1;
         let threshold = self.inner.opts.failure_threshold.max(1);
         let base_cd = self.inner.opts.failure_cooldown;
+        let mut tripped = false;
         if let Some(slot) = st.slots.get_mut(sid) {
             slot.failures += 1;
             slot.last_error = err.to_string();
             if slot.failures >= threshold {
+                tripped = true;
                 let shift = (slot.failures - threshold).min(5) as u32;
                 let cd = (base_cd * (1u32 << shift)).min(Duration::from_secs(10 * 60));
                 slot.disabled_until = Some(now + cd);
@@ -1903,6 +1916,25 @@ impl Pool {
                 if let Some(tun) = slot.tunnel.take() {
                     tokio::spawn(async move { tun.close().await });
                 }
+            }
+        }
+        if tripped {
+            // Evict sticky sessions and preferred-ring entries pinned to a
+            // newly tripped slot so long-TTL low-frequency sessions do not
+            // stay trapped on a broken relay after `disabled_until` expires.
+            let evicted_sessions: Vec<String> = st
+                .sessions
+                .iter()
+                .filter(|(_, binding)| binding.slot_id == sid)
+                .map(|(name, _)| name.clone())
+                .collect();
+            for name in evicted_sessions {
+                if let Some(binding) = st.sessions.remove(&name) {
+                    evict_dynamic_tor_session(&st.slots, &binding);
+                }
+            }
+            for pset in st.preferred.values_mut() {
+                pset.remove_slot(sid);
             }
         }
     }
@@ -3558,6 +3590,30 @@ fn socks_dial_error_to_io(err: SocksDialError) -> io::Error {
 /// Filters `candidates` down to those with the fewest active live sticky
 /// sessions bound to their `slot_id` and non-rotating measured `public_ip`.
 /// Candidates with 0 active sessions on both slot and IP rank strictly first.
+fn filter_non_degraded_candidates(
+    st: &PoolState,
+    candidates: Vec<String>,
+    failure_threshold: usize,
+) -> Vec<String> {
+    if candidates.len() <= 1 {
+        return candidates;
+    }
+    let healthy: Vec<String> = candidates
+        .iter()
+        .filter(|sid| {
+            st.slots
+                .get(*sid)
+                .is_some_and(|s| s.failures < failure_threshold)
+        })
+        .cloned()
+        .collect();
+    if healthy.is_empty() {
+        candidates
+    } else {
+        healthy
+    }
+}
+
 fn filter_least_used_session_candidates(
     st: &PoolState,
     candidates: Vec<String>,
@@ -5630,6 +5686,138 @@ mod tests {
         assert!(
             mel_sg > 700,
             "sg-sin should still dominate au-mel discovery despite one slow au-per sample, got {mel_counts:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tripped_slot_evicts_sticky_sessions_and_preferred_entries() {
+        let mut opts = test_opts();
+        opts.failure_threshold = 3;
+        opts.failure_cooldown = Duration::from_millis(20);
+        let pool = Pool::new_with_specs(
+            specs_from_exits(vec![
+                ExitSpec {
+                    id: "es-mad-001".into(),
+                    country: "es".into(),
+                    city: "es-mad".into(),
+                    provider: "mullvad".into(),
+                    socks_addr: "10.124.1.12:1080".into(),
+                },
+                ExitSpec {
+                    id: "es-mad-002".into(),
+                    country: "es".into(),
+                    city: "es-mad".into(),
+                    provider: "mullvad".into(),
+                    socks_addr: "10.124.1.13:1080".into(),
+                },
+            ]),
+            vec![dummy_entry("de-fra-wg-201", "de")],
+            opts,
+        )
+        .unwrap();
+
+        let pol = Policy::parse("cc=es;sess=long-ttl;ttl=1h").unwrap();
+        let first = pool.acquire(&pol, "example.com").await.unwrap();
+        let bad_slot = first.slot.id.clone();
+        pool.prefer(PreferInput {
+            slot: bad_slot.clone(),
+            target: "example.com".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let connect_timeout_err = io::Error::new(
+            io::ErrorKind::TimedOut,
+            crate::socksdial::SocksDialError::ConnectTimeout,
+        );
+        // First two strikes keep the sticky binding intact.
+        pool.note_dial_failure(&first, &connect_timeout_err);
+        pool.note_dial_failure(&first, &connect_timeout_err);
+        assert!(
+            pool.session("long-ttl").is_some(),
+            "sticky session must stay bound below failure_threshold"
+        );
+
+        // Third strike trips the slot circuit breaker and must evict the sticky
+        // session and preferred-ring entry immediately.
+        pool.note_dial_failure(&first, &connect_timeout_err);
+        first.release();
+        assert!(
+            pool.session("long-ttl").is_none(),
+            "tripped slot must evict bound sticky sessions"
+        );
+
+        // Even after disabled_until expires (simulating a low-frequency session
+        // returning minutes later), the next request must land on the healthy
+        // sibling slot instead of getting trapped on the broken slot.
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        let second = pool.acquire(&pol, "example.com").await.unwrap();
+        assert_ne!(
+            second.slot.id, bad_slot,
+            "returning session must not stay stuck on a tripped slot after cooldown expiry"
+        );
+        second.release();
+    }
+
+    #[tokio::test]
+    async fn pick_prefers_healthy_slots_over_previously_tripped_degraded_slots() {
+        let mut opts = test_opts();
+        opts.failure_threshold = 3;
+        opts.failure_cooldown = Duration::from_millis(10);
+        let pool = Pool::new_with_specs(
+            specs_from_exits(vec![
+                ExitSpec {
+                    id: "ie-dub-101".into(),
+                    country: "ie".into(),
+                    city: "ie-dub".into(),
+                    provider: "mullvad".into(),
+                    socks_addr: "10.124.0.70:1080".into(),
+                },
+                ExitSpec {
+                    id: "ie-dub-102".into(),
+                    country: "ie".into(),
+                    city: "ie-dub".into(),
+                    provider: "mullvad".into(),
+                    socks_addr: "10.124.0.71:1080".into(),
+                },
+            ]),
+            vec![dummy_entry("de-fra-wg-201", "de")],
+            opts,
+        )
+        .unwrap();
+
+        // Trip ie-dub-101 and wait for disabled_until to expire while failures stays >= threshold.
+        pool.note_slot_failure("ie-dub-101", "dial failure");
+        pool.note_slot_failure("ie-dub-101", "dial failure");
+        pool.note_slot_failure("ie-dub-101", "dial failure");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let pol = Policy::parse("cc=ie").unwrap();
+        for _ in 0..30 {
+            let lease = pool.acquire(&pol, "example.com").await.unwrap();
+            assert_eq!(
+                lease.slot.id, "ie-dub-102",
+                "healthy slot must be preferred over previously tripped degraded slot"
+            );
+            lease.release();
+        }
+
+        // When no healthy candidate remains (e.g. sibling also tripped or explicit slot=),
+        // degraded slot is still selectable as fallback and recovers on note_dial_success.
+        let explicit = Policy::parse("slot=ie-dub-101").unwrap();
+        let fallback = pool.acquire(&explicit, "example.com").await.unwrap();
+        assert_eq!(fallback.slot.id, "ie-dub-101");
+        pool.note_dial_success(&fallback);
+        fallback.release();
+
+        let slot = pool
+            .slots(&SlotFilter::default())
+            .into_iter()
+            .find(|s| s.id == "ie-dub-101")
+            .unwrap();
+        assert_eq!(
+            slot.failures, 0,
+            "successful dial must clear failure streak"
         );
     }
 }

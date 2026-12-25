@@ -31,9 +31,12 @@ use tokio::net::UdpSocket;
 use tokio::sync::futures::OwnedNotified;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
-const TCP_RX_BUFFER_BYTES: usize = 512 * 1024;
-const TCP_TX_BUFFER_BYTES: usize = 512 * 1024;
-const STREAM_MAX_QUEUED_WRITE: usize = 512 * 1024;
+// 256 KiB TCP windows support ~26 Mbps @ 80 ms RTT and ~10.5 Mbps @ 200 ms RTT
+// per stream while halving per-connection smoltcp ring-buffer RSS (from 1 MiB
+// to 512 KiB) and preventing 516 KiB musl mmap VMA bloat under high concurrency.
+const TCP_RX_BUFFER_BYTES: usize = 256 * 1024;
+const TCP_TX_BUFFER_BYTES: usize = 256 * 1024;
+const STREAM_MAX_QUEUED_WRITE: usize = 256 * 1024;
 const STREAM_READ_CHANNEL_CAP: usize = 32;
 const STREAM_WRITE_CHANNEL_CAP: usize = 16;
 const STREAM_WRITE_CHUNK_BYTES: usize = 32 * 1024;
