@@ -3826,11 +3826,27 @@ impl Dialer for RelaySocksDialer {
                     "relay socks5 dial timed out",
                 ));
             }
-            socksdial::negotiate(&mut stream, host, port, None, Some(remaining))
-                .await
-                .map_err(socks_dial_error_to_io)?;
-            self.pool
-                .record_entry_latency(&self.entry_id, &self.exit_country, entry_exit_rtt);
+            let negotiate_res =
+                socksdial::negotiate(&mut stream, host, port, None, Some(remaining)).await;
+            match negotiate_res {
+                Ok(()) => {
+                    self.pool.record_entry_latency(
+                        &self.entry_id,
+                        &self.exit_country,
+                        entry_exit_rtt,
+                    );
+                }
+                Err(err) => {
+                    if err.proved_proxy_alive() {
+                        self.pool.record_entry_latency(
+                            &self.entry_id,
+                            &self.exit_country,
+                            entry_exit_rtt,
+                        );
+                    }
+                    return Err(socks_dial_error_to_io(err));
+                }
+            }
             let local_addr = Some(stream.local_addr());
             Ok(DialedConn {
                 stream: Box::pin(stream),
