@@ -2,6 +2,7 @@
 
 use crate::proxy::{
     ParsePolicyError, ProxyDeps, bind_addr_or_zero, log_session_finished, relay_tcp_to_boxed,
+    wait_client_disconnect,
 };
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -91,10 +92,21 @@ async fn handle_conn(mut stream: TcpStream, peer: SocketAddr, deps: Arc<ProxyDep
         }
     };
 
-    let (lease, dialed) = match deps.connect_upstream(&pol, &host, port).await {
-        Ok(pair) => pair,
-        Err(err) => {
-            let _ = write_reply(&mut stream, err.socks5_reply_code(), None).await;
+    let (lease, dialed) = tokio::select! {
+        biased;
+        res = deps.connect_upstream(&pol, &host, port) => match res {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = write_reply(&mut stream, err.socks5_reply_code(), None).await;
+                return;
+            }
+        },
+        () = wait_client_disconnect(&stream) => {
+            tracing::debug!(
+                proto = "socks5",
+                policy = %pol.log_string(),
+                "client disconnected during upstream dial; canceling"
+            );
             return;
         }
     };
@@ -238,4 +250,134 @@ async fn write_reply(stream: &mut TcpStream, code: u8, bind: Option<SocketAddr>)
     }
     buf.extend_from_slice(&port.to_be_bytes());
     stream.write_all(&buf).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Socks5ProviderConfig;
+    use crate::netguard::Guard;
+    use crate::pool::spec::{DialFuture, DialedConn, Dialer, specs_from_direct_socks};
+    use crate::pool::{Pool, PoolOptions};
+    use tokio::sync::Notify;
+
+    struct DropNotifyGuard(Arc<Notify>);
+    impl Drop for DropNotifyGuard {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    struct HangingDialer {
+        started: Arc<Notify>,
+        dropped: Arc<Notify>,
+    }
+    impl Dialer for HangingDialer {
+        fn dial<'a>(&'a self, _host: &'a str, _port: u16, _timeout: Duration) -> DialFuture<'a> {
+            let started = Arc::clone(&self.started);
+            let dropped = Arc::clone(&self.dropped);
+            Box::pin(async move {
+                let _guard = DropNotifyGuard(dropped);
+                started.notify_one();
+                std::future::pending::<io::Result<DialedConn>>().await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn socks5_cancels_inflight_dial_on_client_disconnect() {
+        let started = Arc::new(Notify::new());
+        let dropped = Arc::new(Notify::new());
+        let started_clone = Arc::clone(&started);
+        let dropped_clone = Arc::clone(&dropped);
+
+        let pool = Pool::new_with_specs(
+            specs_from_direct_socks(
+                "nl-ams-001",
+                &Socks5ProviderConfig {
+                    url: url::Url::parse("socks5://127.0.0.1:1080").unwrap(),
+                    host_port: "127.0.0.1:1080".into(),
+                    username: "u".into(),
+                    password: "p".into(),
+                    country: "nl".into(),
+                    city: "nl-ams".into(),
+                    sessions: 1,
+                },
+            ),
+            Vec::new(),
+            PoolOptions {
+                dialer_factory: Some(Arc::new(move |_| {
+                    Ok(Arc::new(HangingDialer {
+                        started: Arc::clone(&started_clone),
+                        dropped: Arc::clone(&dropped_clone),
+                    }))
+                })),
+                ..PoolOptions::default()
+            },
+        )
+        .unwrap();
+
+        let deps = Arc::new(ProxyDeps {
+            pool: pool.clone(),
+            guard: Arc::new(Guard::new(None, &[]).unwrap()),
+            allowed_clients: Vec::new(),
+            password: "pw".into(),
+            require_auth: true,
+            require_policy: true,
+            dial_timeout: Duration::from_secs(30),
+            dial_attempts: 3,
+            idle_timeout: Duration::from_secs(5),
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let srv = tokio::spawn(serve_listener(listener, deps, shutdown_rx));
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        // Greeting: RFC 1929 user/pass
+        client.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+        let mut rep = [0u8; 2];
+        client.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep, [0x05, 0x02]);
+        // Auth: cc=nl / pw
+        let user = b"cc=nl";
+        let pass = b"pw";
+        let mut auth = vec![0x01, user.len() as u8];
+        auth.extend_from_slice(user);
+        auth.push(pass.len() as u8);
+        auth.extend_from_slice(pass);
+        client.write_all(&auth).await.unwrap();
+        client.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep, [0x01, 0x00]);
+        // CONNECT example.com:443
+        let host = b"example.com";
+        let mut req = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
+        req.extend_from_slice(host);
+        req.extend_from_slice(&443u16.to_be_bytes());
+        client.write_all(&req).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("upstream dial should start");
+        assert_eq!(pool.stats().active_leases, 1);
+
+        drop(client);
+
+        tokio::time::timeout(Duration::from_secs(2), dropped.notified())
+            .await
+            .expect("in-flight SOCKS5 dial must cancel promptly on client disconnect");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while pool.stats().active_leases != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("lease must be released immediately on SOCKS5 client disconnect");
+
+        assert_eq!(pool.stats().failures, 0);
+        let _ = shutdown_tx.send(true);
+        let _ = srv.await;
+    }
 }

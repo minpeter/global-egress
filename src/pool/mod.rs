@@ -677,6 +677,12 @@ impl Pool {
         };
         let (spec, reservation, public_ip, selected_country, tor_session_key) =
             self.pick(pol, &health_target)?;
+        // Roll back the reservation automatically if this future is cancelled
+        // (e.g. client disconnect or caller timeout) while awaiting dialer setup.
+        let mut res_guard = AcquisitionReservationGuard {
+            pool: self.clone(),
+            reservation: Some(reservation),
+        };
 
         let dial_res = self
             .ensure_dialer(
@@ -692,6 +698,7 @@ impl Pool {
             Ok((dialer, entry_id)) => {
                 let policy_str = pol.to_string();
                 let mut st = self.inner.state.lock().unwrap();
+                let reservation = res_guard.take();
                 self.commit_acquisition_locked(&mut st, &reservation, pol, tor_session_key);
                 let chained = spec.kind.is_chained();
                 Ok(Lease {
@@ -708,7 +715,7 @@ impl Pool {
                 })
             }
             Err(err) => {
-                self.rollback_acquisition(&reservation);
+                drop(res_guard);
                 Err(err)
             }
         }
@@ -1410,7 +1417,9 @@ impl Pool {
     }
 
     fn rollback_acquisition(&self, res: &AcquisitionReservation) {
-        let mut st = self.inner.state.lock().unwrap();
+        let Ok(mut st) = self.inner.state.lock() else {
+            return;
+        };
         if let Some(slot) = st.slots.get_mut(&res.slot_id) {
             slot.leases = slot.leases.saturating_sub(1);
         }
@@ -3741,6 +3750,27 @@ fn slot_supports_background_ip_refresh(slot: &SlotState, mono_now: Instant) -> b
     true
 }
 
+struct AcquisitionReservationGuard {
+    pool: Pool,
+    reservation: Option<AcquisitionReservation>,
+}
+
+impl AcquisitionReservationGuard {
+    fn take(&mut self) -> AcquisitionReservation {
+        self.reservation
+            .take()
+            .expect("AcquisitionReservationGuard taken twice")
+    }
+}
+
+impl Drop for AcquisitionReservationGuard {
+    fn drop(&mut self) {
+        if let Some(ref res) = self.reservation {
+            self.pool.rollback_acquisition(res);
+        }
+    }
+}
+
 struct PendingSlotOpenGuard {
     pool: Pool,
     slot_id: String,
@@ -5924,5 +5954,63 @@ mod tests {
                 assert_eq!(next[0], "jp-tyo-wg-101");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn acquire_drop_during_pending_open_rolls_back_reservation() {
+        // Bind a local UDP socket that never replies to WireGuard handshakes so
+        // `ensure_entry_open` stays pending until cancelled.
+        let silent_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent_udp.local_addr().unwrap();
+
+        let mut opts = test_opts();
+        opts.dialer_factory = None;
+        opts.entry_dialer_factory = None;
+        opts.handshake_timeout = Duration::from_secs(10);
+        opts.ip_refresh_interval = Duration::ZERO;
+        let mut entry = dummy_entry("jp-tyo-wg-101", "jp");
+        entry.private_key = "CwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCws=".into();
+        entry.peer_public_key = "FhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhY=".into();
+        entry.endpoint = silent_addr.to_string();
+
+        let pool = Pool::new_with_specs(
+            specs_from_exits(vec![ExitSpec {
+                id: "jp-tyo-001".into(),
+                country: "jp".into(),
+                city: "jp-tyo".into(),
+                provider: "mullvad".into(),
+                socks_addr: "10.124.0.1:1080".into(),
+            }]),
+            vec![entry],
+            opts,
+        )
+        .unwrap();
+
+        let pol = Policy::parse("cc=jp;sess=cancel-sess;uniq=cancel-batch").unwrap();
+        let acq = pool.acquire(&pol, "example.com");
+        let timed_out = tokio::time::timeout(Duration::from_millis(80), acq).await;
+        assert!(
+            timed_out.is_err(),
+            "handshake against silent UDP peer should still be pending when cancelled"
+        );
+
+        let st = pool.inner.state.lock().unwrap();
+        assert_eq!(st.active_leases, 0, "active_leases must roll back on drop");
+        assert_eq!(
+            st.slots["jp-tyo-001"].leases, 0,
+            "slot.leases must roll back on drop"
+        );
+        assert!(
+            !st.pending_sessions.contains_key("cancel-sess"),
+            "pending session must roll back on drop"
+        );
+        assert!(
+            !st.batches.contains_key("cancel-batch"),
+            "newly created unique batch must roll back on drop"
+        );
+        assert_eq!(
+            st.pending_tunnel_opens, 0,
+            "pending_tunnel_opens must roll back on drop"
+        );
     }
 }

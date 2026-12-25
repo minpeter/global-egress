@@ -347,6 +347,20 @@ fn requested_country(pol: &Policy) -> String {
     }
 }
 
+/// Resolves once `stream` reports peer close (FIN/EOF) or socket error (RST)
+/// while an upstream dial is still in flight.
+///
+/// Uses non-destructive `MSG_PEEK` so any pipelined client bytes stay untouched
+/// in the kernel receive buffer; if pipelined data is already present, parks
+/// silently without spinning so pipelined protocols work unchanged.
+pub(crate) async fn wait_client_disconnect(stream: &TcpStream) {
+    let mut buf = [0u8; 1];
+    match stream.peek(&mut buf).await {
+        Ok(0) | Err(_) => {}
+        Ok(_) => std::future::pending::<()>().await,
+    }
+}
+
 /// Copies bidirectionally between `client` and `upstream` with an idle read
 /// timeout and clean TCP half-close propagation. Returns `(sent_to_upstream,
 /// received_from_upstream)`.
@@ -1087,6 +1101,43 @@ mod tests {
                 assert_eq!(err.socks5_reply_code(), expected_rep, "kind={kind:?}");
                 assert_eq!(err.http_status().0, expected_http, "kind={kind:?}");
             }
+        }
+
+        #[tokio::test]
+        async fn wait_client_disconnect_detects_close_and_preserves_pipelined_data() {
+            use tokio::io::AsyncReadExt;
+            use tokio::net::TcpListener;
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            // 1. Peer stays open -> remains pending; peer closes -> resolves promptly.
+            let client = TcpStream::connect(addr).await.unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), wait_client_disconnect(&server))
+                    .await
+                    .is_err(),
+                "must stay pending while peer is open and quiet"
+            );
+            drop(client);
+            tokio::time::timeout(Duration::from_secs(1), wait_client_disconnect(&server))
+                .await
+                .expect("must resolve immediately once peer closes");
+
+            // 2. Peer sends pipelined bytes -> stays pending and leaves bytes unread.
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let (mut server, _) = listener.accept().await.unwrap();
+            client.write_all(b"pipelined").await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), wait_client_disconnect(&server))
+                    .await
+                    .is_err(),
+                "must not fire disconnect when peer sends pipelined payload"
+            );
+            let mut got = [0u8; 9];
+            server.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"pipelined");
         }
     }
 }

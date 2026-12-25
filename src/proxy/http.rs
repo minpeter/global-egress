@@ -13,6 +13,7 @@ use crate::catalog::split_host_port;
 use crate::pool::inventory::shared_tls_config;
 use crate::proxy::{
     ParsePolicyError, ProxyDeps, log_session_finished, relay_tcp_to_boxed, valid_header_value,
+    wait_client_disconnect,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -189,12 +190,23 @@ async fn handle_connect(
         }
     };
 
-    let (lease, mut dialed) = match deps.connect_upstream(pol, &host, port).await {
-        Ok(pair) => pair,
-        Err(err) => {
-            let (code, body) = err.http_status();
-            let mut s = reader.into_inner();
-            let _ = write_http_error(&mut s, code, reason_phrase(code), body, false).await;
+    let (lease, mut dialed) = tokio::select! {
+        biased;
+        res = deps.connect_upstream(pol, &host, port) => match res {
+            Ok(pair) => pair,
+            Err(err) => {
+                let (code, body) = err.http_status();
+                let mut s = reader.into_inner();
+                let _ = write_http_error(&mut s, code, reason_phrase(code), body, false).await;
+                return;
+            }
+        },
+        () = wait_client_disconnect(reader.get_ref()) => {
+            tracing::debug!(
+                proto = "http-connect",
+                policy = %pol.log_string(),
+                "client disconnected during upstream dial; canceling"
+            );
             return;
         }
     };
@@ -976,5 +988,231 @@ mod tests {
             .err()
             .expect("non-ASCII header should fail");
         assert!(err.contains("header name"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn connect_cancels_inflight_dial_on_client_disconnect() {
+        use crate::config::Socks5ProviderConfig;
+        use crate::netguard::Guard;
+        use crate::pool::spec::{DialFuture, DialedConn, Dialer, specs_from_direct_socks};
+        use crate::pool::{Pool, PoolOptions};
+        use tokio::sync::Notify;
+
+        struct DropNotifyGuard(Arc<Notify>);
+        impl Drop for DropNotifyGuard {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+
+        struct HangingDialer {
+            started: Arc<Notify>,
+            dropped: Arc<Notify>,
+        }
+        impl Dialer for HangingDialer {
+            fn dial<'a>(
+                &'a self,
+                _host: &'a str,
+                _port: u16,
+                _timeout: Duration,
+            ) -> DialFuture<'a> {
+                let started = Arc::clone(&self.started);
+                let dropped = Arc::clone(&self.dropped);
+                Box::pin(async move {
+                    let _guard = DropNotifyGuard(dropped);
+                    started.notify_one();
+                    std::future::pending::<io::Result<DialedConn>>().await
+                })
+            }
+        }
+
+        let started = Arc::new(Notify::new());
+        let dropped = Arc::new(Notify::new());
+        let started_clone = Arc::clone(&started);
+        let dropped_clone = Arc::clone(&dropped);
+
+        let pool = Pool::new_with_specs(
+            specs_from_direct_socks(
+                "nl-ams-001",
+                &Socks5ProviderConfig {
+                    url: Url::parse("socks5://127.0.0.1:1080").unwrap(),
+                    host_port: "127.0.0.1:1080".into(),
+                    username: "u".into(),
+                    password: "p".into(),
+                    country: "nl".into(),
+                    city: "nl-ams".into(),
+                    sessions: 1,
+                },
+            ),
+            Vec::new(),
+            PoolOptions {
+                dialer_factory: Some(Arc::new(move |_| {
+                    Ok(Arc::new(HangingDialer {
+                        started: Arc::clone(&started_clone),
+                        dropped: Arc::clone(&dropped_clone),
+                    }))
+                })),
+                ..PoolOptions::default()
+            },
+        )
+        .unwrap();
+
+        let deps = Arc::new(ProxyDeps {
+            pool: pool.clone(),
+            guard: Arc::new(Guard::new(None, &[]).unwrap()),
+            allowed_clients: Vec::new(),
+            password: "pw".into(),
+            require_auth: true,
+            require_policy: true,
+            dial_timeout: Duration::from_secs(30),
+            dial_attempts: 3,
+            idle_timeout: Duration::from_secs(5),
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let srv = tokio::spawn(serve_listener(listener, deps, shutdown_rx));
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let cred = STANDARD.encode("cc=nl:pw");
+        let req = format!(
+            "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Basic {cred}\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+
+        // Wait until the upstream dial has started, then drop the client.
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("upstream dial should start");
+        assert_eq!(pool.stats().active_leases, 1);
+
+        drop(client);
+
+        tokio::time::timeout(Duration::from_secs(2), dropped.notified())
+            .await
+            .expect("in-flight upstream dial must cancel promptly on client disconnect");
+
+        // Give the handler task a brief moment to unwind Lease::drop.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while pool.stats().active_leases != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("lease must be released immediately on client disconnect");
+
+        assert_eq!(
+            pool.stats().failures,
+            0,
+            "client abort must not penalize slot"
+        );
+        assert!(
+            pool.metrics_snapshot().request_timeouts.is_empty(),
+            "client abort must not inflate upstream timeout metrics"
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn connect_preserves_pipelined_payload_bytes() {
+        use crate::config::Socks5ProviderConfig;
+        use crate::netguard::Guard;
+        use crate::pool::spec::{DialFuture, DialedConn, Dialer, specs_from_direct_socks};
+        use crate::pool::{Pool, PoolOptions};
+
+        struct DelayedEchoDialer;
+        impl Dialer for DelayedEchoDialer {
+            fn dial<'a>(
+                &'a self,
+                _host: &'a str,
+                _port: u16,
+                _timeout: Duration,
+            ) -> DialFuture<'a> {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let (a, mut b) = tokio::io::duplex(4096);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 64];
+                        if let Ok(n) = b.read(&mut buf).await
+                            && n > 0
+                        {
+                            let _ = b.write_all(&buf[..n]).await;
+                            let _ = b.shutdown().await;
+                        }
+                    });
+                    Ok(DialedConn {
+                        stream: Box::pin(a),
+                        peer_addr: None,
+                        local_addr: None,
+                    })
+                })
+            }
+        }
+
+        let pool = Pool::new_with_specs(
+            specs_from_direct_socks(
+                "jp-tyo-001",
+                &Socks5ProviderConfig {
+                    url: Url::parse("socks5://127.0.0.1:1080").unwrap(),
+                    host_port: "127.0.0.1:1080".into(),
+                    username: "u".into(),
+                    password: "p".into(),
+                    country: "jp".into(),
+                    city: "jp-tyo".into(),
+                    sessions: 1,
+                },
+            ),
+            Vec::new(),
+            PoolOptions {
+                dialer_factory: Some(Arc::new(|_| Ok(Arc::new(DelayedEchoDialer)))),
+                ..PoolOptions::default()
+            },
+        )
+        .unwrap();
+
+        let deps = Arc::new(ProxyDeps {
+            pool,
+            guard: Arc::new(Guard::new(None, &[]).unwrap()),
+            allowed_clients: Vec::new(),
+            password: "pw".into(),
+            require_auth: true,
+            require_policy: true,
+            dial_timeout: Duration::from_secs(5),
+            dial_attempts: 1,
+            idle_timeout: Duration::from_secs(5),
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let srv = tokio::spawn(serve_listener(listener, deps, shutdown_rx));
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let cred = STANDARD.encode("cc=jp:pw");
+        // Send CONNECT headers first, then pipeline payload bytes while upstream dial sleeps.
+        let req = format!(
+            "CONNECT echo.example:443 HTTP/1.1\r\nHost: echo.example:443\r\nProxy-Authorization: Basic {cred}\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        client.write_all(b"pipelined-hello").await.unwrap();
+
+        let mut hdr = Vec::new();
+        let mut b = [0u8; 1];
+        while !hdr.ends_with(b"\r\n\r\n") {
+            client.read_exact(&mut b).await.unwrap();
+            hdr.push(b[0]);
+        }
+        assert!(String::from_utf8_lossy(&hdr).starts_with("HTTP/1.1 200 Connection Established"));
+
+        let mut echoed = [0u8; 15];
+        client.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"pipelined-hello");
+
+        let _ = shutdown_tx.send(true);
+        let _ = srv.await;
     }
 }
