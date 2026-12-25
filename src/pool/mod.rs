@@ -1600,11 +1600,12 @@ impl Pool {
             && self.inner.opts.entry_explore_rate > 0.0
             && st.rng.random_range(0.0..1.0) < self.inner.opts.entry_explore_rate
         {
-            let best_score = candidates[0].1;
+            let (best_idx, best_score) = candidates[0];
+            let best_hops = crate::georoute::cost(&st.entries[best_idx].spec.country, exit_country);
             let weights: Vec<f64> = candidates[1..]
                 .iter()
                 .map(|&(idx, _)| {
-                    st.entries[idx].explore_weight(exit_country, exit_city, best_score)
+                    st.entries[idx].explore_weight(exit_country, exit_city, best_score, best_hops)
                 })
                 .collect();
             let total_weight: f64 = weights.iter().sum();
@@ -5555,22 +5556,80 @@ mod tests {
             "far cross-continent entries should stay <10% of exploration draws, got {counts:?}"
         );
 
-        // Now test an unmeasured country ("nz") where only jp-tyo is measured:
-        // unmeasured entries receive equal discovery weight (1.0) so all get discovered.
+        // Unmeasured country ("nz") where only jp-tyo is measured: geographically
+        // adjacent sg-sin (same hop cost=2) dominates cold discovery while distant
+        // entries still retain non-zero discovery probability.
         pool.record_entry_latency("jp-tyo-wg-101", "nz", "nz-akl", Duration::from_millis(238));
         let mut nz_counts: HashMap<String, usize> = HashMap::new();
         {
             let mut st = pool.inner.state.lock().unwrap();
-            for _ in 0..300 {
+            for _ in 0..1000 {
                 let ids = pool.ordered_entry_ids_locked(&mut st, "nz", "nz-akl", &avoid, true);
                 *nz_counts.entry(ids[0].clone()).or_default() += 1;
             }
         }
-        for id in ["sg-sin-wg-101", "us-sjc-wg-003", "de-fra-wg-201"] {
-            assert!(
-                nz_counts.get(id).copied().unwrap_or(0) > 60,
-                "unmeasured entry {id} should be actively discovered, got {nz_counts:?}"
-            );
+        let nz_sg = nz_counts.get("sg-sin-wg-101").copied().unwrap_or(0);
+        let nz_us = nz_counts.get("us-sjc-wg-003").copied().unwrap_or(0);
+        let nz_de = nz_counts.get("de-fra-wg-201").copied().unwrap_or(0);
+        assert!(
+            nz_sg > 800,
+            "same-tier unmeasured sg-sin should lead nz cold discovery, got {nz_counts:?}"
+        );
+        assert!(
+            nz_us > nz_de && nz_de > 10,
+            "distant unmeasured entries should decay by hop distance yet stay non-zero, got {nz_counts:?}"
+        );
+
+        // Regression test for country-fallback starvation on unmeasured cities:
+        // jp-tyo has measured au-mel (212ms); sg-sin only measured a single slow
+        // au-per sample (401ms) and never probed au-mel yet; us-sjc & de-fra are
+        // still unmeasured for au-mel (and au in general on a fresh pool).
+        let fresh_pool = Pool::new_with_specs(
+            specs_from_exits(vec![ExitSpec {
+                id: "au-mel-401".into(),
+                country: "au".into(),
+                city: "au-mel".into(),
+                provider: "mullvad".into(),
+                socks_addr: "10.64.0.2:1080".into(),
+            }]),
+            vec![
+                dummy_entry("jp-tyo-wg-101", "jp"),
+                dummy_entry("sg-sin-wg-101", "sg"),
+                dummy_entry("us-sjc-wg-003", "us"),
+                dummy_entry("de-fra-wg-201", "de"),
+            ],
+            PoolOptions {
+                entry_explore_rate: 1.0,
+                rng_seed: Some(99),
+                ..test_opts()
+            },
+        )
+        .unwrap();
+        fresh_pool.record_entry_latency(
+            "jp-tyo-wg-101",
+            "au",
+            "au-mel",
+            Duration::from_millis(212),
+        );
+        fresh_pool.record_entry_latency(
+            "sg-sin-wg-101",
+            "au",
+            "au-per",
+            Duration::from_millis(401),
+        );
+        let mut mel_counts: HashMap<String, usize> = HashMap::new();
+        {
+            let mut st = fresh_pool.inner.state.lock().unwrap();
+            for _ in 0..1000 {
+                let ids =
+                    fresh_pool.ordered_entry_ids_locked(&mut st, "au", "au-mel", &avoid, true);
+                *mel_counts.entry(ids[0].clone()).or_default() += 1;
+            }
         }
+        let mel_sg = mel_counts.get("sg-sin-wg-101").copied().unwrap_or(0);
+        assert!(
+            mel_sg > 700,
+            "sg-sin should still dominate au-mel discovery despite one slow au-per sample, got {mel_counts:?}"
+        );
     }
 }
