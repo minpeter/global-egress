@@ -7,6 +7,7 @@ use crate::pool::metrics::EntryHealth;
 use crate::wgtunnel::Tunnel;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -38,6 +39,8 @@ pub(crate) struct EntryState {
     pub bytes_received: u64,
     pub latency: BTreeMap<String, Duration>,
     pub samples: BTreeMap<String, usize>,
+    pub city_latency: BTreeMap<String, Duration>,
+    pub city_samples: BTreeMap<String, usize>,
 }
 
 impl EntryState {
@@ -54,6 +57,8 @@ impl EntryState {
             bytes_received: 0,
             latency: BTreeMap::new(),
             samples: BTreeMap::new(),
+            city_latency: BTreeMap::new(),
+            city_samples: BTreeMap::new(),
         }
     }
 
@@ -61,8 +66,26 @@ impl EntryState {
         self.tunnel.is_some()
     }
 
+    #[cfg(test)]
     pub fn score(&self, exit_country: &str) -> Duration {
-        if let Some(&measured) = self.latency.get(exit_country) {
+        self.score_for(exit_country, "")
+    }
+
+    /// Scores this entry for an exit destination.
+    ///
+    /// Prefers city-level measured EWMA when available so geographically wide
+    /// countries (e.g. US West vs East, CA West vs East, AU West vs East) do not
+    /// cross-contaminate one country bucket and trigger entry flapping. Falls
+    /// back to country-level EWMA and finally the coarse geographic hop prior.
+    pub fn score_for(&self, exit_country: &str, exit_city: &str) -> Duration {
+        if let Some(city) = normalize_key(exit_city)
+            && let Some(&measured) = self.city_latency.get(city.as_ref())
+        {
+            return measured;
+        }
+        if let Some(cc) = normalize_key(exit_country)
+            && let Some(&measured) = self.latency.get(cc.as_ref())
+        {
             return measured;
         }
         let hops = georoute::cost(&self.spec.country, exit_country);
@@ -79,34 +102,28 @@ impl EntryState {
         }
     }
 
+    #[cfg(test)]
     pub fn record_latency(&mut self, exit_country: &str, observed: Duration) {
+        self.record_latency_for(exit_country, "", observed);
+    }
+
+    pub fn record_latency_for(&mut self, exit_country: &str, exit_city: &str, observed: Duration) {
         self.failures = 0;
         self.last_error.clear();
-        if exit_country.is_empty() || observed.is_zero() {
+        if observed.is_zero() {
             return;
         }
-        let capped_observed = observed.min(MAX_LATENCY_SAMPLE);
-        let next = match self.latency.get(exit_country) {
-            Some(&prev) => {
-                // Winsorize single-sample upward outliers (e.g., transient UDP
-                // loss triggering a 1-3s TCP SYN retransmit) so one spike
-                // cannot flip the primary entry behind a runner-up and starve
-                // its recovery under low exploration rates. Sustained real
-                // degradation still escalates within ~2 consecutive samples,
-                // and downward improvements apply unclamped.
-                let upward_cap = prev
-                    .mul_f64(UPWARD_SPIKE_MULTIPLIER)
-                    .max(prev + MIN_UPWARD_SPIKE_HEADROOM)
-                    .min(MAX_LATENCY_SAMPLE);
-                let sample = capped_observed.min(upward_cap);
-                let blended =
-                    EWMA_ALPHA * sample.as_secs_f64() + (1.0 - EWMA_ALPHA) * prev.as_secs_f64();
-                Duration::from_secs_f64(blended)
-            }
-            None => capped_observed,
-        };
-        self.latency.insert(exit_country.to_string(), next);
-        *self.samples.entry(exit_country.to_string()).or_default() += 1;
+        if let Some(cc) = normalize_key(exit_country) {
+            update_ewma(&mut self.latency, &mut self.samples, cc.as_ref(), observed);
+        }
+        if let Some(city) = normalize_key(exit_city) {
+            update_ewma(
+                &mut self.city_latency,
+                &mut self.city_samples,
+                city.as_ref(),
+                observed,
+            );
+        }
     }
 
     pub fn to_info(&self) -> EntryInfo {
@@ -117,6 +134,10 @@ impl EntryState {
             if let Some(&cnt) = self.samples.get(cc) {
                 latency_samples.insert(cc.clone(), cnt);
             }
+        }
+        let mut city_latency_ms = BTreeMap::new();
+        for (city, dur) in &self.city_latency {
+            city_latency_ms.insert(city.clone(), dur.as_millis() as i64);
         }
         EntryInfo {
             id: self.spec.id.clone(),
@@ -130,10 +151,53 @@ impl EntryState {
             last_error: self.last_error.clone(),
             latency_ms,
             latency_samples,
+            city_latency_ms,
             bytes_sent: self.bytes_sent,
             bytes_received: self.bytes_received,
         }
     }
+}
+
+fn normalize_key(raw: &str) -> Option<Cow<'_, str>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.bytes().all(|b| !b.is_ascii_uppercase()) {
+        Some(Cow::Borrowed(trimmed))
+    } else {
+        Some(Cow::Owned(trimmed.to_ascii_lowercase()))
+    }
+}
+
+fn update_ewma(
+    latency: &mut BTreeMap<String, Duration>,
+    samples: &mut BTreeMap<String, usize>,
+    key: &str,
+    observed: Duration,
+) {
+    let capped_observed = observed.min(MAX_LATENCY_SAMPLE);
+    let next = match latency.get(key) {
+        Some(&prev) => {
+            // Winsorize single-sample upward outliers (e.g., transient UDP
+            // loss triggering a 1-3s TCP SYN retransmit) so one spike
+            // cannot flip the primary entry behind a runner-up and starve
+            // its recovery under low exploration rates. Sustained real
+            // degradation still escalates within ~2 consecutive samples,
+            // and downward improvements apply unclamped.
+            let upward_cap = prev
+                .mul_f64(UPWARD_SPIKE_MULTIPLIER)
+                .max(prev + MIN_UPWARD_SPIKE_HEADROOM)
+                .min(MAX_LATENCY_SAMPLE);
+            let sample = capped_observed.min(upward_cap);
+            let blended =
+                EWMA_ALPHA * sample.as_secs_f64() + (1.0 - EWMA_ALPHA) * prev.as_secs_f64();
+            Duration::from_secs_f64(blended)
+        }
+        None => capped_observed,
+    };
+    latency.insert(key.to_string(), next);
+    *samples.entry(key.to_string()).or_default() += 1;
 }
 
 /// Public snapshot of one entry tunnel exposed at `GET /v1/entries`.
@@ -158,6 +222,8 @@ pub struct EntryInfo {
     pub latency_ms: BTreeMap<String, i64>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub latency_samples: BTreeMap<String, usize>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub city_latency_ms: BTreeMap<String, i64>,
     pub bytes_sent: u64,
     pub bytes_received: u64,
 }
@@ -260,5 +326,57 @@ mod tests {
         entry.record_latency("sg", Duration::from_millis(60));
         entry.record_latency("sg", Duration::from_millis(1500));
         assert_eq!(entry.score("sg"), Duration::from_millis(80));
+    }
+
+    #[test]
+    fn score_for_isolates_cross_continent_cities_and_falls_back_to_country_and_prior() {
+        let mut us_sjc = EntryState::new(Slot {
+            id: "us-sjc-entry".into(),
+            country: "us".into(),
+            city: "us-sjc".into(),
+            ..test_slot()
+        });
+        let mut jp_tyo = EntryState::new(Slot {
+            id: "jp-tyo-entry".into(),
+            country: "jp".into(),
+            city: "jp-tyo".into(),
+            ..test_slot()
+        });
+
+        // us-sjc handles east-coast traffic (215ms) pushing its country EWMA up,
+        // while also measuring west-coast us-sjc at 130ms.
+        us_sjc.record_latency_for("us", "us-sjc", Duration::from_millis(130));
+        for _ in 0..12 {
+            us_sjc.record_latency_for("us", "us-nyc", Duration::from_millis(215));
+        }
+        // jp-tyo explores west-coast us-sjc at 190ms (pulling its country EWMA
+        // below us-sjc's east-heavy country average) and measures us-nyc at 250ms.
+        jp_tyo.record_latency_for("us", "us-nyc", Duration::from_millis(250));
+        for _ in 0..10 {
+            jp_tyo.record_latency_for("us", "us-sjc", Duration::from_millis(190));
+        }
+
+        // Country-level EWMAs have inverted (jp_tyo < us_sjc) due to traffic mix...
+        assert!(jp_tyo.score("us") < us_sjc.score("us"));
+
+        // ...yet per-city scoring keeps us-sjc strictly faster for BOTH coasts!
+        assert_eq!(us_sjc.score_for("us", "us-sjc"), Duration::from_millis(130));
+        assert!(
+            us_sjc.score_for("us", "us-sjc") < jp_tyo.score_for("us", "us-sjc"),
+            "us-sjc should beat jp-tyo for us-sjc"
+        );
+        assert!(
+            us_sjc.score_for("us", " US-NYC ") < jp_tyo.score_for("us", "us-nyc"),
+            "us-sjc should beat jp-tyo for us-nyc despite country-level inversion"
+        );
+
+        // Unmeasured city falls back to country EWMA; unmeasured country falls back to prior.
+        assert_eq!(us_sjc.score_for("us", "us-dal"), us_sjc.score("us"));
+        assert_eq!(us_sjc.score_for("br", "br-sao"), us_sjc.score("br"));
+
+        let info = us_sjc.to_info();
+        assert_eq!(info.city_latency_ms.get("us-sjc"), Some(&130));
+        assert_eq!(info.city_latency_ms.get("us-nyc"), Some(&215));
+        assert!(info.latency_ms.contains_key("us"));
     }
 }

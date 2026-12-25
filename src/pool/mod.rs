@@ -1440,7 +1440,7 @@ impl Pool {
                 PoolError::Upstream(e.to_string())
             })?;
             let entry_id = if spec.kind == Kind::RelaySocks {
-                self.pick_best_entry_id(selected_country, avoid_entries)
+                self.pick_best_entry_id(selected_country, &spec.city, avoid_entries)
                     .unwrap_or_default()
             } else {
                 String::new()
@@ -1460,6 +1460,7 @@ impl Pool {
                         let ids = self.ordered_entry_ids_locked(
                             &mut st,
                             selected_country,
+                            &spec.city,
                             avoid_entries,
                             avoid_entries.is_empty(),
                         );
@@ -1495,12 +1496,13 @@ impl Pool {
                     return Err(PoolError::Upstream(last_err));
                 }
                 let (entry_id, tunnel) = self
-                    .ensure_entry_open(selected_country, avoid_entries)
+                    .ensure_entry_open(selected_country, &spec.city, avoid_entries)
                     .await?;
                 let dialer = Arc::new(RelaySocksDialer {
                     pool: self.clone(),
                     entry_id: entry_id.clone(),
                     exit_country: selected_country.to_string(),
+                    exit_city: spec.city.clone(),
                     tunnel,
                     socks_addr: spec.socks_addr.clone(),
                 });
@@ -1558,6 +1560,7 @@ impl Pool {
         &self,
         st: &mut PoolState,
         exit_country: &str,
+        exit_city: &str,
         avoid_entries: &HashSet<String>,
         allow_explore: bool,
     ) -> Vec<String> {
@@ -1569,7 +1572,7 @@ impl Pool {
             .filter(|(_, e)| {
                 e.disabled_until.is_none_or(|u| now >= u) && !avoid_entries.contains(&e.spec.id)
             })
-            .map(|(idx, e)| (idx, e.score(exit_country)))
+            .map(|(idx, e)| (idx, e.score_for(exit_country, exit_city)))
             .collect();
         if candidates.is_empty() && !avoid_entries.is_empty() {
             // Prefer non-avoided entries (even if cooling down) over entries
@@ -1579,7 +1582,7 @@ impl Pool {
                 .iter()
                 .enumerate()
                 .filter(|(_, e)| !avoid_entries.contains(&e.spec.id))
-                .map(|(idx, e)| (idx, e.score(exit_country)))
+                .map(|(idx, e)| (idx, e.score_for(exit_country, exit_city)))
                 .collect();
         }
         if candidates.is_empty() {
@@ -1588,7 +1591,7 @@ impl Pool {
                 .entries
                 .iter()
                 .enumerate()
-                .map(|(idx, e)| (idx, e.score(exit_country)))
+                .map(|(idx, e)| (idx, e.score_for(exit_country, exit_city)))
                 .collect();
         }
         candidates.sort_by_key(|&(_, score)| score);
@@ -1609,10 +1612,11 @@ impl Pool {
     fn pick_best_entry_id(
         &self,
         exit_country: &str,
+        exit_city: &str,
         avoid_entries: &HashSet<String>,
     ) -> Option<String> {
         let mut st = self.inner.state.lock().unwrap();
-        self.ordered_entry_ids_locked(&mut st, exit_country, avoid_entries, false)
+        self.ordered_entry_ids_locked(&mut st, exit_country, exit_city, avoid_entries, false)
             .into_iter()
             .next()
     }
@@ -1732,6 +1736,7 @@ impl Pool {
     async fn ensure_entry_open(
         &self,
         exit_country: &str,
+        exit_city: &str,
         avoid_entries: &HashSet<String>,
     ) -> Result<(String, Arc<Tunnel>), PoolError> {
         let ordered_ids: Vec<String> = {
@@ -1739,6 +1744,7 @@ impl Pool {
             self.ordered_entry_ids_locked(
                 &mut st,
                 exit_country,
+                exit_city,
                 avoid_entries,
                 avoid_entries.is_empty(),
             )
@@ -3503,10 +3509,16 @@ impl Pool {
         }
     }
 
-    fn record_entry_latency(&self, entry_id: &str, exit_country: &str, observed: Duration) {
+    fn record_entry_latency(
+        &self,
+        entry_id: &str,
+        exit_country: &str,
+        exit_city: &str,
+        observed: Duration,
+    ) {
         let mut st = self.inner.state.lock().unwrap();
         if let Some(entry) = st.entries.iter_mut().find(|e| e.spec.id == entry_id) {
-            entry.record_latency(exit_country, observed);
+            entry.record_latency_for(exit_country, exit_city, observed);
         }
     }
 }
@@ -3796,6 +3808,7 @@ struct RelaySocksDialer {
     pool: Pool,
     entry_id: String,
     exit_country: String,
+    exit_city: String,
     tunnel: Arc<Tunnel>,
     socks_addr: String,
 }
@@ -3833,6 +3846,7 @@ impl Dialer for RelaySocksDialer {
                     self.pool.record_entry_latency(
                         &self.entry_id,
                         &self.exit_country,
+                        &self.exit_city,
                         entry_exit_rtt,
                     );
                 }
@@ -3841,6 +3855,7 @@ impl Dialer for RelaySocksDialer {
                         self.pool.record_entry_latency(
                             &self.entry_id,
                             &self.exit_country,
+                            &self.exit_city,
                             entry_exit_rtt,
                         );
                     }
@@ -5391,5 +5406,77 @@ mod tests {
             .await
             .expect("expired session should be pruned before SessionFull");
         l3.release();
+    }
+
+    #[tokio::test]
+    async fn relay_socks_routes_per_city_without_cross_coast_flap() {
+        let mut opts = test_opts();
+        opts.entry_explore_rate = 0.0;
+        let specs = specs_from_exits(vec![
+            ExitSpec {
+                id: "us-sjc-001".into(),
+                country: "us".into(),
+                city: "us-sjc".into(),
+                provider: "mullvad".into(),
+                socks_addr: "10.64.0.1:1080".into(),
+            },
+            ExitSpec {
+                id: "us-nyc-001".into(),
+                country: "us".into(),
+                city: "us-nyc".into(),
+                provider: "mullvad".into(),
+                socks_addr: "10.64.0.2:1080".into(),
+            },
+        ]);
+        let pool = Pool::new_with_specs(
+            specs,
+            vec![
+                dummy_entry("us-sjc-wg-003", "us"),
+                dummy_entry("jp-tyo-wg-101", "jp"),
+            ],
+            opts,
+        )
+        .unwrap();
+
+        // Simulate east-heavy traffic on us-sjc-wg-003 pushing its country-level "us"
+        // EWMA above jp-tyo-wg-101's west-biased country-level "us" EWMA, while
+        // us-sjc-wg-003 remains faster for every individual US city.
+        pool.record_entry_latency("us-sjc-wg-003", "us", "us-sjc", Duration::from_millis(130));
+        for _ in 0..12 {
+            pool.record_entry_latency("us-sjc-wg-003", "us", "us-nyc", Duration::from_millis(215));
+        }
+        pool.record_entry_latency("jp-tyo-wg-101", "us", "us-nyc", Duration::from_millis(250));
+        for _ in 0..10 {
+            pool.record_entry_latency("jp-tyo-wg-101", "us", "us-sjc", Duration::from_millis(190));
+        }
+        let entries = pool.entries();
+        let sjc_country = entries
+            .iter()
+            .find(|e| e.id == "us-sjc-wg-003")
+            .unwrap()
+            .latency_ms["us"];
+        let tyo_country = entries
+            .iter()
+            .find(|e| e.id == "jp-tyo-wg-101")
+            .unwrap()
+            .latency_ms["us"];
+        assert!(
+            tyo_country < sjc_country,
+            "expected country-level inversion for test setup (tyo={tyo_country}ms < sjc={sjc_country}ms)"
+        );
+
+        let sjc_lease = pool
+            .acquire(&Policy::parse("city=us-sjc").unwrap(), "api.example.com")
+            .await
+            .unwrap();
+        assert_eq!(sjc_lease.entry_id, "us-sjc-wg-003");
+        sjc_lease.release();
+
+        let nyc_lease = pool
+            .acquire(&Policy::parse("city=us-nyc").unwrap(), "api.example.com")
+            .await
+            .unwrap();
+        assert_eq!(nyc_lease.entry_id, "us-sjc-wg-003");
+        nyc_lease.release();
     }
 }
