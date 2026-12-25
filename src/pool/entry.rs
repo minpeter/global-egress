@@ -46,6 +46,26 @@ const EXPLORE_UNCONFIRMED_MIN_WEIGHT: f64 = 0.15;
 /// only has a country-level fallback from other cities (e.g. `au-per` vs
 /// `au-mel`, or `ca-tor` vs `ca-van`).
 const EXPLORE_UNMEASURED_CITY_SAME_TIER_FLOOR: f64 = 0.50;
+/// Exploration floor for a non-primary entry that is geographically strictly
+/// closer to the exit country than the current primary (`self_hops < best_hops`,
+/// e.g. `sg-sin` for `sg` when `jp-tyo` temporarily took over) so distant
+/// unmeasured entries never outrank the local entry during recovery.
+const EXPLORE_CLOSER_ENTRY_FLOOR: f64 = 0.50;
+/// Interval after which a stale degraded measurement on a geographically
+/// strictly closer non-primary entry triggers a single bounded re-probe.
+pub(crate) const STALE_REPROBE_CLOSER_INTERVAL: Duration = Duration::from_secs(120);
+/// Interval after which a stale degraded measurement on a same-tier entry (or
+/// an anomalously degraded 1-hop neighbor) triggers a single bounded re-probe.
+pub(crate) const STALE_REPROBE_SAME_TIER_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Per-country or per-city EWMA latency observation with freshness metadata.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LatencyStat {
+    pub ewma: Duration,
+    pub samples: usize,
+    pub updated_at: Instant,
+    pub reprobed_at: Option<Instant>,
+}
 
 /// Mutable state of one long-lived shared WireGuard entry tunnel.
 pub(crate) struct EntryState {
@@ -58,10 +78,8 @@ pub(crate) struct EntryState {
     pub opened_at: Option<DateTime<Utc>>,
     pub bytes_sent: u64,
     pub bytes_received: u64,
-    pub latency: BTreeMap<String, Duration>,
-    pub samples: BTreeMap<String, usize>,
-    pub city_latency: BTreeMap<String, Duration>,
-    pub city_samples: BTreeMap<String, usize>,
+    pub latency: BTreeMap<String, LatencyStat>,
+    pub city_latency: BTreeMap<String, LatencyStat>,
 }
 
 impl EntryState {
@@ -77,9 +95,7 @@ impl EntryState {
             bytes_sent: 0,
             bytes_received: 0,
             latency: BTreeMap::new(),
-            samples: BTreeMap::new(),
             city_latency: BTreeMap::new(),
-            city_samples: BTreeMap::new(),
         }
     }
 
@@ -100,14 +116,14 @@ impl EntryState {
     /// back to country-level EWMA and finally the coarse geographic hop prior.
     pub fn score_for(&self, exit_country: &str, exit_city: &str) -> Duration {
         if let Some(city) = normalize_key(exit_city)
-            && let Some(&measured) = self.city_latency.get(city.as_ref())
+            && let Some(stat) = self.city_latency.get(city.as_ref())
         {
-            return measured;
+            return stat.ewma;
         }
         if let Some(cc) = normalize_key(exit_country)
-            && let Some(&measured) = self.latency.get(cc.as_ref())
+            && let Some(stat) = self.latency.get(cc.as_ref())
         {
-            return measured;
+            return stat.ewma;
         }
         let hops = georoute::cost(&self.spec.country, exit_country);
         PRIOR_LATENCY_PER_HOP * (hops + 1)
@@ -125,6 +141,10 @@ impl EntryState {
     ///   confirmed slow detours. A single unconfirmed sample (`<= 1`) retains a
     ///   modest re-verification floor (`0.15`, capped by geographic prior) until
     ///   a second sample confirms the latency.
+    /// - A non-primary entry that is geographically strictly closer than the
+    ///   current primary (`self_hops < best_hops`) keeps a `0.50` floor so
+    ///   distant unmeasured entries never outrank a transiently degraded local
+    ///   entry.
     /// - When a specific `exit_city` is unmeasured and only country-level EWMA
     ///   from other cities exists, geographically equal/closer entries
     ///   (`excess_hops == 0`) keep a discovery floor (`0.50`) so one slow city
@@ -143,20 +163,25 @@ impl EntryState {
         let self_hops = georoute::cost(&self.spec.country, exit_country);
         let excess_hops = self_hops.saturating_sub(best_hops);
         let prior_weight = 1.0 / ((1 + excess_hops) as f64).powi(2);
+        let closer_floor = if self_hops < best_hops {
+            EXPLORE_CLOSER_ENTRY_FLOOR
+        } else {
+            0.0
+        };
 
         if let Some(ref city) = city_key
-            && let Some(&score) = self.city_latency.get(city.as_ref())
+            && let Some(stat) = self.city_latency.get(city.as_ref())
         {
-            let sample_count = self.city_samples.get(city.as_ref()).copied().unwrap_or(0);
-            return measured_explore_weight(score, best_score, sample_count, prior_weight);
+            return measured_explore_weight(stat.ewma, best_score, stat.samples, prior_weight)
+                .max(closer_floor);
         }
 
         if let Some(ref cc) = country_key
-            && let Some(&country_score) = self.latency.get(cc.as_ref())
+            && let Some(stat) = self.latency.get(cc.as_ref())
         {
-            let sample_count = self.samples.get(cc.as_ref()).copied().unwrap_or(0);
             let mut weight =
-                measured_explore_weight(country_score, best_score, sample_count, prior_weight);
+                measured_explore_weight(stat.ewma, best_score, stat.samples, prior_weight)
+                    .max(closer_floor);
             if city_key.is_some() && excess_hops == 0 {
                 weight = weight.max(EXPLORE_UNMEASURED_CITY_SAME_TIER_FLOOR);
             }
@@ -164,6 +189,77 @@ impl EntryState {
         }
 
         prior_weight.max(EXPLORE_MIN_WEIGHT)
+    }
+
+    /// Returns the age since the last measurement or stale re-probe when this
+    /// non-primary entry is due for a single bounded freshness re-probe.
+    ///
+    /// - Geographically strictly closer entries (`self_hops < best_hops`, e.g.
+    ///   a local entry that temporarily lost primary during a transient blip)
+    ///   re-probe after [`STALE_REPROBE_CLOSER_INTERVAL`].
+    /// - Same-tier entries (`self_hops == best_hops`) re-probe after
+    ///   [`STALE_REPROBE_SAME_TIER_INTERVAL`].
+    /// - 1-hop neighbors (`self_hops == best_hops + 1`) only re-probe after
+    ///   [`STALE_REPROBE_SAME_TIER_INTERVAL`] if their EWMA is anomalously
+    ///   elevated (`> 2x best_score`, e.g. SYN-retransmit poisoning).
+    /// - Farther cross-continent entries (`self_hops > best_hops + 1`) never
+    ///   trigger stale re-probes.
+    pub fn stale_reprobe_age_at(
+        &self,
+        exit_country: &str,
+        exit_city: &str,
+        best_score: Duration,
+        best_hops: u32,
+        now: Instant,
+    ) -> Option<Duration> {
+        let stat = self.active_latency_stat(exit_country, exit_city)?;
+        let self_hops = georoute::cost(&self.spec.country, exit_country);
+        let interval = if self_hops < best_hops {
+            STALE_REPROBE_CLOSER_INTERVAL
+        } else if self_hops == best_hops
+            || (self_hops == best_hops + 1
+                && stat.ewma > best_score.mul_f64(UPWARD_SPIKE_MULTIPLIER))
+        {
+            STALE_REPROBE_SAME_TIER_INTERVAL
+        } else {
+            return None;
+        };
+
+        let last_touch = stat
+            .reprobed_at
+            .map_or(stat.updated_at, |reprobed| reprobed.max(stat.updated_at));
+        let age = now.saturating_duration_since(last_touch);
+        (age >= interval).then_some(age)
+    }
+
+    /// Records that a bounded stale re-probe was just dispatched for
+    /// `(exit_country, exit_city)` so concurrent requests do not stampede.
+    pub fn mark_stale_reprobed_at(&mut self, exit_country: &str, exit_city: &str, now: Instant) {
+        if let Some(city) = normalize_key(exit_city)
+            && let Some(stat) = self.city_latency.get_mut(city.as_ref())
+        {
+            stat.reprobed_at = Some(now);
+            return;
+        }
+        if let Some(cc) = normalize_key(exit_country)
+            && let Some(stat) = self.latency.get_mut(cc.as_ref())
+        {
+            stat.reprobed_at = Some(now);
+        }
+    }
+
+    fn active_latency_stat(&self, exit_country: &str, exit_city: &str) -> Option<&LatencyStat> {
+        if let Some(city) = normalize_key(exit_city)
+            && let Some(stat) = self.city_latency.get(city.as_ref())
+        {
+            return Some(stat);
+        }
+        if let Some(cc) = normalize_key(exit_country)
+            && let Some(stat) = self.latency.get(cc.as_ref())
+        {
+            return Some(stat);
+        }
+        None
     }
 
     pub fn health(&self, now: Instant) -> EntryHealth {
@@ -182,36 +278,39 @@ impl EntryState {
     }
 
     pub fn record_latency_for(&mut self, exit_country: &str, exit_city: &str, observed: Duration) {
+        self.record_latency_for_at(exit_country, exit_city, observed, Instant::now());
+    }
+
+    pub(crate) fn record_latency_for_at(
+        &mut self,
+        exit_country: &str,
+        exit_city: &str,
+        observed: Duration,
+        now: Instant,
+    ) {
         self.failures = 0;
         self.last_error.clear();
         if observed.is_zero() {
             return;
         }
         if let Some(cc) = normalize_key(exit_country) {
-            update_ewma(&mut self.latency, &mut self.samples, cc.as_ref(), observed);
+            update_ewma(&mut self.latency, cc.as_ref(), observed, now);
         }
         if let Some(city) = normalize_key(exit_city) {
-            update_ewma(
-                &mut self.city_latency,
-                &mut self.city_samples,
-                city.as_ref(),
-                observed,
-            );
+            update_ewma(&mut self.city_latency, city.as_ref(), observed, now);
         }
     }
 
     pub fn to_info(&self) -> EntryInfo {
         let mut latency_ms = BTreeMap::new();
         let mut latency_samples = BTreeMap::new();
-        for (cc, dur) in &self.latency {
-            latency_ms.insert(cc.clone(), dur.as_millis() as i64);
-            if let Some(&cnt) = self.samples.get(cc) {
-                latency_samples.insert(cc.clone(), cnt);
-            }
+        for (cc, stat) in &self.latency {
+            latency_ms.insert(cc.clone(), stat.ewma.as_millis() as i64);
+            latency_samples.insert(cc.clone(), stat.samples);
         }
         let mut city_latency_ms = BTreeMap::new();
-        for (city, dur) in &self.city_latency {
-            city_latency_ms.insert(city.clone(), dur.as_millis() as i64);
+        for (city, stat) in &self.city_latency {
+            city_latency_ms.insert(city.clone(), stat.ewma.as_millis() as i64);
         }
         EntryInfo {
             id: self.spec.id.clone(),
@@ -260,35 +359,55 @@ fn normalize_key(raw: &str) -> Option<Cow<'_, str>> {
 }
 
 fn update_ewma(
-    latency: &mut BTreeMap<String, Duration>,
-    samples: &mut BTreeMap<String, usize>,
+    latency: &mut BTreeMap<String, LatencyStat>,
     key: &str,
     observed: Duration,
+    now: Instant,
 ) {
     let capped_observed = observed.min(MAX_LATENCY_SAMPLE);
-    let next = match latency.get(key) {
-        Some(&prev) => {
-            // Winsorize single-sample upward outliers (e.g., transient UDP
-            // loss triggering a 1-3s TCP SYN retransmit) with conservative
-            // EWMA_ALPHA=0.2 so one spike cannot flip the primary entry.
-            // Downward improvements cannot be spuriously faster than physical
-            // RTT, so apply unclamped EWMA_ALPHA_DOWN=0.4 for rapid recovery.
-            let (sample, alpha) = if capped_observed < prev {
-                (capped_observed, EWMA_ALPHA_DOWN)
-            } else {
-                let upward_cap = prev
-                    .mul_f64(UPWARD_SPIKE_MULTIPLIER)
-                    .max(prev + MIN_UPWARD_SPIKE_HEADROOM)
-                    .min(MAX_LATENCY_SAMPLE);
-                (capped_observed.min(upward_cap), EWMA_ALPHA)
-            };
-            let blended = alpha * sample.as_secs_f64() + (1.0 - alpha) * prev.as_secs_f64();
-            Duration::from_secs_f64(blended)
-        }
-        None => capped_observed,
-    };
-    latency.insert(key.to_string(), next);
-    *samples.entry(key.to_string()).or_default() += 1;
+    if let Some(stat) = latency.get_mut(key) {
+        let prev = stat.ewma;
+        // Winsorize single-sample upward outliers (e.g., transient UDP
+        // loss triggering a 1-3s TCP SYN retransmit) with conservative
+        // EWMA_ALPHA=0.2 so one spike cannot flip the primary entry.
+        // Conversely, physical TCP SYN-ACK RTT cannot be spuriously faster
+        // than the real network path: when `prev` is grossly above a fresh
+        // downward observation (e.g. a prior 2s SYN retransmit or cleared
+        // burst), clamp the stale baseline down to the same 2x/+100ms envelope
+        // before blending with EWMA_ALPHA_DOWN=0.4 so a single clean probe
+        // escapes retransmit exile instead of remaining trapped at >1s.
+        let (sample, baseline, alpha) = if capped_observed < prev {
+            let downward_prev_cap = capped_observed
+                .mul_f64(UPWARD_SPIKE_MULTIPLIER)
+                .max(capped_observed + MIN_UPWARD_SPIKE_HEADROOM);
+            (
+                capped_observed,
+                prev.min(downward_prev_cap),
+                EWMA_ALPHA_DOWN,
+            )
+        } else {
+            let upward_cap = prev
+                .mul_f64(UPWARD_SPIKE_MULTIPLIER)
+                .max(prev + MIN_UPWARD_SPIKE_HEADROOM)
+                .min(MAX_LATENCY_SAMPLE);
+            (capped_observed.min(upward_cap), prev, EWMA_ALPHA)
+        };
+        let blended = alpha * sample.as_secs_f64() + (1.0 - alpha) * baseline.as_secs_f64();
+        stat.ewma = Duration::from_secs_f64(blended);
+        stat.samples += 1;
+        stat.updated_at = now;
+        stat.reprobed_at = None;
+    } else {
+        latency.insert(
+            key.to_string(),
+            LatencyStat {
+                ewma: capped_observed,
+                samples: 1,
+                updated_at: now,
+                reprobed_at: None,
+            },
+        );
+    }
 }
 
 /// Public snapshot of one entry tunnel exposed at `GET /v1/entries`.
@@ -584,5 +703,170 @@ mod tests {
         assert_eq!(info.city_latency_ms.get("us-sjc"), Some(&130));
         assert_eq!(info.city_latency_ms.get("us-nyc"), Some(&215));
         assert!(info.latency_ms.contains_key("us"));
+    }
+
+    #[test]
+    fn downward_cap_escapes_syn_retransmit_poisoning_and_reclaims_home_city() {
+        // Reproduces live sg-sin -> hk-hkg poisoning: sample 1 hits a 2000ms
+        // SYN retransmit, sample 2 proves real 100ms physical RTT.
+        let mut sg = EntryState::new(Slot {
+            id: "sg-sin-wg-101".into(),
+            country: "sg".into(),
+            city: "sg-sin".into(),
+            ..test_slot()
+        });
+        sg.record_latency_for("hk", "hk-hkg", Duration::from_millis(2000));
+        sg.record_latency_for("hk", "hk-hkg", Duration::from_millis(100));
+        let after_second = sg.score_for("hk", "hk-hkg");
+        assert!(
+            after_second <= Duration::from_millis(165),
+            "single clean 100ms sample must snap out of 2000ms retransmit poison, got {after_second:?}"
+        );
+        // Two more clean 100ms samples overtake jp-tyo's 125ms.
+        sg.record_latency_for("hk", "hk-hkg", Duration::from_millis(100));
+        sg.record_latency_for("hk", "hk-hkg", Duration::from_millis(100));
+        assert!(
+            sg.score_for("hk", "hk-hkg") < Duration::from_millis(125),
+            "expected sg-sin -> hk-hkg to overtake 125ms, got {:?}",
+            sg.score_for("hk", "hk-hkg")
+        );
+
+        // Reproduces live sg-sin -> sg-sin spike recovery: stale 226ms snaps
+        // below jp-tyo's 149ms on a single clean 69ms probe.
+        sg.record_latency_for("sg", "sg-sin", Duration::from_millis(226));
+        sg.record_latency_for("sg", "sg-sin", Duration::from_millis(69));
+        let recovered = sg.score_for("sg", "sg-sin");
+        assert!(
+            recovered < Duration::from_millis(149),
+            "single clean 69ms probe must reclaim home sg-sin below 149ms, got {recovered:?}"
+        );
+    }
+
+    #[test]
+    fn closer_entry_floor_and_stale_reprobe_tiers_prevent_starvation_without_far_detours() {
+        let t0 = Instant::now();
+        let mut sg = EntryState::new(Slot {
+            id: "sg-sin-wg-101".into(),
+            country: "sg".into(),
+            city: "sg-sin".into(),
+            ..test_slot()
+        });
+        // sg-sin transiently spiked to 226ms and lost sg-sin to jp-tyo (149ms, best_hops=1).
+        sg.record_latency_for_at("sg", "sg-sin", Duration::from_millis(226), t0);
+        sg.record_latency_for_at("sg", "sg-sin", Duration::from_millis(226), t0);
+
+        let jp_hops_to_sg = georoute::cost("jp", "sg"); // 1, while sg->sg is 0 (strictly closer)
+        let w_sg = sg.explore_weight("sg", "sg-sin", Duration::from_millis(149), jp_hops_to_sg);
+        assert!(
+            (w_sg - EXPLORE_CLOSER_ENTRY_FLOOR).abs() < 1e-9,
+            "strictly closer local entry must keep 0.50 floor over distant unmeasured entries, got {w_sg}"
+        );
+
+        // Not stale yet before STALE_REPROBE_CLOSER_INTERVAL (2m).
+        assert!(
+            sg.stale_reprobe_age_at(
+                "sg",
+                "sg-sin",
+                Duration::from_millis(149),
+                jp_hops_to_sg,
+                t0 + Duration::from_secs(60),
+            )
+            .is_none()
+        );
+        // Due at 2m; once marked reprobed, suppressed until another 2m elapses.
+        let t_due = t0 + STALE_REPROBE_CLOSER_INTERVAL;
+        assert_eq!(
+            sg.stale_reprobe_age_at(
+                "sg",
+                "sg-sin",
+                Duration::from_millis(149),
+                jp_hops_to_sg,
+                t_due
+            ),
+            Some(STALE_REPROBE_CLOSER_INTERVAL)
+        );
+        sg.mark_stale_reprobed_at("sg", "sg-sin", t_due);
+        assert!(
+            sg.stale_reprobe_age_at(
+                "sg",
+                "sg-sin",
+                Duration::from_millis(149),
+                jp_hops_to_sg,
+                t_due + Duration::from_secs(60),
+            )
+            .is_none()
+        );
+
+        // Same-tier entry (sg-sin -> au-syd, hops=2 vs jp->au hops=2) becomes stale at 5m.
+        let au_hops = georoute::cost("jp", "au");
+        sg.record_latency_for_at("au", "au-syd", Duration::from_millis(251), t0);
+        assert!(
+            sg.stale_reprobe_age_at(
+                "au",
+                "au-syd",
+                Duration::from_millis(190),
+                au_hops,
+                t0 + STALE_REPROBE_CLOSER_INTERVAL,
+            )
+            .is_none()
+        );
+        assert!(
+            sg.stale_reprobe_age_at(
+                "au",
+                "au-syd",
+                Duration::from_millis(190),
+                au_hops,
+                t0 + STALE_REPROBE_SAME_TIER_INTERVAL,
+            )
+            .is_some()
+        );
+
+        // 1-hop neighbor (sg-sin -> hk-hkg, hops=1 vs jp->hk hops=0):
+        // normal 180ms (< 2x 125ms) does NOT trigger stale re-probe;
+        // anomalously degraded 400ms (> 2x 125ms) DOES trigger at 5m.
+        let hk_hops = georoute::cost("jp", "hk");
+        sg.record_latency_for_at("hk", "hk-hkg", Duration::from_millis(180), t0);
+        assert!(
+            sg.stale_reprobe_age_at(
+                "hk",
+                "hk-hkg",
+                Duration::from_millis(125),
+                hk_hops,
+                t0 + STALE_REPROBE_SAME_TIER_INTERVAL,
+            )
+            .is_none()
+        );
+        let mut sg_poisoned = EntryState::new(Slot {
+            id: "sg-sin-wg-101".into(),
+            country: "sg".into(),
+            city: "sg-sin".into(),
+            ..test_slot()
+        });
+        sg_poisoned.record_latency_for_at("hk", "hk-hkg", Duration::from_millis(400), t0);
+        assert!(
+            sg_poisoned
+                .stale_reprobe_age_at(
+                    "hk",
+                    "hk-hkg",
+                    Duration::from_millis(125),
+                    hk_hops,
+                    t0 + STALE_REPROBE_SAME_TIER_INTERVAL,
+                )
+                .is_some()
+        );
+
+        // Far cross-continent entry (de-fra -> au-syd, excess_hops=4) NEVER triggers stale re-probe.
+        let mut de = EntryState::new(test_slot());
+        de.record_latency_for_at("au", "au-syd", Duration::from_millis(700), t0);
+        assert!(
+            de.stale_reprobe_age_at(
+                "au",
+                "au-syd",
+                Duration::from_millis(190),
+                au_hops,
+                t0 + Duration::from_secs(3600),
+            )
+            .is_none()
+        );
     }
 }

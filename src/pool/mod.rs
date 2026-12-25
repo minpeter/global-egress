@@ -1575,7 +1575,25 @@ impl Pool {
         avoid_entries: &HashSet<String>,
         allow_explore: bool,
     ) -> Vec<String> {
-        let now = Instant::now();
+        self.ordered_entry_ids_locked_at(
+            st,
+            exit_country,
+            exit_city,
+            avoid_entries,
+            allow_explore,
+            Instant::now(),
+        )
+    }
+
+    fn ordered_entry_ids_locked_at(
+        &self,
+        st: &mut PoolState,
+        exit_country: &str,
+        exit_city: &str,
+        avoid_entries: &HashSet<String>,
+        allow_explore: bool,
+        now: Instant,
+    ) -> Vec<String> {
         let mut candidates: Vec<(usize, Duration)> = st
             .entries
             .iter()
@@ -1606,35 +1624,61 @@ impl Pool {
                 .collect();
         }
         candidates.sort_by_key(|&(_, score)| score);
-        if allow_explore
-            && candidates.len() > 1
-            && self.inner.opts.entry_explore_rate > 0.0
-            && st.rng.random_range(0.0..1.0) < self.inner.opts.entry_explore_rate
-        {
+        if allow_explore && candidates.len() > 1 && self.inner.opts.entry_explore_rate > 0.0 {
             let (best_idx, best_score) = candidates[0];
             let best_hops = crate::georoute::cost(&st.entries[best_idx].spec.country, exit_country);
-            let weights: Vec<f64> = candidates[1..]
+
+            // Dispatch a single bounded stale re-probe when a geographically
+            // closer/same-tier (or anomalously degraded 1-hop) entry has gone
+            // stale so cleared transient spikes do not starve local entries.
+            let stale_choice = candidates[1..]
                 .iter()
-                .map(|&(idx, _)| {
-                    st.entries[idx].explore_weight(exit_country, exit_city, best_score, best_hops)
+                .enumerate()
+                .filter_map(|(offset, &(idx, _))| {
+                    let age = st.entries[idx].stale_reprobe_age_at(
+                        exit_country,
+                        exit_city,
+                        best_score,
+                        best_hops,
+                        now,
+                    )?;
+                    let hops = crate::georoute::cost(&st.entries[idx].spec.country, exit_country);
+                    Some((offset + 1, idx, hops, age))
                 })
-                .collect();
-            let total_weight: f64 = weights.iter().sum();
-            let swap_idx = if total_weight > 0.0 && total_weight.is_finite() {
-                let mut draw = st.rng.random_range(0.0..total_weight);
-                let mut chosen = candidates.len() - 1;
-                for (offset, &w) in weights.iter().enumerate() {
-                    if draw < w {
-                        chosen = offset + 1;
-                        break;
+                .min_by(|a, b| a.2.cmp(&b.2).then_with(|| b.3.cmp(&a.3)));
+
+            if let Some((swap_pos, stale_idx, _, _)) = stale_choice {
+                st.entries[stale_idx].mark_stale_reprobed_at(exit_country, exit_city, now);
+                candidates.swap(0, swap_pos);
+            } else if st.rng.random_range(0.0..1.0) < self.inner.opts.entry_explore_rate {
+                let weights: Vec<f64> = candidates[1..]
+                    .iter()
+                    .map(|&(idx, _)| {
+                        st.entries[idx].explore_weight(
+                            exit_country,
+                            exit_city,
+                            best_score,
+                            best_hops,
+                        )
+                    })
+                    .collect();
+                let total_weight: f64 = weights.iter().sum();
+                let swap_idx = if total_weight > 0.0 && total_weight.is_finite() {
+                    let mut draw = st.rng.random_range(0.0..total_weight);
+                    let mut chosen = candidates.len() - 1;
+                    for (offset, &w) in weights.iter().enumerate() {
+                        if draw < w {
+                            chosen = offset + 1;
+                            break;
+                        }
+                        draw -= w;
                     }
-                    draw -= w;
-                }
-                chosen
-            } else {
-                st.rng.random_range(1..candidates.len())
-            };
-            candidates.swap(0, swap_idx);
+                    chosen
+                } else {
+                    st.rng.random_range(1..candidates.len())
+                };
+                candidates.swap(0, swap_idx);
+            }
         }
         candidates
             .into_iter()
@@ -5819,5 +5863,66 @@ mod tests {
             slot.failures, 0,
             "successful dial must clear failure streak"
         );
+    }
+
+    #[test]
+    fn ordered_entry_ids_dispatches_single_bounded_stale_reprobe_without_stampede() {
+        let mut opts = test_opts();
+        // Tiny non-zero explore rate ensures probabilistic draws do not trigger
+        // in 10 samples while stale re-probe logic stays active.
+        opts.entry_explore_rate = 1e-9;
+        opts.rng_seed = Some(7);
+        let pool = Pool::new_with_specs(
+            specs_from_exits(vec![ExitSpec {
+                id: "sg-sin-001".into(),
+                country: "sg".into(),
+                city: "sg-sin".into(),
+                provider: "mullvad".into(),
+                socks_addr: "10.124.1.244:1080".into(),
+            }]),
+            vec![
+                dummy_entry("jp-tyo-wg-101", "jp"),
+                dummy_entry("sg-sin-wg-101", "sg"),
+                dummy_entry("de-fra-wg-201", "de"),
+            ],
+            opts,
+        )
+        .unwrap();
+
+        let empty_avoid = HashSet::new();
+        let t0 = Instant::now();
+        let t_due = t0 + crate::pool::entry::STALE_REPROBE_CLOSER_INTERVAL + Duration::from_secs(5);
+
+        {
+            let mut st = pool.inner.state.lock().unwrap();
+            st.entries[0].record_latency_for_at("sg", "sg-sin", Duration::from_millis(149), t_due);
+            st.entries[1].record_latency_for_at("sg", "sg-sin", Duration::from_millis(226), t0);
+            st.entries[2].record_latency_for_at("sg", "sg-sin", Duration::from_millis(382), t0);
+
+            // First call dispatches exactly one bounded re-probe to stale local sg-sin.
+            let first = pool.ordered_entry_ids_locked_at(
+                &mut st,
+                "sg",
+                "sg-sin",
+                &empty_avoid,
+                true,
+                t_due,
+            );
+            assert_eq!(first[0], "sg-sin-wg-101");
+
+            // Subsequent concurrent calls before the re-probe finishes must stay on
+            // primary jp-tyo (zero stampede, and far de-fra never triggers).
+            for _ in 0..8 {
+                let next = pool.ordered_entry_ids_locked_at(
+                    &mut st,
+                    "sg",
+                    "sg-sin",
+                    &empty_avoid,
+                    true,
+                    t_due,
+                );
+                assert_eq!(next[0], "jp-tyo-wg-101");
+            }
+        }
     }
 }
