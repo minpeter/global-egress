@@ -14,6 +14,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 pub(crate) const EWMA_ALPHA: f64 = 0.2;
+/// Faster EWMA smoothing factor for downward (improving) latency samples:
+/// physical TCP SYN-ACK RTT cannot be spuriously shorter than the real path,
+/// so faster observations prove real recovery and should restore a cooled-off
+/// runner-up within ~2 probes rather than starving behind a slower primary.
+pub(crate) const EWMA_ALPHA_DOWN: f64 = 0.4;
 pub(crate) const ENTRY_FAILURE_THRESHOLD: usize = 3;
 pub(crate) const PRIOR_LATENCY_PER_HOP: Duration = Duration::from_millis(250);
 /// Hard cap on any single entry->exit TCP connect sample so a TCP SYN
@@ -25,6 +30,17 @@ const UPWARD_SPIKE_MULTIPLIER: f64 = 2.0;
 /// Minimum absolute upward headroom above the existing EWMA so low-latency
 /// same-region paths still converge promptly during real degradation.
 const MIN_UPWARD_SPIKE_HEADROOM: Duration = Duration::from_millis(100);
+/// Inverse-ratio exponent used to weight non-primary entries during exploration:
+/// concentrates probes on close runner-ups while sharply suppressing confirmed
+/// cross-continent detours.
+const EXPLORE_WEIGHT_POWER: i32 = 4;
+/// Non-zero floor so even severely dominated entries retain a tiny residual
+/// probe probability in case of major long-term backbone reroutes.
+const EXPLORE_MIN_WEIGHT: f64 = 0.002;
+/// Single-sample outliers (e.g. a 1-2s first-probe SYN retransmit) keep a
+/// modest re-verification weight until a second sample confirms real latency.
+const EXPLORE_UNCONFIRMED_SPIKE_MIN_WEIGHT: f64 = 0.10;
+const EXPLORE_UNCONFIRMED_SPIKE_THRESHOLD: Duration = Duration::from_secs(1);
 
 /// Mutable state of one long-lived shared WireGuard entry tunnel.
 pub(crate) struct EntryState {
@@ -90,6 +106,46 @@ impl EntryState {
         }
         let hops = georoute::cost(&self.spec.country, exit_country);
         PRIOR_LATENCY_PER_HOP * (hops + 1)
+    }
+
+    /// Relative exploration weight for selecting this non-primary entry during
+    /// an exploration draw against `best_score`.
+    ///
+    /// - Unmeasured (prior-only) entries receive weight `1.0` so cold discovery
+    ///   measures every entry at least once without waiting indefinitely.
+    /// - Measured entries decay as `(best_score / score)^4`, concentrating the
+    ///   exploration budget on competitive runner-ups (so recovering entries
+    ///   reclaim primary quickly) while avoiding wasteful cross-continent
+    ///   detours through confirmed 3x-8x slower entries.
+    /// - A single `>= 1s` sample keeps a modest re-verification floor until a
+    ///   second sample distinguishes a one-off SYN retransmit from a truly slow
+    ///   path.
+    pub fn explore_weight(&self, exit_country: &str, exit_city: &str, best_score: Duration) -> f64 {
+        let measured = if let Some(city) = normalize_key(exit_city)
+            && let Some(&dur) = self.city_latency.get(city.as_ref())
+        {
+            let cnt = self.city_samples.get(city.as_ref()).copied().unwrap_or(0);
+            Some((dur, cnt))
+        } else if let Some(cc) = normalize_key(exit_country)
+            && let Some(&dur) = self.latency.get(cc.as_ref())
+        {
+            let cnt = self.samples.get(cc.as_ref()).copied().unwrap_or(0);
+            Some((dur, cnt))
+        } else {
+            None
+        };
+
+        let Some((score, sample_count)) = measured else {
+            return 1.0;
+        };
+
+        let best_secs = best_score.as_secs_f64().max(1e-6);
+        let ratio = (score.as_secs_f64() / best_secs).max(1.0);
+        let mut weight = (1.0 / ratio).powi(EXPLORE_WEIGHT_POWER);
+        if sample_count <= 1 && score >= EXPLORE_UNCONFIRMED_SPIKE_THRESHOLD {
+            weight = weight.max(EXPLORE_UNCONFIRMED_SPIKE_MIN_WEIGHT);
+        }
+        weight.max(EXPLORE_MIN_WEIGHT)
     }
 
     pub fn health(&self, now: Instant) -> EntryHealth {
@@ -180,18 +236,20 @@ fn update_ewma(
     let next = match latency.get(key) {
         Some(&prev) => {
             // Winsorize single-sample upward outliers (e.g., transient UDP
-            // loss triggering a 1-3s TCP SYN retransmit) so one spike
-            // cannot flip the primary entry behind a runner-up and starve
-            // its recovery under low exploration rates. Sustained real
-            // degradation still escalates within ~2 consecutive samples,
-            // and downward improvements apply unclamped.
-            let upward_cap = prev
-                .mul_f64(UPWARD_SPIKE_MULTIPLIER)
-                .max(prev + MIN_UPWARD_SPIKE_HEADROOM)
-                .min(MAX_LATENCY_SAMPLE);
-            let sample = capped_observed.min(upward_cap);
-            let blended =
-                EWMA_ALPHA * sample.as_secs_f64() + (1.0 - EWMA_ALPHA) * prev.as_secs_f64();
+            // loss triggering a 1-3s TCP SYN retransmit) with conservative
+            // EWMA_ALPHA=0.2 so one spike cannot flip the primary entry.
+            // Downward improvements cannot be spuriously faster than physical
+            // RTT, so apply unclamped EWMA_ALPHA_DOWN=0.4 for rapid recovery.
+            let (sample, alpha) = if capped_observed < prev {
+                (capped_observed, EWMA_ALPHA_DOWN)
+            } else {
+                let upward_cap = prev
+                    .mul_f64(UPWARD_SPIKE_MULTIPLIER)
+                    .max(prev + MIN_UPWARD_SPIKE_HEADROOM)
+                    .min(MAX_LATENCY_SAMPLE);
+                (capped_observed.min(upward_cap), EWMA_ALPHA)
+            };
+            let blended = alpha * sample.as_secs_f64() + (1.0 - alpha) * prev.as_secs_f64();
             Duration::from_secs_f64(blended)
         }
         None => capped_observed,
@@ -301,16 +359,76 @@ mod tests {
             entry.score("us")
         );
 
-        // Downward recovery is unclamped so faster paths recover immediately.
+        // Downward recovery is unclamped and uses EWMA_ALPHA_DOWN so faster paths recover promptly.
         let before_recovery = entry.score("us");
         entry.record_latency("us", Duration::from_millis(120));
         let after_recovery = entry.score("us");
         let expected = Duration::from_secs_f64(
-            EWMA_ALPHA * 0.12 + (1.0 - EWMA_ALPHA) * before_recovery.as_secs_f64(),
+            EWMA_ALPHA_DOWN * 0.12 + (1.0 - EWMA_ALPHA_DOWN) * before_recovery.as_secs_f64(),
         );
         assert!(
             after_recovery.abs_diff(expected) <= Duration::from_millis(1),
-            "expected unclamped downward recovery (~{expected:?}), got {after_recovery:?}"
+            "expected accelerated downward recovery (~{expected:?}), got {after_recovery:?}"
+        );
+    }
+
+    #[test]
+    fn downward_ewma_recovers_runner_up_within_two_samples() {
+        let mut sg = EntryState::new(Slot {
+            id: "sg-sin-wg-101".into(),
+            country: "sg".into(),
+            city: "sg-sin".into(),
+            ..test_slot()
+        });
+        // Simulates sg-sin transiently degraded to 251ms for au-syd (behind jp-tyo at 201ms),
+        // then recovering to its true 160ms path.
+        sg.record_latency_for("au", "au-syd", Duration::from_millis(251));
+        sg.record_latency_for("au", "au-syd", Duration::from_millis(160));
+        sg.record_latency_for("au", "au-syd", Duration::from_millis(160));
+        assert!(
+            sg.score_for("au", "au-syd") < Duration::from_millis(201),
+            "expected sg-sin to overtake 201ms primary within 2 recovery samples, got {:?}",
+            sg.score_for("au", "au-syd")
+        );
+    }
+
+    #[test]
+    fn explore_weight_prioritizes_unmeasured_and_close_runner_ups_over_far_entries() {
+        let best = Duration::from_millis(201);
+
+        let unmeasured = EntryState::new(test_slot());
+        assert_eq!(unmeasured.explore_weight("au", "au-syd", best), 1.0);
+
+        let mut close_runner_up = EntryState::new(test_slot());
+        close_runner_up.record_latency_for("au", "au-syd", Duration::from_millis(251));
+        close_runner_up.record_latency_for("au", "au-syd", Duration::from_millis(251));
+        let w_close = close_runner_up.explore_weight("au", "au-syd", best);
+        assert!((0.35..0.5).contains(&w_close), "got {w_close}");
+
+        let mut far_entry = EntryState::new(test_slot());
+        far_entry.record_latency_for("au", "au-syd", Duration::from_millis(710));
+        far_entry.record_latency_for("au", "au-syd", Duration::from_millis(710));
+        let w_far = far_entry.explore_weight("au", "au-syd", best);
+        assert!((EXPLORE_MIN_WEIGHT..0.01).contains(&w_far), "got {w_far}");
+        assert!(
+            w_close > w_far * 40.0,
+            "close runner-up should dominate far entry ({w_close} vs {w_far})"
+        );
+
+        // Single-sample 2s SYN-retransmit outlier retains a re-verification floor
+        // until a second sample confirms the path is genuinely slow.
+        let mut spike_once = EntryState::new(test_slot());
+        spike_once.record_latency_for("us", "us-chi", Duration::from_millis(2000));
+        let w_once = spike_once.explore_weight("us", "us-chi", Duration::from_millis(210));
+        assert!(
+            (w_once - EXPLORE_UNCONFIRMED_SPIKE_MIN_WEIGHT).abs() < 1e-9,
+            "single 2s outlier should keep re-verification weight, got {w_once}"
+        );
+        spike_once.record_latency_for("us", "us-chi", Duration::from_millis(2000));
+        let w_confirmed = spike_once.explore_weight("us", "us-chi", Duration::from_millis(210));
+        assert!(
+            (w_confirmed - EXPLORE_MIN_WEIGHT).abs() < 1e-9,
+            "confirmed 2s path should drop to floor, got {w_confirmed}"
         );
     }
 

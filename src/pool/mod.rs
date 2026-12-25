@@ -1600,7 +1600,28 @@ impl Pool {
             && self.inner.opts.entry_explore_rate > 0.0
             && st.rng.random_range(0.0..1.0) < self.inner.opts.entry_explore_rate
         {
-            let swap_idx = st.rng.random_range(1..candidates.len());
+            let best_score = candidates[0].1;
+            let weights: Vec<f64> = candidates[1..]
+                .iter()
+                .map(|&(idx, _)| {
+                    st.entries[idx].explore_weight(exit_country, exit_city, best_score)
+                })
+                .collect();
+            let total_weight: f64 = weights.iter().sum();
+            let swap_idx = if total_weight > 0.0 && total_weight.is_finite() {
+                let mut draw = st.rng.random_range(0.0..total_weight);
+                let mut chosen = candidates.len() - 1;
+                for (offset, &w) in weights.iter().enumerate() {
+                    if draw < w {
+                        chosen = offset + 1;
+                        break;
+                    }
+                    draw -= w;
+                }
+                chosen
+            } else {
+                st.rng.random_range(1..candidates.len())
+            };
             candidates.swap(0, swap_idx);
         }
         candidates
@@ -5478,5 +5499,78 @@ mod tests {
             .unwrap();
         assert_eq!(nyc_lease.entry_id, "us-sjc-wg-003");
         nyc_lease.release();
+    }
+
+    #[test]
+    fn relay_socks_exploration_focuses_on_competitive_runner_up_and_unmeasured_entries() {
+        let mut opts = test_opts();
+        opts.entry_explore_rate = 1.0;
+        opts.rng_seed = Some(42);
+        let specs = specs_from_exits(vec![ExitSpec {
+            id: "au-syd-001".into(),
+            country: "au".into(),
+            city: "au-syd".into(),
+            provider: "mullvad".into(),
+            socks_addr: "10.64.0.1:1080".into(),
+        }]);
+        let pool = Pool::new_with_specs(
+            specs,
+            vec![
+                dummy_entry("jp-tyo-wg-101", "jp"),
+                dummy_entry("sg-sin-wg-101", "sg"),
+                dummy_entry("us-sjc-wg-003", "us"),
+                dummy_entry("de-fra-wg-201", "de"),
+            ],
+            opts,
+        )
+        .unwrap();
+
+        // Measure all four entries (2 samples each so none are unconfirmed outliers):
+        // jp-tyo=201ms (primary), sg-sin=251ms (close runner-up), us-sjc=597ms, de-fra=710ms.
+        for _ in 0..2 {
+            pool.record_entry_latency("jp-tyo-wg-101", "au", "au-syd", Duration::from_millis(201));
+            pool.record_entry_latency("sg-sin-wg-101", "au", "au-syd", Duration::from_millis(251));
+            pool.record_entry_latency("us-sjc-wg-003", "au", "au-syd", Duration::from_millis(597));
+            pool.record_entry_latency("de-fra-wg-201", "au", "au-syd", Duration::from_millis(710));
+        }
+
+        let avoid = HashSet::new();
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        {
+            let mut st = pool.inner.state.lock().unwrap();
+            for _ in 0..1000 {
+                let ids = pool.ordered_entry_ids_locked(&mut st, "au", "au-syd", &avoid, true);
+                *counts.entry(ids[0].clone()).or_default() += 1;
+            }
+        }
+        let sg_cnt = counts.get("sg-sin-wg-101").copied().unwrap_or(0);
+        let us_cnt = counts.get("us-sjc-wg-003").copied().unwrap_or(0);
+        let de_cnt = counts.get("de-fra-wg-201").copied().unwrap_or(0);
+        assert!(
+            sg_cnt > 900,
+            "close runner-up sg-sin should capture >90% of exploration draws, got {counts:?}"
+        );
+        assert!(
+            us_cnt + de_cnt < 100,
+            "far cross-continent entries should stay <10% of exploration draws, got {counts:?}"
+        );
+
+        // Now test an unmeasured country ("nz") where only jp-tyo is measured:
+        // unmeasured entries receive equal discovery weight (1.0) so all get discovered.
+        pool.record_entry_latency("jp-tyo-wg-101", "nz", "nz-akl", Duration::from_millis(238));
+        let mut nz_counts: HashMap<String, usize> = HashMap::new();
+        {
+            let mut st = pool.inner.state.lock().unwrap();
+            for _ in 0..300 {
+                let ids = pool.ordered_entry_ids_locked(&mut st, "nz", "nz-akl", &avoid, true);
+                *nz_counts.entry(ids[0].clone()).or_default() += 1;
+            }
+        }
+        for id in ["sg-sin-wg-101", "us-sjc-wg-003", "de-fra-wg-201"] {
+            assert!(
+                nz_counts.get(id).copied().unwrap_or(0) > 60,
+                "unmeasured entry {id} should be actively discovered, got {nz_counts:?}"
+            );
+        }
     }
 }
