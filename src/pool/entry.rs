@@ -158,11 +158,14 @@ impl EntryState {
     ///   `min_hops` (`1 / (1 + excess_hops)^2`), so geographically closest
     ///   candidates are discovered first without hammering cross-continent
     ///   entries on every cold city/country.
-    /// - City-measured entries decay as `(best_score / score)^4`, concentrating
-    ///   the exploration budget on competitive runner-ups while suppressing
-    ///   confirmed slow detours. A single unconfirmed sample (`<= 1`) retains a
-    ///   modest re-verification floor (`0.15`, capped by geographic prior) until
-    ///   a second sample confirms the latency.
+    /// - Measured entries decay as `prior_weight * (best_score / score)^4`,
+    ///   concentrating the exploration budget on same-tier (`prior_weight == 1`)
+    ///   and competitive runner-ups while guaranteeing that a confirmed slower
+    ///   cross-continent entry never inflates above its unmeasured geographic
+    ///   prior weight (e.g. `sg-sin` on `de-fra` at 270ms vs 233ms staying
+    ///   below `0.04` instead of inflating to `0.55`). A single unconfirmed
+    ///   sample (`<= 1`) retains a modest re-verification floor (`0.15`, capped
+    ///   by geographic prior) until a second sample confirms the latency.
     /// - A non-primary entry in the closest geographic tier (`self_hops ==
     ///   min_hops`) that is strictly closer than the current primary
     ///   (`self_hops < best_hops`, e.g. `sg-sin` for `sg` when `jp-tyo`
@@ -368,7 +371,7 @@ fn measured_explore_weight(
 ) -> f64 {
     let best_secs = best_score.as_secs_f64().max(1e-6);
     let ratio = (score.as_secs_f64() / best_secs).max(1.0);
-    let mut weight = (1.0 / ratio).powi(EXPLORE_WEIGHT_POWER);
+    let mut weight = prior_weight * (1.0 / ratio).powi(EXPLORE_WEIGHT_POWER);
     if sample_count <= 1 {
         weight = weight.max(EXPLORE_UNCONFIRMED_MIN_WEIGHT.min(prior_weight));
     }
@@ -701,6 +704,52 @@ mod tests {
             w_de_us_atl_under_jp < 0.15,
             "de-fra must not get 0.50 same-tier floor on unmeasured US cities when jp-tyo leads, got {w_de_us_atl_under_jp}"
         );
+        // Regression: confirmed slower distant entries must stay bounded by their
+        // geographic prior weight even on high-latency baselines (e.g. sg-sin -> de-fra
+        // at 270ms vs 233ms, or de-fra -> us-nyc at 314ms vs 216ms) instead of inflating
+        // above unmeasured prior_weight via pure (best/score)^4 ratio.
+        let de_min_hops = georoute::cost("de", "de"); // 0
+        let mut sg_de = EntryState::new(Slot {
+            id: "sg-sin-wg-101".into(),
+            country: "sg".into(),
+            city: "sg-sin".into(),
+            ..test_slot()
+        });
+        let sg_de_prior = 1.0 / ((1 + georoute::cost("sg", "de")) as f64).powi(2); // 0.04
+        sg_de.record_latency_for("de", "de-fra", Duration::from_millis(270));
+        sg_de.record_latency_for("de", "de-fra", Duration::from_millis(270));
+        let w_sg_de = sg_de.explore_weight(
+            "de",
+            "de-fra",
+            Duration::from_millis(233),
+            de_min_hops,
+            de_min_hops,
+        );
+        assert!(
+            w_sg_de < sg_de_prior,
+            "confirmed slower sg-sin -> de-fra must not inflate above prior {sg_de_prior}, got {w_sg_de}"
+        );
+        assert!(
+            w_sg_de < 0.03,
+            "confirmed slower sg-sin -> de-fra should stay strongly suppressed, got {w_sg_de}"
+        );
+
+        let mut de_us_nyc = EntryState::new(test_slot());
+        let de_us_prior = 1.0 / ((1 + georoute::cost("de", "us")) as f64).powi(2); // 0.0625
+        de_us_nyc.record_latency_for("us", "us-nyc", Duration::from_millis(314));
+        de_us_nyc.record_latency_for("us", "us-nyc", Duration::from_millis(314));
+        let w_de_us_nyc = de_us_nyc.explore_weight(
+            "us",
+            "us-nyc",
+            Duration::from_millis(216),
+            us_min_hops,
+            jp_us_hops,
+        );
+        assert!(
+            w_de_us_nyc < de_us_prior * 0.3,
+            "confirmed slower de-fra -> us-nyc should decay well below prior {de_us_prior}, got {w_de_us_nyc}"
+        );
+
         let mut us_fr = EntryState::new(Slot {
             id: "us-sjc-wg-003".into(),
             country: "us".into(),
@@ -719,8 +768,8 @@ mod tests {
             sg_fr_hops,
         );
         assert!(
-            w_us_fr_mrs < EXPLORE_CLOSER_ENTRY_FLOOR,
-            "us-sjc (hops=3) must not get local closer_floor on fr-mrs when sg-sin (hops=4) leads over de-fra (hops=0), got {w_us_fr_mrs}"
+            w_us_fr_mrs < 0.05,
+            "us-sjc (hops=3) must stay bounded by geographic prior on fr-mrs when sg-sin (hops=4) leads over de-fra (hops=0), got {w_us_fr_mrs}"
         );
     }
 
