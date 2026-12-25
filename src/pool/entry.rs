@@ -129,11 +129,33 @@ impl EntryState {
         PRIOR_LATENCY_PER_HOP * (hops + 1)
     }
 
+    /// Reports whether this entry already has a real latency measurement for the
+    /// destination (city-level when `exit_city` is non-empty, otherwise
+    /// country-level). Returns `true` when both country and city are empty so
+    /// unknown destinations keep normal exploration behavior.
+    pub fn has_measurement_for(&self, exit_country: &str, exit_city: &str) -> bool {
+        if let Some(city) = normalize_key(exit_city) {
+            return self.city_latency.contains_key(city.as_ref());
+        }
+        if let Some(cc) = normalize_key(exit_country) {
+            return self.latency.contains_key(cc.as_ref());
+        }
+        true
+    }
+
     /// Relative exploration weight for selecting this non-primary entry during
-    /// an exploration draw against `(best_score, best_hops)`.
+    /// an exploration draw against `(best_score, min_hops, best_hops)`, where
+    /// `min_hops` is the lowest geographic hop cost among all healthy candidate
+    /// entries and `best_hops` is the current primary entry's hop cost.
+    ///
+    /// Anchoring tier floors and excess-hop decay to `min_hops` rather than
+    /// `best_hops` ensures that when a non-local entry legitimately wins
+    /// primary (e.g. `jp-tyo` on `us-nyc` or `sg-sin` on `fr-mrs`), other
+    /// distant cross-continent entries (`de-fra` on `us`, `us-sjc` on `fr-mrs`)
+    /// are never falsely elevated into local/same-tier discovery floors.
     ///
     /// - Unmeasured (prior-only) entries decay by regional hop excess beyond
-    ///   the primary (`1 / (1 + excess_hops)^2`), so geographically adjacent
+    ///   `min_hops` (`1 / (1 + excess_hops)^2`), so geographically closest
     ///   candidates are discovered first without hammering cross-continent
     ///   entries on every cold city/country.
     /// - City-measured entries decay as `(best_score / score)^4`, concentrating
@@ -141,29 +163,31 @@ impl EntryState {
     ///   confirmed slow detours. A single unconfirmed sample (`<= 1`) retains a
     ///   modest re-verification floor (`0.15`, capped by geographic prior) until
     ///   a second sample confirms the latency.
-    /// - A non-primary entry that is geographically strictly closer than the
-    ///   current primary (`self_hops < best_hops`) keeps a `0.50` floor so
-    ///   distant unmeasured entries never outrank a transiently degraded local
-    ///   entry.
+    /// - A non-primary entry in the closest geographic tier (`self_hops ==
+    ///   min_hops`) that is strictly closer than the current primary
+    ///   (`self_hops < best_hops`, e.g. `sg-sin` for `sg` when `jp-tyo`
+    ///   temporarily took over) keeps a `0.50` floor so distant unmeasured
+    ///   entries never outrank a transiently degraded local entry.
     /// - When a specific `exit_city` is unmeasured and only country-level EWMA
-    ///   from other cities exists, geographically equal/closer entries
-    ///   (`excess_hops == 0`) keep a discovery floor (`0.50`) so one slow city
-    ///   (e.g. `au-per`) cannot starve another city in the same country (e.g.
-    ///   `au-mel` / `au-syd`), while distant regions (`excess_hops > 0`) stay
-    ///   gated by their confirmed country-level latency.
+    ///   from other cities exists, closest-tier entries (`excess_hops == 0`)
+    ///   keep a discovery floor (`0.50`) so one slow city (e.g. `au-per`)
+    ///   cannot starve another city in the same country (e.g. `au-mel` /
+    ///   `au-syd`), while distant regions (`excess_hops > 0`) stay gated by
+    ///   their confirmed country-level latency.
     pub fn explore_weight(
         &self,
         exit_country: &str,
         exit_city: &str,
         best_score: Duration,
+        min_hops: u32,
         best_hops: u32,
     ) -> f64 {
         let city_key = normalize_key(exit_city);
         let country_key = normalize_key(exit_country);
         let self_hops = georoute::cost(&self.spec.country, exit_country);
-        let excess_hops = self_hops.saturating_sub(best_hops);
+        let excess_hops = self_hops.saturating_sub(min_hops);
         let prior_weight = 1.0 / ((1 + excess_hops) as f64).powi(2);
-        let closer_floor = if self_hops < best_hops {
+        let closer_floor = if self_hops == min_hops && self_hops < best_hops {
             EXPLORE_CLOSER_ENTRY_FLOOR
         } else {
             0.0
@@ -194,30 +218,35 @@ impl EntryState {
     /// Returns the age since the last measurement or stale re-probe when this
     /// non-primary entry is due for a single bounded freshness re-probe.
     ///
-    /// - Geographically strictly closer entries (`self_hops < best_hops`, e.g.
-    ///   a local entry that temporarily lost primary during a transient blip)
-    ///   re-probe after [`STALE_REPROBE_CLOSER_INTERVAL`].
-    /// - Same-tier entries (`self_hops == best_hops`) re-probe after
-    ///   [`STALE_REPROBE_SAME_TIER_INTERVAL`].
-    /// - 1-hop neighbors (`self_hops == best_hops + 1`) only re-probe after
-    ///   [`STALE_REPROBE_SAME_TIER_INTERVAL`] if their EWMA is anomalously
-    ///   elevated (`> 2x best_score`, e.g. SYN-retransmit poisoning).
-    /// - Farther cross-continent entries (`self_hops > best_hops + 1`) never
+    /// Anchored to `min_hops` (closest available candidate tier) so a non-local
+    /// primary (e.g. `jp-tyo` on `us-nyc` or `sg-sin` on `fr-mrs`) never
+    /// triggers periodic re-probes on unrelated cross-continent entries:
+    /// - Closest-tier entries strictly closer than the current primary
+    ///   (`self_hops == min_hops && self_hops < best_hops`, e.g. a local entry
+    ///   that temporarily lost primary during a transient blip) re-probe after
+    ///   [`STALE_REPROBE_CLOSER_INTERVAL`].
+    /// - Closest-tier peers (`self_hops == min_hops`, e.g. `sg-sin` and
+    ///   `jp-tyo` for `au`) re-probe after [`STALE_REPROBE_SAME_TIER_INTERVAL`].
+    /// - 1-hop neighbors of the closest tier (`self_hops == min_hops + 1`) only
+    ///   re-probe after [`STALE_REPROBE_SAME_TIER_INTERVAL`] if their EWMA is
+    ///   anomalously elevated (`> 2x best_score`, e.g. SYN-retransmit poisoning).
+    /// - Farther cross-continent entries (`self_hops > min_hops + 1`) never
     ///   trigger stale re-probes.
     pub fn stale_reprobe_age_at(
         &self,
         exit_country: &str,
         exit_city: &str,
         best_score: Duration,
+        min_hops: u32,
         best_hops: u32,
         now: Instant,
     ) -> Option<Duration> {
         let stat = self.active_latency_stat(exit_country, exit_city)?;
         let self_hops = georoute::cost(&self.spec.country, exit_country);
-        let interval = if self_hops < best_hops {
+        let interval = if self_hops == min_hops && self_hops < best_hops {
             STALE_REPROBE_CLOSER_INTERVAL
-        } else if self_hops == best_hops
-            || (self_hops == best_hops + 1
+        } else if self_hops == min_hops
+            || (self_hops == min_hops + 1
                 && stat.ewma > best_score.mul_f64(UPWARD_SPIKE_MULTIPLIER))
         {
             STALE_REPROBE_SAME_TIER_INTERVAL
@@ -558,12 +587,13 @@ mod tests {
         });
         // sg-sin shares the same regional hop cost to au (2) -> excess_hops=0 -> weight 1.0.
         assert_eq!(
-            sg_unmeasured.explore_weight("au", "au-syd", best, best_hops),
+            sg_unmeasured.explore_weight("au", "au-syd", best, best_hops, best_hops),
             1.0
         );
 
         let de_unmeasured = EntryState::new(test_slot()); // de -> au cost=6, excess=4 -> 1/25=0.04
-        let w_de_unmeasured = de_unmeasured.explore_weight("au", "au-syd", best, best_hops);
+        let w_de_unmeasured =
+            de_unmeasured.explore_weight("au", "au-syd", best, best_hops, best_hops);
         assert!(
             (w_de_unmeasured - 0.04).abs() < 1e-9,
             "far unmeasured entry should decay by excess hops, got {w_de_unmeasured}"
@@ -577,13 +607,13 @@ mod tests {
         });
         close_runner_up.record_latency_for("au", "au-syd", Duration::from_millis(251));
         close_runner_up.record_latency_for("au", "au-syd", Duration::from_millis(251));
-        let w_close = close_runner_up.explore_weight("au", "au-syd", best, best_hops);
+        let w_close = close_runner_up.explore_weight("au", "au-syd", best, best_hops, best_hops);
         assert!((0.35..0.5).contains(&w_close), "got {w_close}");
 
         let mut far_entry = EntryState::new(test_slot());
         far_entry.record_latency_for("au", "au-syd", Duration::from_millis(710));
         far_entry.record_latency_for("au", "au-syd", Duration::from_millis(710));
-        let w_far = far_entry.explore_weight("au", "au-syd", best, best_hops);
+        let w_far = far_entry.explore_weight("au", "au-syd", best, best_hops, best_hops);
         assert!((EXPLORE_MIN_WEIGHT..0.01).contains(&w_far), "got {w_far}");
         assert!(
             w_close > w_far * 40.0,
@@ -599,24 +629,39 @@ mod tests {
             ..test_slot()
         });
         sg_one_slow.record_latency_for("au", "au-per", Duration::from_millis(401));
-        let w_per_once =
-            sg_one_slow.explore_weight("au", "au-per", Duration::from_millis(193), best_hops);
+        let w_per_once = sg_one_slow.explore_weight(
+            "au",
+            "au-per",
+            Duration::from_millis(193),
+            best_hops,
+            best_hops,
+        );
         assert!(
             (w_per_once - EXPLORE_UNCONFIRMED_MIN_WEIGHT).abs() < 1e-9,
             "single-sample 401ms should keep unconfirmed re-verification weight, got {w_per_once}"
         );
         // Meanwhile, an unmeasured city in the same country (au-mel) is not starved by
         // au-per's country fallback because sg-sin is same-tier (excess_hops == 0).
-        let w_mel_unmeasured =
-            sg_one_slow.explore_weight("au", "au-mel", Duration::from_millis(212), best_hops);
+        let w_mel_unmeasured = sg_one_slow.explore_weight(
+            "au",
+            "au-mel",
+            Duration::from_millis(212),
+            best_hops,
+            best_hops,
+        );
         assert!(
             (w_mel_unmeasured - EXPLORE_UNMEASURED_CITY_SAME_TIER_FLOOR).abs() < 1e-9,
             "same-tier unmeasured city should get discovery floor, got {w_mel_unmeasured}"
         );
         // Once a second slow sample confirms au-per, its weight drops to the natural ratio^4.
         sg_one_slow.record_latency_for("au", "au-per", Duration::from_millis(401));
-        let w_per_confirmed =
-            sg_one_slow.explore_weight("au", "au-per", Duration::from_millis(193), best_hops);
+        let w_per_confirmed = sg_one_slow.explore_weight(
+            "au",
+            "au-per",
+            Duration::from_millis(193),
+            best_hops,
+            best_hops,
+        );
         assert!(
             w_per_confirmed < 0.06,
             "confirmed slow city should decay naturally, got {w_per_confirmed}"
@@ -627,15 +672,55 @@ mod tests {
         let mut de_us = EntryState::new(test_slot());
         de_us.record_latency_for("us", "us-qas", Duration::from_millis(373));
         de_us.record_latency_for("us", "us-hou", Duration::from_millis(373));
+        let us_min_hops = georoute::cost("us", "us");
         let w_de_us_lax = de_us.explore_weight(
             "us",
             "us-lax",
             Duration::from_millis(144),
-            georoute::cost("us", "us"),
+            us_min_hops,
+            us_min_hops,
         );
         assert!(
             w_de_us_lax < 0.03,
             "distant region should stay suppressed on unmeasured US cities, got {w_de_us_lax}"
+        );
+
+        // Regression: when a non-local entry wins primary (e.g. jp-tyo hops=3 on us-nyc,
+        // or sg-sin hops=4 on fr-mrs), other distant entries (de-fra hops=3 on us,
+        // us-sjc hops=3 on fr-mrs) must NOT get same-tier or closer floors because
+        // min_hops is still 0 (local us-sjc / de-fra exists).
+        let jp_us_hops = georoute::cost("jp", "us"); // 3
+        let w_de_us_atl_under_jp = de_us.explore_weight(
+            "us",
+            "us-atl",
+            Duration::from_millis(226),
+            us_min_hops,
+            jp_us_hops,
+        );
+        assert!(
+            w_de_us_atl_under_jp < 0.15,
+            "de-fra must not get 0.50 same-tier floor on unmeasured US cities when jp-tyo leads, got {w_de_us_atl_under_jp}"
+        );
+        let mut us_fr = EntryState::new(Slot {
+            id: "us-sjc-wg-003".into(),
+            country: "us".into(),
+            city: "us-sjc".into(),
+            ..test_slot()
+        });
+        us_fr.record_latency_for("fr", "fr-par", Duration::from_millis(278));
+        us_fr.record_latency_for("fr", "fr-par", Duration::from_millis(278));
+        let fr_min_hops = georoute::cost("de", "fr"); // 0
+        let sg_fr_hops = georoute::cost("sg", "fr"); // 4
+        let w_us_fr_mrs = us_fr.explore_weight(
+            "fr",
+            "fr-mrs",
+            Duration::from_millis(227),
+            fr_min_hops,
+            sg_fr_hops,
+        );
+        assert!(
+            w_us_fr_mrs < EXPLORE_CLOSER_ENTRY_FLOOR,
+            "us-sjc (hops=3) must not get local closer_floor on fr-mrs when sg-sin (hops=4) leads over de-fra (hops=0), got {w_us_fr_mrs}"
         );
     }
 
@@ -755,8 +840,15 @@ mod tests {
         sg.record_latency_for_at("sg", "sg-sin", Duration::from_millis(226), t0);
         sg.record_latency_for_at("sg", "sg-sin", Duration::from_millis(226), t0);
 
+        let sg_min_hops = georoute::cost("sg", "sg"); // 0
         let jp_hops_to_sg = georoute::cost("jp", "sg"); // 1, while sg->sg is 0 (strictly closer)
-        let w_sg = sg.explore_weight("sg", "sg-sin", Duration::from_millis(149), jp_hops_to_sg);
+        let w_sg = sg.explore_weight(
+            "sg",
+            "sg-sin",
+            Duration::from_millis(149),
+            sg_min_hops,
+            jp_hops_to_sg,
+        );
         assert!(
             (w_sg - EXPLORE_CLOSER_ENTRY_FLOOR).abs() < 1e-9,
             "strictly closer local entry must keep 0.50 floor over distant unmeasured entries, got {w_sg}"
@@ -768,6 +860,7 @@ mod tests {
                 "sg",
                 "sg-sin",
                 Duration::from_millis(149),
+                sg_min_hops,
                 jp_hops_to_sg,
                 t0 + Duration::from_secs(60),
             )
@@ -780,6 +873,7 @@ mod tests {
                 "sg",
                 "sg-sin",
                 Duration::from_millis(149),
+                sg_min_hops,
                 jp_hops_to_sg,
                 t_due
             ),
@@ -791,6 +885,7 @@ mod tests {
                 "sg",
                 "sg-sin",
                 Duration::from_millis(149),
+                sg_min_hops,
                 jp_hops_to_sg,
                 t_due + Duration::from_secs(60),
             )
@@ -806,6 +901,7 @@ mod tests {
                 "au-syd",
                 Duration::from_millis(190),
                 au_hops,
+                au_hops,
                 t0 + STALE_REPROBE_CLOSER_INTERVAL,
             )
             .is_none()
@@ -815,6 +911,7 @@ mod tests {
                 "au",
                 "au-syd",
                 Duration::from_millis(190),
+                au_hops,
                 au_hops,
                 t0 + STALE_REPROBE_SAME_TIER_INTERVAL,
             )
@@ -831,6 +928,7 @@ mod tests {
                 "hk",
                 "hk-hkg",
                 Duration::from_millis(125),
+                hk_hops,
                 hk_hops,
                 t0 + STALE_REPROBE_SAME_TIER_INTERVAL,
             )
@@ -850,6 +948,7 @@ mod tests {
                     "hk-hkg",
                     Duration::from_millis(125),
                     hk_hops,
+                    hk_hops,
                     t0 + STALE_REPROBE_SAME_TIER_INTERVAL,
                 )
                 .is_some()
@@ -864,6 +963,72 @@ mod tests {
                 "au-syd",
                 Duration::from_millis(190),
                 au_hops,
+                au_hops,
+                t0 + Duration::from_secs(3600),
+            )
+            .is_none()
+        );
+
+        // Regression: when non-local jp-tyo (hops=3) leads on us-det (min_hops=0),
+        // neither de-fra (hops=3) nor sg-sin (hops=4, 532ms > 2x 223ms) may trigger
+        // periodic stale re-probes; only local us-sjc (hops=0 == min_hops) triggers.
+        let us_min_hops = georoute::cost("us", "us");
+        let jp_us_hops = georoute::cost("jp", "us");
+        de.record_latency_for_at("us", "us-det", Duration::from_millis(330), t0);
+        assert!(
+            de.stale_reprobe_age_at(
+                "us",
+                "us-det",
+                Duration::from_millis(223),
+                us_min_hops,
+                jp_us_hops,
+                t0 + Duration::from_secs(3600),
+            )
+            .is_none()
+        );
+        sg.record_latency_for_at("us", "us-det", Duration::from_millis(532), t0);
+        assert!(
+            sg.stale_reprobe_age_at(
+                "us",
+                "us-det",
+                Duration::from_millis(223),
+                us_min_hops,
+                jp_us_hops,
+                t0 + Duration::from_secs(3600),
+            )
+            .is_none()
+        );
+        let mut us = EntryState::new(Slot {
+            id: "us-sjc-wg-003".into(),
+            country: "us".into(),
+            city: "us-sjc".into(),
+            ..test_slot()
+        });
+        us.record_latency_for_at("us", "us-det", Duration::from_millis(267), t0);
+        assert!(
+            us.stale_reprobe_age_at(
+                "us",
+                "us-det",
+                Duration::from_millis(223),
+                us_min_hops,
+                jp_us_hops,
+                t0 + STALE_REPROBE_CLOSER_INTERVAL,
+            )
+            .is_some()
+        );
+
+        // Regression: when sg-sin (hops=4) leads on fr-mrs (min_hops=0),
+        // us-sjc (hops=3) must NOT trigger closer stale re-probe.
+        let fr_min_hops = georoute::cost("de", "fr");
+        let sg_fr_hops = georoute::cost("sg", "fr");
+        us.record_latency_for_at("fr", "fr-mrs", Duration::from_millis(310), t0);
+        assert!(
+            us.stale_reprobe_age_at(
+                "fr",
+                "fr-mrs",
+                Duration::from_millis(227),
+                fr_min_hops,
+                sg_fr_hops,
                 t0 + Duration::from_secs(3600),
             )
             .is_none()

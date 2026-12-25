@@ -1635,58 +1635,81 @@ impl Pool {
         candidates.sort_by_key(|&(_, score)| score);
         if allow_explore && candidates.len() > 1 && self.inner.opts.entry_explore_rate > 0.0 {
             let (best_idx, best_score) = candidates[0];
-            let best_hops = crate::georoute::cost(&st.entries[best_idx].spec.country, exit_country);
-
-            // Dispatch a single bounded stale re-probe when a geographically
-            // closer/same-tier (or anomalously degraded 1-hop) entry has gone
-            // stale so cleared transient spikes do not starve local entries.
-            let stale_choice = candidates[1..]
-                .iter()
-                .enumerate()
-                .filter_map(|(offset, &(idx, _))| {
-                    let age = st.entries[idx].stale_reprobe_age_at(
-                        exit_country,
-                        exit_city,
-                        best_score,
-                        best_hops,
-                        now,
-                    )?;
-                    let hops = crate::georoute::cost(&st.entries[idx].spec.country, exit_country);
-                    Some((offset + 1, idx, hops, age))
-                })
-                .min_by(|a, b| a.2.cmp(&b.2).then_with(|| b.3.cmp(&a.3)));
-
-            if let Some((swap_pos, stale_idx, _, _)) = stale_choice {
-                st.entries[stale_idx].mark_stale_reprobed_at(exit_country, exit_city, now);
-                candidates.swap(0, swap_pos);
-            } else if st.rng.random_range(0.0..1.0) < self.inner.opts.entry_explore_rate {
-                let weights: Vec<f64> = candidates[1..]
+            // Establish a real latency baseline on the geographically closest
+            // primary before spending requests exploring cross-continent entries.
+            if st.entries[best_idx].has_measurement_for(exit_country, exit_city) {
+                let best_hops =
+                    crate::georoute::cost(&st.entries[best_idx].spec.country, exit_country);
+                let min_hops = candidates
                     .iter()
                     .map(|&(idx, _)| {
-                        st.entries[idx].explore_weight(
+                        crate::georoute::cost(&st.entries[idx].spec.country, exit_country)
+                    })
+                    .min()
+                    .unwrap_or(best_hops);
+
+                // Dispatch a single bounded stale re-probe when a closest-tier
+                // (or anomalously degraded 1-hop neighbor) entry has gone stale
+                // so cleared transient spikes do not starve local entries.
+                let stale_choice = candidates[1..]
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(offset, &(idx, _))| {
+                        let age = st.entries[idx].stale_reprobe_age_at(
                             exit_country,
                             exit_city,
                             best_score,
+                            min_hops,
                             best_hops,
-                        )
+                            now,
+                        )?;
+                        let hops =
+                            crate::georoute::cost(&st.entries[idx].spec.country, exit_country);
+                        Some((offset + 1, idx, hops, age))
                     })
-                    .collect();
-                let total_weight: f64 = weights.iter().sum();
-                let swap_idx = if total_weight > 0.0 && total_weight.is_finite() {
-                    let mut draw = st.rng.random_range(0.0..total_weight);
-                    let mut chosen = candidates.len() - 1;
-                    for (offset, &w) in weights.iter().enumerate() {
-                        if draw < w {
-                            chosen = offset + 1;
-                            break;
-                        }
-                        draw -= w;
-                    }
-                    chosen
+                    .min_by(|a, b| a.2.cmp(&b.2).then_with(|| b.3.cmp(&a.3)));
+
+                if let Some((swap_pos, stale_idx, _, _)) = stale_choice {
+                    st.entries[stale_idx].mark_stale_reprobed_at(exit_country, exit_city, now);
+                    candidates.swap(0, swap_pos);
                 } else {
-                    st.rng.random_range(1..candidates.len())
-                };
-                candidates.swap(0, swap_idx);
+                    let weights: Vec<f64> = candidates[1..]
+                        .iter()
+                        .map(|&(idx, _)| {
+                            st.entries[idx].explore_weight(
+                                exit_country,
+                                exit_city,
+                                best_score,
+                                min_hops,
+                                best_hops,
+                            )
+                        })
+                        .collect();
+                    let total_weight: f64 = weights.iter().sum();
+                    // Scale exploration probability by `total_weight.min(1.0)` so
+                    // dominant local primaries (where every non-primary is 2x-7x
+                    // slower or across oceans) cut wasteful detours proportionally
+                    // instead of unconditionally forcing `entry_explore_rate` off-primary.
+                    let effective_explore_rate = if total_weight > 0.0 && total_weight.is_finite() {
+                        self.inner.opts.entry_explore_rate * total_weight.min(1.0)
+                    } else {
+                        0.0
+                    };
+                    if effective_explore_rate > 0.0
+                        && st.rng.random_range(0.0..1.0) < effective_explore_rate
+                    {
+                        let mut draw = st.rng.random_range(0.0..total_weight);
+                        let mut chosen = candidates.len() - 1;
+                        for (offset, &w) in weights.iter().enumerate() {
+                            if draw < w {
+                                chosen = offset + 1;
+                                break;
+                            }
+                            draw -= w;
+                        }
+                        candidates.swap(0, chosen);
+                    }
+                }
             }
         }
         candidates
@@ -5677,13 +5700,55 @@ mod tests {
         let sg_cnt = counts.get("sg-sin-wg-101").copied().unwrap_or(0);
         let us_cnt = counts.get("us-sjc-wg-003").copied().unwrap_or(0);
         let de_cnt = counts.get("de-fra-wg-201").copied().unwrap_or(0);
+        let explored = sg_cnt + us_cnt + de_cnt;
         assert!(
-            sg_cnt > 900,
+            (350..=520).contains(&explored),
+            "expected effective exploration rate scaled by total_weight (~43%), got {explored} ({counts:?})"
+        );
+        assert!(
+            sg_cnt * 10 > explored * 9,
             "close runner-up sg-sin should capture >90% of exploration draws, got {counts:?}"
         );
         assert!(
-            us_cnt + de_cnt < 100,
+            (us_cnt + de_cnt) * 10 < explored,
             "far cross-continent entries should stay <10% of exploration draws, got {counts:?}"
+        );
+
+        // Cold city where primary is unmeasured (no-svg) must NOT explore before
+        // measuring its closest primary (de-fra), even with entry_explore_rate = 1.0.
+        {
+            let mut st = pool.inner.state.lock().unwrap();
+            for _ in 0..50 {
+                let ids = pool.ordered_entry_ids_locked(&mut st, "no", "no-svg", &avoid, true);
+                assert_eq!(
+                    ids[0], "de-fra-wg-201",
+                    "unmeasured cold primary must run first without cross-continent exploration"
+                );
+            }
+        }
+
+        // Dominant local primary (sg-sin=71ms vs jp=145ms, us=293ms, de=540ms;
+        // total_weight ~= 0.062) scales exploration down sharply instead of forcing
+        // full entry_explore_rate off-primary.
+        for _ in 0..2 {
+            pool.record_entry_latency("sg-sin-wg-101", "sg", "sg-sin", Duration::from_millis(71));
+            pool.record_entry_latency("jp-tyo-wg-101", "sg", "sg-sin", Duration::from_millis(145));
+            pool.record_entry_latency("us-sjc-wg-003", "sg", "sg-sin", Duration::from_millis(293));
+            pool.record_entry_latency("de-fra-wg-201", "sg", "sg-sin", Duration::from_millis(540));
+        }
+        let mut sg_dom_counts: HashMap<String, usize> = HashMap::new();
+        {
+            let mut st = pool.inner.state.lock().unwrap();
+            for _ in 0..1000 {
+                let ids = pool.ordered_entry_ids_locked(&mut st, "sg", "sg-sin", &avoid, true);
+                *sg_dom_counts.entry(ids[0].clone()).or_default() += 1;
+            }
+        }
+        let sg_kept = sg_dom_counts.get("sg-sin-wg-101").copied().unwrap_or(0);
+        let sg_detoured = 1000 - sg_kept;
+        assert!(
+            sg_kept > 900 && sg_detoured < 100,
+            "dominant local primary should keep >90% even at rate=1.0 (total_weight ~= 0.062), got {sg_dom_counts:?}"
         );
 
         // Unmeasured country ("nz") where only jp-tyo is measured: geographically
@@ -5757,8 +5822,9 @@ mod tests {
             }
         }
         let mel_sg = mel_counts.get("sg-sin-wg-101").copied().unwrap_or(0);
+        let mel_explored = 1000 - mel_counts.get("jp-tyo-wg-101").copied().unwrap_or(0);
         assert!(
-            mel_sg > 700,
+            mel_explored > 550 && mel_sg * 10 > mel_explored * 7,
             "sg-sin should still dominate au-mel discovery despite one slow au-per sample, got {mel_counts:?}"
         );
     }
