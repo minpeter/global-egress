@@ -23,6 +23,17 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const RELAY_BUF_BYTES: usize = 32 * 1024;
+/// Maximum idle time allowed for client -> upstream after upstream has already
+/// closed its write half (`u2c` hit EOF). Prevents pooled HTTP/HTTPS clients
+/// that leave server-closed sockets idle in `CLOSE_WAIT` from pinning server
+/// `FIN_WAIT2` FDs, 512 KiB smoltcp buffers, and pool leases for the full
+/// `relay_idle_timeout` (5m default), while preserving TLS `close_notify` + FIN
+/// handshakes and active client uploads.
+const HALF_CLOSE_UPLINK_IDLE: Duration = Duration::from_secs(5);
+/// Short drain grace for the opposite direction when one side terminates with
+/// an I/O error (e.g. peer RST), letting already-buffered response bytes flush
+/// promptly without hanging for the full `relay_idle_timeout`.
+const ERROR_DRAIN_IDLE: Duration = Duration::from_secs(2);
 
 /// Shared configuration passed to both SOCKS5 and HTTP listeners.
 #[derive(Clone)]
@@ -361,6 +372,36 @@ pub(crate) async fn wait_client_disconnect(stream: &TcpStream) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyEnd {
+    Eof,
+    IdleTimeout,
+    Error,
+}
+
+fn effective_idle(
+    base: Duration,
+    peer_end: Option<CopyEnd>,
+    peer_eof_idle: Option<Duration>,
+    peer_err_idle: Option<Duration>,
+) -> Duration {
+    let tightened = match peer_end {
+        Some(CopyEnd::Eof) => peer_eof_idle,
+        Some(CopyEnd::Error) => peer_err_idle,
+        Some(CopyEnd::IdleTimeout) | None => None,
+    };
+    match tightened {
+        Some(t) if !t.is_zero() => {
+            if base.is_zero() {
+                t
+            } else {
+                base.min(t)
+            }
+        }
+        _ => base,
+    }
+}
+
 /// Copies bidirectionally between `client` and `upstream` with an idle read
 /// timeout and clean TCP half-close propagation. Returns `(sent_to_upstream,
 /// received_from_upstream)`.
@@ -369,12 +410,18 @@ where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
 {
-    let (mut c_read, mut c_write) = tokio::io::split(client);
-    let (mut u_read, mut u_write) = tokio::io::split(upstream);
-
-    let c2u = copy_with_idle(&mut c_read, &mut u_write, idle_timeout);
-    let u2c = copy_with_idle(&mut u_read, &mut c_write, idle_timeout);
-    tokio::join!(c2u, u2c)
+    let (c_read, c_write) = tokio::io::split(client);
+    let (u_read, u_write) = tokio::io::split(upstream);
+    relay_halves(
+        c_read,
+        c_write,
+        u_read,
+        u_write,
+        idle_timeout,
+        HALF_CLOSE_UPLINK_IDLE,
+        ERROR_DRAIN_IDLE,
+    )
+    .await
 }
 
 /// Lock-free bidirectional relay between a client `TcpStream` and a `BoxedStream`
@@ -385,15 +432,82 @@ pub(crate) async fn relay_tcp_to_boxed(
     upstream: BoxedStream,
     idle_timeout: Duration,
 ) -> (u64, u64) {
-    let (mut c_read, mut c_write) = client.into_split();
-    let (mut u_read, mut u_write) = Pin::into_inner(upstream).split_boxed();
+    let (c_read, c_write) = client.into_split();
+    let (u_read, u_write) = Pin::into_inner(upstream).split_boxed();
+    relay_halves(
+        c_read,
+        c_write,
+        u_read,
+        u_write,
+        idle_timeout,
+        HALF_CLOSE_UPLINK_IDLE,
+        ERROR_DRAIN_IDLE,
+    )
+    .await
+}
 
-    let c2u = copy_with_idle(&mut c_read, &mut u_write, idle_timeout);
-    let u2c = copy_with_idle(&mut u_read, &mut c_write, idle_timeout);
+async fn relay_halves<CR, CW, UR, UW>(
+    mut c_read: CR,
+    mut c_write: CW,
+    mut u_read: UR,
+    mut u_write: UW,
+    idle_timeout: Duration,
+    half_close_uplink_idle: Duration,
+    error_drain_idle: Duration,
+) -> (u64, u64)
+where
+    CR: AsyncRead + Unpin,
+    CW: AsyncWrite + Unpin,
+    UR: AsyncRead + Unpin,
+    UW: AsyncWrite + Unpin,
+{
+    let (u2c_done_tx, mut u2c_done_rx) = tokio::sync::watch::channel(None);
+    let (c2u_done_tx, mut c2u_done_rx) = tokio::sync::watch::channel(None);
+
+    let c2u_eof_idle = (!idle_timeout.is_zero()).then(|| idle_timeout.min(half_close_uplink_idle));
+    let err_idle = (!idle_timeout.is_zero()).then(|| idle_timeout.min(error_drain_idle));
+
+    let c2u = copy_with_idle_coordinated(
+        &mut c_read,
+        &mut u_write,
+        idle_timeout,
+        c2u_eof_idle,
+        err_idle,
+        &mut u2c_done_rx,
+        &c2u_done_tx,
+    );
+    let u2c = copy_with_idle_coordinated(
+        &mut u_read,
+        &mut c_write,
+        idle_timeout,
+        None,
+        err_idle,
+        &mut c2u_done_rx,
+        &u2c_done_tx,
+    );
     tokio::join!(c2u, u2c)
 }
 
+#[cfg(test)]
 async fn copy_with_idle<R, W>(reader: &mut R, writer: &mut W, idle: Duration) -> u64
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let (_peer_tx, mut peer_rx) = tokio::sync::watch::channel(None);
+    let (done_tx, _done_rx) = tokio::sync::watch::channel(None);
+    copy_with_idle_coordinated(reader, writer, idle, None, None, &mut peer_rx, &done_tx).await
+}
+
+async fn copy_with_idle_coordinated<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    idle: Duration,
+    peer_eof_idle: Option<Duration>,
+    peer_err_idle: Option<Duration>,
+    peer_done: &mut tokio::sync::watch::Receiver<Option<CopyEnd>>,
+    done_tx: &tokio::sync::watch::Sender<Option<CopyEnd>>,
+) -> u64
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -402,77 +516,163 @@ where
     let mut total = 0u64;
     let mut need_flush = false;
     let mut writer_ok = true;
+    let mut end_reason = CopyEnd::Eof;
+    let mut peer_end: Option<CopyEnd> = *peer_done.borrow_and_update();
+    let mut peer_watch_active =
+        peer_end.is_none() && (peer_eof_idle.is_some() || peer_err_idle.is_some());
+
     loop {
-        let read_fut = std::future::poll_fn(|cx| {
-            let mut read_buf = tokio::io::ReadBuf::new(&mut buf);
-            match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
-                std::task::Poll::Ready(Ok(())) => {
-                    std::task::Poll::Ready(Ok(read_buf.filled().len()))
-                }
-                std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
-                std::task::Poll::Pending => {
-                    if need_flush {
-                        match Pin::new(&mut *writer).poll_flush(cx) {
-                            std::task::Poll::Ready(Ok(())) => {
-                                need_flush = false;
+        if peer_watch_active {
+            peer_end = *peer_done.borrow_and_update();
+            if peer_end.is_some() {
+                peer_watch_active = false;
+            }
+        }
+        let cur_idle = effective_idle(idle, peer_end, peer_eof_idle, peer_err_idle);
+
+        let read_res = if !cur_idle.is_zero() {
+            let sleep = tokio::time::sleep(cur_idle);
+            tokio::pin!(sleep);
+            loop {
+                let read_fut = std::future::poll_fn(|cx| {
+                    let mut read_buf = tokio::io::ReadBuf::new(&mut buf);
+                    match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
+                        std::task::Poll::Ready(Ok(())) => {
+                            std::task::Poll::Ready(Ok(read_buf.filled().len()))
+                        }
+                        std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
+                        std::task::Poll::Pending => {
+                            if need_flush {
+                                match Pin::new(&mut *writer).poll_flush(cx) {
+                                    std::task::Poll::Ready(Ok(())) => {
+                                        need_flush = false;
+                                    }
+                                    std::task::Poll::Ready(Err(e)) => {
+                                        return std::task::Poll::Ready(Err(e));
+                                    }
+                                    std::task::Poll::Pending => {}
+                                }
                             }
-                            std::task::Poll::Ready(Err(e)) => {
-                                return std::task::Poll::Ready(Err(e));
-                            }
-                            std::task::Poll::Pending => {}
+                            std::task::Poll::Pending
                         }
                     }
-                    std::task::Poll::Pending
-                }
-            }
-        });
+                });
 
-        let read_res = if !idle.is_zero() {
-            match tokio::time::timeout(idle, read_fut).await {
-                Ok(r) => r,
-                Err(_) => break,
-            }
-        } else {
-            read_fut.await
-        };
-
-        match read_res {
-            Ok(0) => break,
-            Ok(n) => {
-                let write_res = if !idle.is_zero() {
-                    match tokio::time::timeout(idle, writer.write_all(&buf[..n])).await {
-                        Ok(r) => r,
-                        Err(_) => {
-                            writer_ok = false;
-                            break;
+                if peer_watch_active {
+                    tokio::select! {
+                        biased;
+                        r = read_fut => break Some(r),
+                        changed = peer_done.changed() => {
+                            if changed.is_ok() {
+                                peer_end = *peer_done.borrow_and_update();
+                            }
+                            peer_watch_active = false;
+                            let next_idle = effective_idle(idle, peer_end, peer_eof_idle, peer_err_idle);
+                            if !next_idle.is_zero() {
+                                let new_deadline = tokio::time::Instant::now() + next_idle;
+                                if new_deadline < sleep.deadline() {
+                                    sleep.as_mut().reset(new_deadline);
+                                }
+                            }
+                        }
+                        () = &mut sleep => {
+                            end_reason = CopyEnd::IdleTimeout;
+                            break None;
                         }
                     }
                 } else {
-                    writer.write_all(&buf[..n]).await
-                };
-                if write_res.is_err() {
-                    writer_ok = false;
-                    break;
+                    tokio::select! {
+                        biased;
+                        r = read_fut => break Some(r),
+                        () = &mut sleep => {
+                            end_reason = CopyEnd::IdleTimeout;
+                            break None;
+                        }
+                    }
                 }
-                need_flush = true;
-                total = total.saturating_add(n as u64);
             }
-            Err(_) => break,
+        } else {
+            let read_fut = std::future::poll_fn(|cx| {
+                let mut read_buf = tokio::io::ReadBuf::new(&mut buf);
+                match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
+                    std::task::Poll::Ready(Ok(())) => {
+                        std::task::Poll::Ready(Ok(read_buf.filled().len()))
+                    }
+                    std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
+                    std::task::Poll::Pending => {
+                        if need_flush {
+                            match Pin::new(&mut *writer).poll_flush(cx) {
+                                std::task::Poll::Ready(Ok(())) => {
+                                    need_flush = false;
+                                }
+                                std::task::Poll::Ready(Err(e)) => {
+                                    return std::task::Poll::Ready(Err(e));
+                                }
+                                std::task::Poll::Pending => {}
+                            }
+                        }
+                        std::task::Poll::Pending
+                    }
+                }
+            });
+            Some(read_fut.await)
+        };
+
+        match read_res {
+            None => break,
+            Some(Ok(0)) => {
+                end_reason = CopyEnd::Eof;
+                break;
+            }
+            Some(Ok(n)) => {
+                let write_idle = effective_idle(idle, peer_end, peer_eof_idle, peer_err_idle);
+                let write_res = if !write_idle.is_zero() {
+                    match tokio::time::timeout(write_idle, writer.write_all(&buf[..n])).await {
+                        Ok(r) => Some(r),
+                        Err(_) => {
+                            writer_ok = false;
+                            end_reason = CopyEnd::IdleTimeout;
+                            None
+                        }
+                    }
+                } else {
+                    Some(writer.write_all(&buf[..n]).await)
+                };
+                match write_res {
+                    None => break,
+                    Some(Err(_)) => {
+                        writer_ok = false;
+                        end_reason = CopyEnd::Error;
+                        break;
+                    }
+                    Some(Ok(())) => {
+                        need_flush = true;
+                        total = total.saturating_add(n as u64);
+                    }
+                }
+            }
+            Some(Err(_)) => {
+                end_reason = CopyEnd::Error;
+                break;
+            }
         }
     }
+    drop(buf);
     if writer_ok {
+        let finish_idle = effective_idle(idle, peer_end, peer_eof_idle, peer_err_idle);
         let finish = async {
             if need_flush {
                 let _ = writer.flush().await;
             }
             let _ = writer.shutdown().await;
         };
-        if !idle.is_zero() {
-            let _ = tokio::time::timeout(idle, finish).await;
+        if !finish_idle.is_zero() {
+            let _ = tokio::time::timeout(finish_idle, finish).await;
         } else {
             finish.await;
         }
     }
+    let _ = done_tx.send(Some(end_reason));
     total
 }
 
@@ -605,6 +805,230 @@ mod tests {
         let copied = copy_with_idle(&mut reader, &mut writer, Duration::from_millis(40)).await;
         assert_eq!(copied, 0);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn relay_reclaims_idle_half_closed_uplink_after_upstream_eof() {
+        use tokio::io::AsyncReadExt;
+
+        let (mut client_peer, client_proxy) = tokio::io::duplex(1024);
+        let (upstream_proxy, mut upstream_peer) = tokio::io::duplex(1024);
+
+        let (c_read, c_write) = tokio::io::split(client_proxy);
+        let (u_read, u_write) = tokio::io::split(upstream_proxy);
+
+        let relay_task = tokio::spawn(async move {
+            relay_halves(
+                c_read,
+                c_write,
+                u_read,
+                u_write,
+                Duration::from_secs(30),
+                Duration::from_millis(60),
+                Duration::from_millis(40),
+            )
+            .await
+        });
+
+        // Upstream writes a response and closes (simulating origin keep-alive FIN).
+        upstream_peer.write_all(b"hello").await.unwrap();
+        upstream_peer.shutdown().await.unwrap();
+
+        // Client reads the response + EOF, but leaves its write half open (pooled idle socket).
+        let mut got = Vec::new();
+        client_peer.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"hello");
+
+        let started = Instant::now();
+        let (sent, received) = relay_task.await.unwrap();
+        assert_eq!(sent, 0);
+        assert_eq!(received, 5);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "relay should reclaim idle half-closed uplink promptly instead of waiting 30s"
+        );
+        // Keep client_peer alive until after relay finishes to prove client never closed.
+        drop(client_peer);
+    }
+
+    #[tokio::test]
+    async fn relay_allows_active_client_upload_after_upstream_eof() {
+        use tokio::io::AsyncReadExt;
+
+        let (mut client_peer, client_proxy) = tokio::io::duplex(1024);
+        let (upstream_proxy, mut upstream_peer) = tokio::io::duplex(1024);
+
+        let (c_read, c_write) = tokio::io::split(client_proxy);
+        let (u_read, u_write) = tokio::io::split(upstream_proxy);
+
+        let relay_task = tokio::spawn(async move {
+            relay_halves(
+                c_read,
+                c_write,
+                u_read,
+                u_write,
+                Duration::from_secs(30),
+                Duration::from_millis(120),
+                Duration::from_millis(40),
+            )
+            .await
+        });
+
+        // Upstream closes its write half early.
+        upstream_peer.shutdown().await.unwrap();
+        let mut eof_buf = [0u8; 8];
+        assert_eq!(client_peer.read(&mut eof_buf).await.unwrap(), 0);
+
+        // Client keeps actively uploading chunks spaced < 120ms apart (total 200ms > 120ms).
+        for chunk in [b"aa", b"bb", b"cc", b"dd", b"ee"] {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            client_peer.write_all(chunk).await.unwrap();
+        }
+        client_peer.shutdown().await.unwrap();
+
+        let mut uploaded = Vec::new();
+        upstream_peer.read_to_end(&mut uploaded).await.unwrap();
+        let (sent, received) = relay_task.await.unwrap();
+        assert_eq!(uploaded, b"aabbccddee");
+        assert_eq!(sent, 10);
+        assert_eq!(received, 0);
+    }
+
+    #[tokio::test]
+    async fn relay_preserves_full_idle_timeout_after_client_half_close() {
+        use tokio::io::AsyncReadExt;
+
+        let (mut client_peer, client_proxy) = tokio::io::duplex(1024);
+        let (upstream_proxy, mut upstream_peer) = tokio::io::duplex(1024);
+
+        let (c_read, c_write) = tokio::io::split(client_proxy);
+        let (u_read, u_write) = tokio::io::split(upstream_proxy);
+
+        let relay_task = tokio::spawn(async move {
+            relay_halves(
+                c_read,
+                c_write,
+                u_read,
+                u_write,
+                Duration::from_secs(5),
+                Duration::from_millis(50),
+                Duration::from_millis(40),
+            )
+            .await
+        });
+
+        // Client sends request and half-closes (HTTP/1.0 / nc pattern).
+        client_peer.write_all(b"REQ").await.unwrap();
+        client_peer.shutdown().await.unwrap();
+
+        let mut req = Vec::new();
+        upstream_peer.read_to_end(&mut req).await.unwrap();
+        assert_eq!(req, b"REQ");
+
+        // Upstream takes longer than half_close_uplink_idle (180ms > 50ms) to respond.
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        upstream_peer.write_all(b"RESP").await.unwrap();
+        upstream_peer.shutdown().await.unwrap();
+
+        let mut resp = Vec::new();
+        client_peer.read_to_end(&mut resp).await.unwrap();
+        let (sent, received) = relay_task.await.unwrap();
+        assert_eq!(resp, b"RESP");
+        assert_eq!(sent, 3);
+        assert_eq!(received, 4);
+    }
+
+    #[tokio::test]
+    async fn relay_zero_idle_timeout_does_not_force_half_close_timeout() {
+        use tokio::io::AsyncReadExt;
+
+        let (mut client_peer, client_proxy) = tokio::io::duplex(1024);
+        let (upstream_proxy, mut upstream_peer) = tokio::io::duplex(1024);
+
+        let (c_read, c_write) = tokio::io::split(client_proxy);
+        let (u_read, u_write) = tokio::io::split(upstream_proxy);
+
+        let relay_task = tokio::spawn(async move {
+            relay_halves(
+                c_read,
+                c_write,
+                u_read,
+                u_write,
+                Duration::ZERO,
+                Duration::from_millis(30),
+                Duration::from_millis(30),
+            )
+            .await
+        });
+
+        upstream_peer.shutdown().await.unwrap();
+        let mut eof_buf = [0u8; 8];
+        assert_eq!(client_peer.read(&mut eof_buf).await.unwrap(), 0);
+
+        // Sleep longer than half_close_uplink_idle; relay must still accept client data.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        client_peer.write_all(b"late").await.unwrap();
+        client_peer.shutdown().await.unwrap();
+
+        let mut uploaded = Vec::new();
+        upstream_peer.read_to_end(&mut uploaded).await.unwrap();
+        let (sent, received) = relay_task.await.unwrap();
+        assert_eq!(uploaded, b"late");
+        assert_eq!(sent, 4);
+        assert_eq!(received, 0);
+    }
+
+    #[tokio::test]
+    async fn relay_drains_and_exits_promptly_after_peer_error() {
+        use tokio::io::AsyncReadExt;
+
+        struct ErrorOnceReader;
+        impl AsyncRead for ErrorOnceReader {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "peer reset",
+                )))
+            }
+        }
+
+        let (mut client_peer, client_proxy) = tokio::io::duplex(1024);
+        let (_c_read_unused, c_write) = tokio::io::split(client_proxy);
+        let (upstream_proxy, mut upstream_peer) = tokio::io::duplex(1024);
+        let (u_read, u_write) = tokio::io::split(upstream_proxy);
+
+        // Pre-buffer bytes from upstream before client read errors.
+        upstream_peer.write_all(b"alert").await.unwrap();
+
+        let started = Instant::now();
+        let relay_task = tokio::spawn(async move {
+            relay_halves(
+                ErrorOnceReader,
+                c_write,
+                u_read,
+                u_write,
+                Duration::from_secs(30),
+                Duration::from_millis(200),
+                Duration::from_millis(60),
+            )
+            .await
+        });
+
+        let mut got = Vec::new();
+        client_peer.read_to_end(&mut got).await.unwrap();
+        let (sent, received) = relay_task.await.unwrap();
+        assert_eq!(got, b"alert");
+        assert_eq!(sent, 0);
+        assert_eq!(received, 5);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "relay should exit within error drain grace instead of waiting 30s"
+        );
+        drop(upstream_peer);
     }
 
     mod pinned_slot_retry_tests {
