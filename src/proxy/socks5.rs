@@ -91,10 +91,13 @@ async fn handle_conn(mut stream: TcpStream, peer: SocketAddr, deps: Arc<ProxyDep
             return;
         }
     };
+    drop(username);
 
     let (lease, dialed) = tokio::select! {
         biased;
-        res = deps.connect_upstream(&pol, &host, port) => match res {
+        // Box the transient upstream dial future so its retry/acquire state is
+        // freed before the long-lived idle relay begins.
+        res = Box::pin(deps.connect_upstream(&pol, &host, port)) => match res {
             Ok(pair) => pair,
             Err(err) => {
                 let _ = write_reply(&mut stream, err.socks5_reply_code(), None).await;
@@ -110,6 +113,7 @@ async fn handle_conn(mut stream: TcpStream, peer: SocketAddr, deps: Arc<ProxyDep
             return;
         }
     };
+    drop(host);
 
     if write_reply(&mut stream, 0x00, dialed.local_addr)
         .await

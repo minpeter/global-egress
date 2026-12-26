@@ -23,6 +23,10 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const RELAY_BUF_BYTES: usize = 32 * 1024;
+/// Maximum bytes copied in a single synchronous poll quantum before yielding
+/// back to the executor so sibling directions and concurrent tunnels stay fair
+/// while amortizing coarse idle-activity timestamps.
+const RELAY_POLL_BUDGET_BYTES: usize = 256 * 1024;
 /// Maximum idle time allowed for client -> upstream after upstream has already
 /// closed its write half (`u2c` hit EOF). Prevents pooled HTTP/HTTPS clients
 /// that leave server-closed sockets idle in `CLOSE_WAIT` from pinning server
@@ -499,6 +503,197 @@ where
     copy_with_idle_coordinated(reader, writer, idle, None, None, &mut peer_rx, &done_tx).await
 }
 
+std::thread_local! {
+    /// Per-worker-thread relay scratch buffer borrowed only during synchronous
+    /// `poll_read` -> `poll_write` calls. Idle tunnels hold zero heap buffers
+    /// regardless of whether they are `TcpStream`, `WgTcpStream`, or Tor
+    /// `DataStream`, and active uncontended streams transfer with zero per-chunk
+    /// heap allocation.
+    static RELAY_SCRATCH: std::cell::RefCell<Box<[u8]>> =
+        std::cell::RefCell::new(vec![0u8; RELAY_BUF_BYTES].into_boxed_slice());
+}
+
+fn with_relay_scratch<T>(f: impl FnOnce(&mut [u8]) -> T) -> T {
+    RELAY_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut guard) => f(&mut guard),
+        Err(_) => {
+            let mut fallback = vec![0u8; RELAY_BUF_BYTES];
+            f(&mut fallback)
+        }
+    })
+}
+
+struct PendingWrite {
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+enum RelayStep {
+    Yield,
+    Eof,
+    ReaderErr,
+    WriterErr,
+}
+
+fn compute_idle_deadline(
+    last_activity: tokio::time::Instant,
+    base_idle: Duration,
+    tightened_at: Option<tokio::time::Instant>,
+    cur_idle: Duration,
+) -> Option<tokio::time::Instant> {
+    if cur_idle.is_zero() {
+        return None;
+    }
+    let candidate = match tightened_at {
+        Some(t_peer) => last_activity.max(t_peer) + cur_idle,
+        None => last_activity + cur_idle,
+    };
+    if !base_idle.is_zero() {
+        Some(candidate.min(last_activity + base_idle))
+    } else {
+        Some(candidate)
+    }
+}
+
+struct RelayCopyState {
+    pending: Option<PendingWrite>,
+    need_flush: bool,
+    total: u64,
+    last_activity: tokio::time::Instant,
+    track_activity: bool,
+}
+
+impl RelayCopyState {
+    fn poll_step<R, W>(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        reader: &mut R,
+        writer: &mut W,
+    ) -> std::task::Poll<RelayStep>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let mut moved_this_poll = 0usize;
+
+        loop {
+            // Drain any backpressured bytes before reading further from `reader`.
+            while let Some(pw) = self.pending.as_mut() {
+                match Pin::new(&mut *writer).poll_write(cx, &pw.buf[pw.pos..]) {
+                    std::task::Poll::Ready(Ok(0)) => {
+                        return std::task::Poll::Ready(RelayStep::WriterErr);
+                    }
+                    std::task::Poll::Ready(Ok(w)) => {
+                        pw.pos += w;
+                        self.total = self.total.saturating_add(w as u64);
+                        moved_this_poll = moved_this_poll.saturating_add(w);
+                        self.need_flush = true;
+                        if pw.pos >= pw.buf.len() {
+                            self.pending = None;
+                            break;
+                        }
+                    }
+                    std::task::Poll::Ready(Err(_)) => {
+                        return std::task::Poll::Ready(RelayStep::WriterErr);
+                    }
+                    std::task::Poll::Pending => {
+                        if self.track_activity && moved_this_poll > 0 {
+                            self.last_activity = tokio::time::Instant::now();
+                        }
+                        return std::task::Poll::Pending;
+                    }
+                }
+            }
+
+            if moved_this_poll >= RELAY_POLL_BUDGET_BYTES {
+                if self.track_activity {
+                    self.last_activity = tokio::time::Instant::now();
+                }
+                return std::task::Poll::Ready(RelayStep::Yield);
+            }
+
+            enum ReadOutcome {
+                Pending,
+                Eof,
+                ReadErr,
+                WriteErr,
+                Written(usize),
+                Backpressured(usize),
+            }
+
+            let outcome = with_relay_scratch(|scratch| {
+                let mut read_buf = tokio::io::ReadBuf::new(scratch);
+                match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
+                    std::task::Poll::Pending => ReadOutcome::Pending,
+                    std::task::Poll::Ready(Err(_)) => ReadOutcome::ReadErr,
+                    std::task::Poll::Ready(Ok(())) => {
+                        let n = read_buf.filled().len();
+                        if n == 0 {
+                            return ReadOutcome::Eof;
+                        }
+                        let mut written = 0usize;
+                        while written < n {
+                            match Pin::new(&mut *writer).poll_write(cx, &scratch[written..n]) {
+                                std::task::Poll::Ready(Ok(0)) => return ReadOutcome::WriteErr,
+                                std::task::Poll::Ready(Ok(w)) => {
+                                    written += w;
+                                }
+                                std::task::Poll::Ready(Err(_)) => return ReadOutcome::WriteErr,
+                                std::task::Poll::Pending => {
+                                    self.pending = Some(PendingWrite {
+                                        buf: scratch[written..n].to_vec(),
+                                        pos: 0,
+                                    });
+                                    return ReadOutcome::Backpressured(written);
+                                }
+                            }
+                        }
+                        ReadOutcome::Written(written)
+                    }
+                }
+            });
+
+            match outcome {
+                ReadOutcome::Pending => {
+                    if self.need_flush {
+                        match Pin::new(&mut *writer).poll_flush(cx) {
+                            std::task::Poll::Ready(Ok(())) => {
+                                self.need_flush = false;
+                            }
+                            std::task::Poll::Ready(Err(_)) => {
+                                return std::task::Poll::Ready(RelayStep::WriterErr);
+                            }
+                            std::task::Poll::Pending => {}
+                        }
+                    }
+                    if self.track_activity && moved_this_poll > 0 {
+                        self.last_activity = tokio::time::Instant::now();
+                    }
+                    return std::task::Poll::Pending;
+                }
+                ReadOutcome::Eof => return std::task::Poll::Ready(RelayStep::Eof),
+                ReadOutcome::ReadErr => return std::task::Poll::Ready(RelayStep::ReaderErr),
+                ReadOutcome::WriteErr => return std::task::Poll::Ready(RelayStep::WriterErr),
+                ReadOutcome::Written(w) => {
+                    self.total = self.total.saturating_add(w as u64);
+                    moved_this_poll = moved_this_poll.saturating_add(w);
+                    self.need_flush = true;
+                }
+                ReadOutcome::Backpressured(w) => {
+                    if w > 0 {
+                        self.total = self.total.saturating_add(w as u64);
+                        self.need_flush = true;
+                    }
+                    if self.track_activity {
+                        self.last_activity = tokio::time::Instant::now();
+                    }
+                    return std::task::Poll::Pending;
+                }
+            }
+        }
+    }
+}
+
 async fn copy_with_idle_coordinated<R, W>(
     reader: &mut R,
     writer: &mut W,
@@ -512,156 +707,136 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buf = vec![0u8; RELAY_BUF_BYTES];
-    let mut total = 0u64;
-    let mut need_flush = false;
     let mut writer_ok = true;
-    let mut end_reason = CopyEnd::Eof;
     let mut peer_end: Option<CopyEnd> = *peer_done.borrow_and_update();
     let mut peer_watch_active =
         peer_end.is_none() && (peer_eof_idle.is_some() || peer_err_idle.is_some());
+    let mut cur_idle = effective_idle(idle, peer_end, peer_eof_idle, peer_err_idle);
+    let now_init = tokio::time::Instant::now();
+    let mut tightened_at =
+        (peer_end.is_some() && !cur_idle.is_zero() && (idle.is_zero() || cur_idle < idle))
+            .then_some(now_init);
 
-    loop {
-        if peer_watch_active {
-            peer_end = *peer_done.borrow_and_update();
-            if peer_end.is_some() {
-                peer_watch_active = false;
-            }
-        }
-        let cur_idle = effective_idle(idle, peer_end, peer_eof_idle, peer_err_idle);
+    let initial_deadline = compute_idle_deadline(now_init, idle, tightened_at, cur_idle);
+    let mut state = RelayCopyState {
+        pending: None,
+        need_flush: false,
+        total: 0,
+        last_activity: now_init,
+        track_activity: initial_deadline.is_some(),
+    };
 
-        let read_res = if !cur_idle.is_zero() {
-            let sleep = tokio::time::sleep(cur_idle);
-            tokio::pin!(sleep);
-            loop {
-                let read_fut = std::future::poll_fn(|cx| {
-                    let mut read_buf = tokio::io::ReadBuf::new(&mut buf);
-                    match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
-                        std::task::Poll::Ready(Ok(())) => {
-                            std::task::Poll::Ready(Ok(read_buf.filled().len()))
-                        }
-                        std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
-                        std::task::Poll::Pending => {
-                            if need_flush {
-                                match Pin::new(&mut *writer).poll_flush(cx) {
-                                    std::task::Poll::Ready(Ok(())) => {
-                                        need_flush = false;
-                                    }
-                                    std::task::Poll::Ready(Err(e)) => {
-                                        return std::task::Poll::Ready(Err(e));
-                                    }
-                                    std::task::Poll::Pending => {}
-                                }
-                            }
-                            std::task::Poll::Pending
-                        }
+    let end_reason = if let Some(initial_deadline) = initial_deadline {
+        let sleep = tokio::time::sleep_until(initial_deadline);
+        tokio::pin!(sleep);
+
+        loop {
+            if peer_watch_active {
+                let next_peer = *peer_done.borrow_and_update();
+                if next_peer.is_some() {
+                    peer_end = next_peer;
+                    peer_watch_active = false;
+                    cur_idle = effective_idle(idle, peer_end, peer_eof_idle, peer_err_idle);
+                    if !cur_idle.is_zero() && (idle.is_zero() || cur_idle < idle) {
+                        tightened_at = Some(tokio::time::Instant::now());
                     }
-                });
-
-                if peer_watch_active {
-                    tokio::select! {
-                        biased;
-                        r = read_fut => break Some(r),
-                        changed = peer_done.changed() => {
-                            if changed.is_ok() {
-                                peer_end = *peer_done.borrow_and_update();
-                            }
-                            peer_watch_active = false;
-                            let next_idle = effective_idle(idle, peer_end, peer_eof_idle, peer_err_idle);
-                            if !next_idle.is_zero() {
-                                let new_deadline = tokio::time::Instant::now() + next_idle;
-                                if new_deadline < sleep.deadline() {
-                                    sleep.as_mut().reset(new_deadline);
-                                }
-                            }
-                        }
-                        () = &mut sleep => {
-                            end_reason = CopyEnd::IdleTimeout;
-                            break None;
-                        }
-                    }
-                } else {
-                    tokio::select! {
-                        biased;
-                        r = read_fut => break Some(r),
-                        () = &mut sleep => {
-                            end_reason = CopyEnd::IdleTimeout;
-                            break None;
-                        }
+                    if let Some(deadline) =
+                        compute_idle_deadline(state.last_activity, idle, tightened_at, cur_idle)
+                        && deadline < sleep.deadline()
+                    {
+                        sleep.as_mut().reset(deadline);
                     }
                 }
             }
-        } else {
-            let read_fut = std::future::poll_fn(|cx| {
-                let mut read_buf = tokio::io::ReadBuf::new(&mut buf);
-                match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
-                    std::task::Poll::Ready(Ok(())) => {
-                        std::task::Poll::Ready(Ok(read_buf.filled().len()))
-                    }
-                    std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
-                    std::task::Poll::Pending => {
-                        if need_flush {
-                            match Pin::new(&mut *writer).poll_flush(cx) {
-                                std::task::Poll::Ready(Ok(())) => {
-                                    need_flush = false;
-                                }
-                                std::task::Poll::Ready(Err(e)) => {
-                                    return std::task::Poll::Ready(Err(e));
-                                }
-                                std::task::Poll::Pending => {}
-                            }
-                        }
-                        std::task::Poll::Pending
-                    }
-                }
-            });
-            Some(read_fut.await)
-        };
 
-        match read_res {
-            None => break,
-            Some(Ok(0)) => {
-                end_reason = CopyEnd::Eof;
-                break;
-            }
-            Some(Ok(n)) => {
-                let write_idle = effective_idle(idle, peer_end, peer_eof_idle, peer_err_idle);
-                let write_res = if !write_idle.is_zero() {
-                    match tokio::time::timeout(write_idle, writer.write_all(&buf[..n])).await {
-                        Ok(r) => Some(r),
-                        Err(_) => {
+            let step_fut = std::future::poll_fn(|cx| state.poll_step(cx, reader, writer));
+
+            let step = if peer_watch_active {
+                tokio::select! {
+                    biased;
+                    s = step_fut => Some(s),
+                    changed = peer_done.changed() => {
+                        if changed.is_ok() {
+                            peer_end = *peer_done.borrow_and_update();
+                        }
+                        peer_watch_active = false;
+                        cur_idle = effective_idle(idle, peer_end, peer_eof_idle, peer_err_idle);
+                        if peer_end.is_some()
+                            && !cur_idle.is_zero()
+                            && (idle.is_zero() || cur_idle < idle)
+                        {
+                            tightened_at = Some(tokio::time::Instant::now());
+                        }
+                        if let Some(deadline) = compute_idle_deadline(
+                            state.last_activity,
+                            idle,
+                            tightened_at,
+                            cur_idle,
+                        ) && deadline < sleep.deadline()
+                        {
+                            sleep.as_mut().reset(deadline);
+                        }
+                        continue;
+                    }
+                    () = &mut sleep => None,
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    s = step_fut => Some(s),
+                    () = &mut sleep => None,
+                }
+            };
+
+            match step {
+                Some(RelayStep::Yield) => {
+                    tokio::task::yield_now().await;
+                }
+                Some(RelayStep::Eof) => break CopyEnd::Eof,
+                Some(RelayStep::ReaderErr) => break CopyEnd::Error,
+                Some(RelayStep::WriterErr) => {
+                    writer_ok = false;
+                    break CopyEnd::Error;
+                }
+                None => {
+                    let now = tokio::time::Instant::now();
+                    if let Some(deadline) =
+                        compute_idle_deadline(state.last_activity, idle, tightened_at, cur_idle)
+                        && now < deadline
+                    {
+                        sleep.as_mut().reset(deadline);
+                    } else {
+                        if state.pending.is_some() {
                             writer_ok = false;
-                            end_reason = CopyEnd::IdleTimeout;
-                            None
                         }
-                    }
-                } else {
-                    Some(writer.write_all(&buf[..n]).await)
-                };
-                match write_res {
-                    None => break,
-                    Some(Err(_)) => {
-                        writer_ok = false;
-                        end_reason = CopyEnd::Error;
-                        break;
-                    }
-                    Some(Ok(())) => {
-                        need_flush = true;
-                        total = total.saturating_add(n as u64);
+                        break CopyEnd::IdleTimeout;
                     }
                 }
             }
-            Some(Err(_)) => {
-                end_reason = CopyEnd::Error;
-                break;
+        }
+    } else {
+        loop {
+            let step = std::future::poll_fn(|cx| state.poll_step(cx, reader, writer)).await;
+
+            match step {
+                RelayStep::Yield => {
+                    tokio::task::yield_now().await;
+                }
+                RelayStep::Eof => break CopyEnd::Eof,
+                RelayStep::ReaderErr => break CopyEnd::Error,
+                RelayStep::WriterErr => {
+                    writer_ok = false;
+                    break CopyEnd::Error;
+                }
             }
         }
-    }
-    drop(buf);
+    };
+
+    state.pending = None;
     if writer_ok {
         let finish_idle = effective_idle(idle, peer_end, peer_eof_idle, peer_err_idle);
         let finish = async {
-            if need_flush {
+            if state.need_flush {
                 let _ = writer.flush().await;
             }
             let _ = writer.shutdown().await;
@@ -673,7 +848,7 @@ where
         }
     }
     let _ = done_tx.send(Some(end_reason));
-    total
+    state.total
 }
 
 /// Logs a redacted operational summary when a proxied session finishes.
@@ -1029,6 +1204,204 @@ mod tests {
             "relay should exit within error drain grace instead of waiting 30s"
         );
         drop(upstream_peer);
+    }
+
+    #[tokio::test]
+    async fn relay_handles_partial_write_backpressure_and_releases_pending_buffer() {
+        struct ChunkedSlowWriter {
+            received: Vec<u8>,
+            max_chunk: usize,
+            stall_next: bool,
+        }
+
+        impl AsyncWrite for ChunkedSlowWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.stall_next {
+                    self.stall_next = false;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                let take = buf.len().min(self.max_chunk);
+                self.received.extend_from_slice(&buf[..take]);
+                self.stall_next = true;
+                Poll::Ready(Ok(take))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let payload: Vec<u8> = (0..(96 * 1024 + 137)).map(|i| (i % 251) as u8).collect();
+        let mut reader = io::Cursor::new(payload.clone());
+        let mut writer = ChunkedSlowWriter {
+            received: Vec::new(),
+            max_chunk: 777,
+            stall_next: true,
+        };
+        let copied = copy_with_idle(&mut reader, &mut writer, Duration::from_secs(5)).await;
+        assert_eq!(copied, payload.len() as u64);
+        assert_eq!(writer.received, payload);
+    }
+
+    #[tokio::test]
+    async fn relay_treats_write_zero_as_writer_error_without_spinning() {
+        struct WriteZeroWriter;
+
+        impl AsyncWrite for WriteZeroWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(0))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut reader = io::Cursor::new(vec![b'z'; 4096]);
+        let mut writer = WriteZeroWriter;
+        let (_peer_tx, mut peer_rx) = tokio::sync::watch::channel(None);
+        let (done_tx, done_rx) = tokio::sync::watch::channel(None);
+        let copied = tokio::time::timeout(
+            Duration::from_secs(2),
+            copy_with_idle_coordinated(
+                &mut reader,
+                &mut writer,
+                Duration::from_secs(5),
+                None,
+                None,
+                &mut peer_rx,
+                &done_tx,
+            ),
+        )
+        .await
+        .expect("WriteZero must terminate immediately without spinning");
+        assert_eq!(copied, 0);
+        assert_eq!(*done_rx.borrow(), Some(CopyEnd::Error));
+    }
+
+    #[tokio::test]
+    async fn relay_coarse_idle_timer_rearms_across_activity_and_times_out_when_quiet() {
+        use tokio::io::AsyncReadExt;
+
+        let (mut client_peer, client_proxy) = tokio::io::duplex(4096);
+        let (upstream_proxy, mut upstream_peer) = tokio::io::duplex(4096);
+
+        let relay_task = tokio::spawn(async move {
+            relay_bidirectional(client_proxy, upstream_proxy, Duration::from_millis(80)).await
+        });
+
+        let drain_task = tokio::spawn(async move {
+            let mut got = Vec::new();
+            upstream_peer.read_to_end(&mut got).await.unwrap();
+            got
+        });
+
+        // Stream chunks spaced 30ms apart across 210ms (> 2.5x the 80ms idle timeout).
+        // The coarse timer must re-arm on wake rather than closing prematurely.
+        for _ in 0..7 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            client_peer.write_all(b"ping").await.unwrap();
+        }
+
+        // Now go quiet without closing; relay must time out promptly (~80ms).
+        let quiet_started = Instant::now();
+        let (sent, received) = tokio::time::timeout(Duration::from_secs(2), relay_task)
+            .await
+            .expect("coarse idle timer must fire once traffic stops")
+            .unwrap();
+        let quiet_elapsed = quiet_started.elapsed();
+        assert_eq!(sent, 28);
+        assert_eq!(received, 0);
+        assert!(
+            quiet_elapsed >= Duration::from_millis(40) && quiet_elapsed < Duration::from_secs(1),
+            "unexpected quiet timeout elapsed: {quiet_elapsed:?}"
+        );
+
+        let got = drain_task.await.unwrap();
+        assert_eq!(got, b"ping".repeat(7));
+        drop(client_peer);
+    }
+
+    #[tokio::test]
+    async fn relay_tcp_to_boxed_handles_large_bidirectional_stream_fairly() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_listener.local_addr().unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+
+        let (c_peer_res, c_proxy_res, u_peer_res, u_proxy_res) = tokio::join!(
+            TcpStream::connect(client_addr),
+            client_listener.accept(),
+            TcpStream::connect(upstream_addr),
+            upstream_listener.accept(),
+        );
+        let (mut c_peer_r, mut c_peer_w) = c_peer_res.unwrap().into_split();
+        let (c_proxy, _) = c_proxy_res.unwrap();
+        let (mut u_peer_r, mut u_peer_w) = u_peer_res.unwrap().into_split();
+        let (u_proxy, _) = u_proxy_res.unwrap();
+
+        let relay_task = tokio::spawn(async move {
+            relay_tcp_to_boxed(c_proxy, Box::pin(u_proxy), Duration::from_secs(10)).await
+        });
+
+        // 1.5 MiB each direction simultaneously (> 5x RELAY_POLL_BUDGET_BYTES).
+        let up_payload: Vec<u8> = (0..(1536 * 1024)).map(|i| ((i * 7) % 251) as u8).collect();
+        let down_payload: Vec<u8> = (0..(1536 * 1024)).map(|i| ((i * 13) % 241) as u8).collect();
+        let up_send = up_payload.clone();
+        let down_send = down_payload.clone();
+
+        let t_up_w = tokio::spawn(async move {
+            c_peer_w.write_all(&up_send).await.unwrap();
+            c_peer_w.shutdown().await.unwrap();
+        });
+        let t_down_w = tokio::spawn(async move {
+            u_peer_w.write_all(&down_send).await.unwrap();
+            u_peer_w.shutdown().await.unwrap();
+        });
+        let t_up_r = tokio::spawn(async move {
+            let mut got = Vec::with_capacity(1536 * 1024);
+            u_peer_r.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        let t_down_r = tokio::spawn(async move {
+            let mut got = Vec::with_capacity(1536 * 1024);
+            c_peer_r.read_to_end(&mut got).await.unwrap();
+            got
+        });
+
+        let (sent, received) = tokio::time::timeout(Duration::from_secs(10), relay_task)
+            .await
+            .expect("large bidirectional relay timed out")
+            .unwrap();
+        t_up_w.await.unwrap();
+        t_down_w.await.unwrap();
+        let got_up = t_up_r.await.unwrap();
+        let got_down = t_down_r.await.unwrap();
+
+        assert_eq!(sent, up_payload.len() as u64);
+        assert_eq!(received, down_payload.len() as u64);
+        assert_eq!(got_up, up_payload);
+        assert_eq!(got_down, down_payload);
     }
 
     mod pinned_slot_retry_tests {

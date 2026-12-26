@@ -167,20 +167,28 @@ async fn handle_conn(stream: TcpStream, peer: SocketAddr, deps: Arc<ProxyDeps>) 
         }
     };
 
-    if head.method.eq_ignore_ascii_case("CONNECT") {
-        handle_connect(reader, &head.target, &pol, &deps).await;
+    let is_connect = head.method.eq_ignore_ascii_case("CONNECT");
+    drop(username);
+    drop(password);
+    if is_connect {
+        let ParsedRequestHead {
+            target: authority, ..
+        } = head;
+        handle_connect(reader, authority, &pol, &deps).await;
     } else {
-        handle_forward(reader, head, &pol, &deps).await;
+        // Box the forward-proxy branch so `hyper` / `tokio_rustls` / `Url`
+        // state does not bloat the task future of every idle `CONNECT` tunnel.
+        Box::pin(handle_forward(reader, head, &pol, &deps)).await;
     }
 }
 
 async fn handle_connect(
     reader: BufReader<TcpStream>,
-    authority: &str,
+    authority: String,
     pol: &crate::policy::Policy,
     deps: &ProxyDeps,
 ) {
-    let (host, port) = match split_host_port(authority) {
+    let (host, port) = match split_host_port(&authority) {
         Ok((h, p)) if p > 0 => (h.to_string(), p),
         _ => {
             let mut s = reader.into_inner();
@@ -189,10 +197,13 @@ async fn handle_connect(
             return;
         }
     };
+    drop(authority);
 
     let (lease, mut dialed) = tokio::select! {
         biased;
-        res = deps.connect_upstream(pol, &host, port) => match res {
+        // Box the transient upstream dial future so its retry/acquire state is
+        // freed before the long-lived idle relay begins.
+        res = Box::pin(deps.connect_upstream(pol, &host, port)) => match res {
             Ok(pair) => pair,
             Err(err) => {
                 let (code, body) = err.http_status();
@@ -210,6 +221,7 @@ async fn handle_connect(
             return;
         }
     };
+    drop(host);
 
     // Capture any pipelined client bytes already buffered in BufReader.
     let pipelined = reader.buffer().to_vec();
@@ -243,6 +255,7 @@ async fn handle_connect(
         lease.release();
         return;
     }
+    drop(reply);
 
     let started = Instant::now();
     let mut pre_sent = 0u64;
@@ -272,6 +285,7 @@ async fn handle_connect(
         }
         pre_sent = pipelined.len() as u64;
     }
+    drop(pipelined);
 
     let (sent, received) = relay_tcp_to_boxed(client, dialed.stream, deps.idle_timeout).await;
     let total_sent = sent.saturating_add(pre_sent);
@@ -392,7 +406,7 @@ async fn handle_forward(
         } else {
             HEADER_READ_TIMEOUT
         };
-        let mut tmp = [0u8; 16 * 1024];
+        let mut tmp = vec![0u8; content_length.min(16 * 1024)];
         while req_body.len() < content_length {
             let remaining = content_length - req_body.len();
             let to_read = remaining.min(tmp.len());
@@ -1214,5 +1228,25 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = srv.await;
+    }
+
+    #[test]
+    fn http_handle_conn_future_stays_compact() {
+        fn size_of_3<A, B, C, F: std::future::Future>(_: fn(A, B, C) -> F) -> usize {
+            std::mem::size_of::<F>()
+        }
+        let sz_conn = size_of_3(handle_conn);
+        let sz_relay = size_of_3(relay_tcp_to_boxed);
+        // Guard against accidentally holding large buffers (e.g. a 16 KiB body
+        // array, unboxed hyper/rustls forward state, or unboxed dial state)
+        // inside every idle CONNECT tunnel's task future.
+        assert!(
+            sz_conn <= 4096,
+            "http::handle_conn future grew to {sz_conn} bytes (limit 4096)"
+        );
+        assert!(
+            sz_relay <= 2048,
+            "relay_tcp_to_boxed future grew to {sz_relay} bytes (limit 2048)"
+        );
     }
 }
