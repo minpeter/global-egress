@@ -1,0 +1,2759 @@
+/// Service configuration loading, pure-`std` strict TOML parsing, validation, and
+/// provider capability declarations.
+///
+/// Exact behavioral port of Rust `src/config.rs` (with `serde(deny_unknown_fields)` semantics).
+///
+/// Exported types & functions:
+/// - `ConfigError { msg: str }`
+/// - `Mode` (`Wireguard`, `RelaySocks`) + `Mode.as_str`
+/// - `ProviderType` (`Mullvad`, `Wireguard`, `Socks5`, `Tor`) + `ProviderType.as_str`
+/// - `ProviderCapabilities` (`@derive(Copy, Eq, Show, std.Json)`)
+/// - `CatalogConfig`, `RelayConfig`, `EntryConfig`, `MullvadConfig`, `TorConfig`,
+///   `Socks5ProviderConfig`, `Provider` (`Provider.capabilities`)
+/// - `ListenConfig`, `AccessConfig`, `PoolConfig`, `DestinationConfig`, `LogConfig`, `Config`
+/// - `Config.load(path)` (reads file + secret files via `std.sys.Fs`)
+/// - `Config.parse_str(raw, base_dir)` (loads secret files via `std.sys.Fs`)
+/// - `Config.parse_str_pure(raw, base_dir)` (pure parser; rejects `password_file`/`control_token_file`)
+/// - `Config.validate(cfg)`, `Config.allowed_client_prefixes(cfg)`, `Config.client_allowlist(cfg)`,
+///   `Config.build_guard(cfg)`, `Config.relay_cache_path(cfg, relay_cfg)`, `Config.inventory_path(cfg)`
+namespace egress.config;
+
+/// Error returned when loading, parsing, or validating configuration.
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub msg: str,
+}
+
+priv fn cfg_err(msg: str) -> ConfigError {
+    ConfigError { msg: msg.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Default Constants (exact parity with Rust `src/config.rs`)
+// ---------------------------------------------------------------------------
+
+priv const NS_PER_SEC: u64 = 1_000_000_000u64;
+priv const MAX_TOML_DEPTH: u64 = 64u64;
+priv const MAX_SESSIONS: u64 = 10_000u64;
+
+pub const DEFAULT_MULLVAD_URL: str = "https://api.mullvad.net/www/relays/wireguard/";
+pub const DEFAULT_RELAY_CACHE: str = "relays.json";
+pub const DEFAULT_ENTRY_AUTO: u64 = 2u64;
+pub const DEFAULT_SOCKS5_LISTEN: str = "127.0.0.1:1080";
+pub const DEFAULT_HTTP_LISTEN: str = "127.0.0.1:3128";
+pub const DEFAULT_CONTROL_LISTEN: str = "127.0.0.1:8080";
+pub const DEFAULT_STATE_DIR: str = "/var/lib/global-egress";
+pub const DEFAULT_LOG_LEVEL: str = "info";
+pub const DEFAULT_LOG_FORMAT: str = "text";
+pub const DEFAULT_IP_CHECK_URL: str = "https://am.i.mullvad.net/ip";
+
+// ---------------------------------------------------------------------------
+// Public Configuration Schema Types
+// ---------------------------------------------------------------------------
+
+/// Selects where Mullvad/WireGuard exit addresses come from.
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Wireguard,
+    RelaySocks,
+}
+
+pub fn Mode.as_str(m: Mode) -> str {
+    match m {
+        .Wireguard => "wireguard",
+        .RelaySocks => "relay-socks",
+    }
+}
+
+/// Configured provider kind.
+@derive(Copy, Eq, Show)
+pub enum ProviderType {
+    Mullvad,
+    Wireguard,
+    Socks5,
+    Tor,
+}
+
+pub fn ProviderType.as_str(t: ProviderType) -> str {
+    match t {
+        .Mullvad => "mullvad",
+        .Wireguard => "wireguard",
+        .Socks5 => "socks5",
+        .Tor => "tor",
+    }
+}
+
+/// Declares which selection guarantees and routing features a provider supports.
+///
+/// Exposed via `GET /v1/providers` and respected by the pool when evaluating
+/// policies across heterogeneous backends (WireGuard, Mullvad, SOCKS5, Tor).
+@derive(Copy, Eq, Show, std.Json)
+pub struct ProviderCapabilities {
+    /// Supports deterministic `cc=` country filtering.
+    pub country_filter: bool,
+    /// Supports deterministic `city=` filtering.
+    pub city_filter: bool,
+    /// Supports `sess=` sticky circuit/slot binding.
+    pub sticky_session: bool,
+    /// Supports strict measured-IP uniqueness (`uniq=` / `not=`).
+    pub strict_unique_ip: bool,
+    /// Upstream rotates exit IPs dynamically per stream/circuit.
+    pub rotating_exit: bool,
+    /// Requires no paid subscription credentials or key files.
+    pub zero_credential: bool,
+}
+
+@derive(Eq, Show)
+pub struct CatalogConfig {
+    pub path: str,
+}
+
+pub fn CatalogConfig.default() -> CatalogConfig {
+    CatalogConfig { path: "" }
+}
+
+@derive(Eq, Show)
+pub struct RelayConfig {
+    pub url: str,
+    pub cache: str,
+    pub refresh_ns: u64,
+}
+
+pub fn RelayConfig.default() -> RelayConfig {
+    RelayConfig {
+        url: DEFAULT_MULLVAD_URL,
+        cache: DEFAULT_RELAY_CACHE,
+        refresh_ns: 24u64 * 3600u64 * NS_PER_SEC,
+    }
+}
+
+@derive(Eq, Show)
+pub struct EntryConfig {
+    pub slots: Vec<str>,
+    pub auto: u64,
+}
+
+pub fn EntryConfig.default() -> EntryConfig {
+    EntryConfig {
+        slots: [],
+        auto: DEFAULT_ENTRY_AUTO,
+    }
+}
+
+@derive(Eq, Show)
+pub struct MullvadConfig {
+    pub catalog: CatalogConfig,
+    pub relays: RelayConfig,
+    pub entries: EntryConfig,
+}
+
+pub fn MullvadConfig.default() -> MullvadConfig {
+    MullvadConfig {
+        catalog: CatalogConfig.default(),
+        relays: RelayConfig.default(),
+        entries: EntryConfig.default(),
+    }
+}
+
+/// Embedded Tor provider settings.
+@derive(Eq, Show)
+pub struct TorConfig {
+    pub state_dir: str,
+    pub cache_dir: str,
+    pub sessions: u64,
+    pub bootstrap_timeout_ns: u64,
+    pub country: str,
+}
+
+pub fn TorConfig.default() -> TorConfig {
+    TorConfig {
+        state_dir: "",
+        cache_dir: "",
+        sessions: 0u64,
+        bootstrap_timeout_ns: 90u64 * NS_PER_SEC,
+        country: "",
+    }
+}
+
+@derive(Eq, Show)
+pub struct Socks5ProviderConfig {
+    pub url: str,
+    pub scheme: str,
+    pub host: str,
+    pub port: u16,
+    pub host_port: str,
+    pub username: str,
+    pub password: str,
+    pub country: str,
+    pub city: str,
+    pub sessions: u64,
+}
+
+@derive(Eq, Show)
+pub struct Provider {
+    pub id: str,
+    pub provider_type: ProviderType,
+    pub enabled: bool,
+    pub mullvad: Option<MullvadConfig>,
+    pub wireguard: Option<CatalogConfig>,
+    pub socks5: Option<Socks5ProviderConfig>,
+    pub tor: Option<TorConfig>,
+}
+
+/// Returns the declared capability profile of `p`.
+pub fn Provider.capabilities(p: Provider) -> ProviderCapabilities {
+    match p.provider_type {
+        .Mullvad => ProviderCapabilities {
+            country_filter: true,
+            city_filter: true,
+            sticky_session: true,
+            strict_unique_ip: true,
+            rotating_exit: false,
+            zero_credential: false,
+        },
+        .Wireguard => ProviderCapabilities {
+            country_filter: true,
+            city_filter: true,
+            sticky_session: true,
+            strict_unique_ip: true,
+            rotating_exit: false,
+            zero_credential: false,
+        },
+        .Socks5 => {
+            let rotating: bool = match p.socks5 {
+                .Some(c) => c.sessions == 0u64,
+                .None => true,
+            }
+            let has_cc: bool = match p.socks5 {
+                .Some(c) => !c.country.is_empty(),
+                .None => false,
+            }
+            let has_city: bool = match p.socks5 {
+                .Some(c) => !c.city.is_empty(),
+                .None => false,
+            }
+            ProviderCapabilities {
+                country_filter: has_cc,
+                city_filter: has_city,
+                sticky_session: true,
+                strict_unique_ip: !rotating,
+                rotating_exit: rotating,
+                zero_credential: false,
+            }
+        }
+        .Tor => {
+            let rotating: bool = match p.tor {
+                .Some(t) => t.sessions == 0u64,
+                .None => true,
+            }
+            ProviderCapabilities {
+                country_filter: true,
+                city_filter: false,
+                sticky_session: true,
+                strict_unique_ip: !rotating,
+                rotating_exit: rotating,
+                zero_credential: true,
+            }
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct ListenConfig {
+    pub socks5: str,
+    pub http: str,
+    pub control: str,
+}
+
+pub fn ListenConfig.default() -> ListenConfig {
+    ListenConfig {
+        socks5: DEFAULT_SOCKS5_LISTEN,
+        http: DEFAULT_HTTP_LISTEN,
+        control: DEFAULT_CONTROL_LISTEN,
+    }
+}
+
+@derive(Eq, Show)
+pub struct AccessConfig {
+    pub allowed_clients: Vec<str>,
+    pub password: str,
+    pub password_file: str,
+    pub require_auth: bool,
+    pub require_policy: bool,
+    pub control_token: str,
+    pub control_token_file: str,
+}
+
+pub fn AccessConfig.default() -> AccessConfig {
+    let clients: Vec<str> = []
+    clients.push("127.0.0.1/32")
+    clients.push("::1/128")
+    AccessConfig {
+        allowed_clients: move clients,
+        password: "",
+        password_file: "",
+        require_auth: false,
+        require_policy: false,
+        control_token: "",
+        control_token_file: "",
+    }
+}
+
+/// Pool sizing, TTL, retry, and IP-inventory settings (all durations in nanoseconds).
+@derive(Show)
+pub struct PoolConfig {
+    pub max_active: u64,
+    pub preopen: u64,
+    pub max_conns_per_exit: u64,
+    pub max_concurrent_conns: u64,
+    pub session_ttl_ns: u64,
+    pub max_session_ttl_ns: u64,
+    pub max_sessions: u64,
+    pub batch_ttl_ns: u64,
+    pub max_batch_ttl_ns: u64,
+    pub max_unique_batches: u64,
+    pub cooldown_ns: u64,
+    pub preferred_ttl_ns: u64,
+    pub preferred_max: u64,
+    pub idle_timeout_ns: u64,
+    pub handshake_timeout_ns: u64,
+    pub dial_attempts: u64,
+    pub failure_backoff_ns: u64,
+    pub new_tunnels_per_window: u64,
+    pub new_tunnel_window_ns: u64,
+    pub entry_explore_rate: f64,
+    pub stable_entry_routing: bool,
+    pub dial_timeout_ns: u64,
+    pub relay_idle_timeout_ns: u64,
+    pub ip_check_url: str,
+    pub ip_check_timeout_ns: u64,
+    pub ip_refresh_interval_ns: u64,
+    pub ip_check_concurrency: u64,
+}
+
+pub fn PoolConfig.default() -> PoolConfig {
+    PoolConfig {
+        max_active: 25u64,
+        preopen: 0u64,
+        max_conns_per_exit: 8u64,
+        max_concurrent_conns: 256u64,
+        session_ttl_ns: 600u64 * NS_PER_SEC,
+        max_session_ttl_ns: 24u64 * 3600u64 * NS_PER_SEC,
+        max_sessions: 10_000u64,
+        batch_ttl_ns: 900u64 * NS_PER_SEC,
+        max_batch_ttl_ns: 900u64 * NS_PER_SEC,
+        max_unique_batches: 10_000u64,
+        cooldown_ns: 900u64 * NS_PER_SEC,
+        preferred_ttl_ns: 1800u64 * NS_PER_SEC,
+        preferred_max: 8u64,
+        idle_timeout_ns: 600u64 * NS_PER_SEC,
+        handshake_timeout_ns: 12u64 * NS_PER_SEC,
+        dial_attempts: 3u64,
+        failure_backoff_ns: 30u64 * NS_PER_SEC,
+        new_tunnels_per_window: 120u64,
+        new_tunnel_window_ns: 600u64 * NS_PER_SEC,
+        entry_explore_rate: 0.0,
+        stable_entry_routing: false,
+        dial_timeout_ns: 30u64 * NS_PER_SEC,
+        relay_idle_timeout_ns: 300u64 * NS_PER_SEC,
+        ip_check_url: DEFAULT_IP_CHECK_URL,
+        ip_check_timeout_ns: 15u64 * NS_PER_SEC,
+        ip_refresh_interval_ns: 6u64 * 3600u64 * NS_PER_SEC,
+        ip_check_concurrency: 4u64,
+    }
+}
+
+@derive(Eq, Show)
+pub struct DestinationConfig {
+    pub denied_cidrs: Option<Vec<str>>,
+    pub allowed_ports: Vec<u16>,
+}
+
+pub fn DestinationConfig.default() -> DestinationConfig {
+    DestinationConfig {
+        denied_cidrs: .None,
+        allowed_ports: [],
+    }
+}
+
+@derive(Eq, Show)
+pub struct LogConfig {
+    pub level: str,
+    pub format: str,
+}
+
+pub fn LogConfig.default() -> LogConfig {
+    LogConfig {
+        level: DEFAULT_LOG_LEVEL,
+        format: DEFAULT_LOG_FORMAT,
+    }
+}
+
+/// Complete validated service configuration.
+@derive(Show)
+pub struct Config {
+    pub mode: Mode,
+    pub providers: Vec<Provider>,
+    pub listen: ListenConfig,
+    pub access: AccessConfig,
+    pub pool: PoolConfig,
+    pub destinations: DestinationConfig,
+    pub state_dir: str,
+    pub log: LogConfig,
+}
+
+// ---------------------------------------------------------------------------
+// Pure-`std` Strict TOML 1.0 Arena Parser
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum TomlRef {
+    Str(u64),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Array(u64),
+    ArrayOfTables(u64),
+    Table(u64),
+}
+
+priv struct TomlTable {
+    keys: Vec<str>,
+    vals: Vec<TomlRef>,
+    explicit: bool,
+    inline: bool,
+    from_aot: bool,
+    from_dotted: bool,
+}
+
+priv struct TomlDoc {
+    strings: Vec<str>,
+    arrays: Vec<Vec<TomlRef>>,
+    aots: Vec<Vec<u64>>,
+    tables: Vec<TomlTable>,
+}
+
+@derive(Copy)
+priv struct Cursor {
+    pos: u64,
+    line: u64,
+}
+
+priv fn new_toml_table(explicit: bool, inline: bool, from_aot: bool, from_dotted: bool) -> TomlTable {
+    TomlTable {
+        keys: [],
+        vals: [],
+        explicit,
+        inline,
+        from_aot,
+        from_dotted,
+    }
+}
+
+priv fn new_toml_doc() -> TomlDoc {
+    let tables: Vec<TomlTable> = []
+    tables.push(new_toml_table(true, false, false, false))
+    TomlDoc {
+        strings: [],
+        arrays: [],
+        aots: [],
+        tables: move tables,
+    }
+}
+
+priv fn doc_add_str(mut doc: TomlDoc, move s: str) -> TomlRef {
+    let id: u64 = doc.strings.len()
+    doc.strings.push(move s)
+    TomlRef.Str(id)
+}
+
+priv fn doc_add_table(mut doc: TomlDoc, explicit: bool, inline: bool, from_aot: bool, from_dotted: bool) -> u64 {
+    let id: u64 = doc.tables.len()
+    doc.tables.push(new_toml_table(explicit, inline, from_aot, from_dotted))
+    id
+}
+
+priv fn doc_add_array(mut doc: TomlDoc, move items: Vec<TomlRef>) -> TomlRef {
+    let id: u64 = doc.arrays.len()
+    doc.arrays.push(move items)
+    TomlRef.Array(id)
+}
+
+priv fn doc_add_aot(mut doc: TomlDoc, first_tid: u64) -> u64 {
+    let id: u64 = doc.aots.len()
+    let list: Vec<u64> = []
+    list.push(first_tid)
+    doc.aots.push(move list)
+    id
+}
+
+priv fn table_lookup(doc: TomlDoc, tid: u64, key: str) -> Option<TomlRef> {
+    let n: u64 = doc.tables[tid].keys.len()
+    for i in 0..n {
+        if doc.tables[tid].keys[i] == key {
+            return .Some(doc.tables[tid].vals[i])
+        }
+    }
+    .None
+}
+
+priv fn table_insert(mut doc: TomlDoc, tid: u64, move key: str, val: TomlRef, line: u64) fails { ConfigError } {
+    let n: u64 = doc.tables[tid].keys.len()
+    for i in 0..n {
+        if doc.tables[tid].keys[i] == key {
+            fail cfg_err("config: parse: line $line: duplicate key \"$key\"")
+        }
+    }
+    doc.tables[tid].keys.push(move key)
+    doc.tables[tid].vals.push(val)
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn is_bare_key_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+}
+
+priv fn is_disallowed_control(b: u8) -> bool {
+    (b <= 0x08u8) || (b >= 0x0Au8 && b <= 0x1Fu8) || b == 0x7Fu8
+}
+
+priv fn is_multiline_disallowed_control(b: u8) -> bool {
+    (b <= 0x08u8) || (b >= 0x0Bu8 && b <= 0x0Cu8) || (b >= 0x0Eu8 && b <= 0x1Fu8) || b == 0x7Fu8
+}
+
+priv fn is_value_delim(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '#' || b == ',' || b == ']' || b == '}'
+}
+
+priv fn skip_inline_ws(bs: [u8], mut cur: Cursor) {
+    let n: u64 = bs.len()
+    while cur.pos < n && is_ws(bs[cur.pos]) {
+        cur.pos += 1
+    }
+}
+
+priv fn skip_comment(bs: [u8], mut cur: Cursor) fails { ConfigError } {
+    let n: u64 = bs.len()
+    if cur.pos < n && bs[cur.pos] == '#' {
+        cur.pos += 1
+        while cur.pos < n {
+            let b: u8 = bs[cur.pos]
+            if b == '\n' { break }
+            if b == '\r' {
+                if cur.pos + 1 < n && bs[cur.pos + 1] == '\n' { break }
+                fail cfg_err("config: parse: line ${cur.line}: bare carriage return in comment")
+            }
+            if is_disallowed_control(b) {
+                fail cfg_err("config: parse: line ${cur.line}: control character in comment")
+            }
+            cur.pos += 1
+        }
+    }
+}
+
+priv fn consume_newline(bs: [u8], mut cur: Cursor) -> bool fails { ConfigError } {
+    let n: u64 = bs.len()
+    if cur.pos >= n { return false }
+    if bs[cur.pos] == '\n' {
+        cur.pos += 1
+        cur.line += 1
+        return true
+    }
+    if bs[cur.pos] == '\r' {
+        if cur.pos + 1 < n && bs[cur.pos + 1] == '\n' {
+            cur.pos += 2
+            cur.line += 1
+            return true
+        }
+        fail cfg_err("config: parse: line ${cur.line}: bare carriage return")
+    }
+    false
+}
+
+priv fn skip_ws_and_comments_multiline(bs: [u8], mut cur: Cursor) fails { ConfigError } {
+    let n: u64 = bs.len()
+    while cur.pos < n {
+        skip_inline_ws(bs, mut cur)
+        if cur.pos < n && bs[cur.pos] == '#' {
+            skip_comment(bs, mut cur)?
+        }
+        if !consume_newline(bs, mut cur)? {
+            break
+        }
+    }
+}
+
+priv fn expect_line_end(bs: [u8], mut cur: Cursor) fails { ConfigError } {
+    skip_inline_ws(bs, mut cur)
+    skip_comment(bs, mut cur)?
+    let n: u64 = bs.len()
+    if cur.pos >= n { return }
+    if consume_newline(bs, mut cur)? { return }
+    fail cfg_err("config: parse: line ${cur.line}: unexpected trailing token")
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn parse_unicode_escape(bs: [u8], mut cur: Cursor, digits: u64) -> u32 fails { ConfigError } {
+    let n: u64 = bs.len()
+    if cur.pos + digits > n {
+        fail cfg_err("config: parse: line ${cur.line}: truncated unicode escape")
+    }
+    let val: u32 = 0u32
+    for i in 0..digits {
+        let .Some(nib) = std.enc.hex_nibble(bs[cur.pos + i]) else {
+            fail cfg_err("config: parse: line ${cur.line}: invalid hex digit in unicode escape")
+        }
+        val = (val << 4u32) | nib.to_u32()
+    }
+    cur.pos += digits
+    if val > 0x10FFFFu32 || (val >= 0xD800u32 && val <= 0xDFFFu32) {
+        fail cfg_err("config: parse: line ${cur.line}: invalid unicode scalar value")
+    }
+    val
+}
+
+priv fn parse_escape_seq(bs: [u8], mut cur: Cursor, mut out: std.bytes.Bytes) fails { ConfigError } {
+    let n: u64 = bs.len()
+    if cur.pos >= n {
+        fail cfg_err("config: parse: line ${cur.line}: unterminated escape sequence")
+    }
+    let esc: u8 = bs[cur.pos]
+    cur.pos += 1
+    match esc {
+        'b' => out.push_byte(0x08u8),
+        't' => out.push_byte(0x09u8),
+        'n' => out.push_byte(0x0Au8),
+        'f' => out.push_byte(0x0Cu8),
+        'r' => out.push_byte(0x0Du8),
+        '"' => out.push_byte('"'),
+        '\\' => out.push_byte('\\'),
+        'u' => {
+            let cp: u32 = parse_unicode_escape(bs, mut cur, 4u64)?
+            push_utf8_scalar(mut out, cp)
+        }
+        'U' => {
+            let cp: u32 = parse_unicode_escape(bs, mut cur, 8u64)?
+            push_utf8_scalar(mut out, cp)
+        }
+        _ => fail cfg_err("config: parse: line ${cur.line}: invalid string escape"),
+    }
+}
+
+priv fn finish_utf8(out: std.bytes.Bytes, line: u64) -> str fails { ConfigError } {
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => fail cfg_err("config: parse: line $line: invalid UTF-8 string"),
+    }
+}
+
+priv fn parse_basic_string(bs: [u8], mut cur: Cursor) -> str fails { ConfigError } {
+    let n: u64 = bs.len()
+    // Caller ensured bs[cur.pos] == '"'.
+    cur.pos += 1
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while cur.pos < n {
+        let b: u8 = bs[cur.pos]
+        if b == '"' {
+            cur.pos += 1
+            return finish_utf8(out, cur.line)?
+        }
+        if b == '\\' {
+            cur.pos += 1
+            parse_escape_seq(bs, mut cur, mut out)?
+        } else if is_disallowed_control(b) {
+            fail cfg_err("config: parse: line ${cur.line}: invalid control character in string")
+        } else {
+            out.push_byte(b)
+            cur.pos += 1
+        }
+    }
+    fail cfg_err("config: parse: line ${cur.line}: unterminated basic string")
+}
+
+priv fn parse_multiline_basic_string(bs: [u8], mut cur: Cursor) -> str fails { ConfigError } {
+    let n: u64 = bs.len()
+    // Caller ensured bs[cur.pos..cur.pos+3] == '"""'.
+    cur.pos += 3
+    let _ = consume_newline(bs, mut cur)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while cur.pos < n {
+        let b: u8 = bs[cur.pos]
+        if b == '"' {
+            let qcount: u64 = 0u64
+            while cur.pos + qcount < n && bs[cur.pos + qcount] == '"' {
+                qcount += 1
+            }
+            if qcount < 3u64 {
+                for _ in 0..qcount { out.push_byte('"') }
+                cur.pos += qcount
+            } else if qcount <= 5u64 {
+                let extra: u64 = qcount - 3u64
+                for _ in 0..extra { out.push_byte('"') }
+                cur.pos += qcount
+                return finish_utf8(out, cur.line)?
+            } else {
+                fail cfg_err("config: parse: line ${cur.line}: too many quotes in multiline string")
+            }
+        } else if b == '\\' {
+            cur.pos += 1
+            // Check for line-ending backslash (trim whitespace + newline + following whitespace).
+            let probe: u64 = cur.pos
+            while probe < n && is_ws(bs[probe]) {
+                probe += 1
+            }
+            if probe < n && (bs[probe] == '\n' || (bs[probe] == '\r' && probe + 1 < n && bs[probe + 1] == '\n')) {
+                cur.pos = probe
+                let _ = consume_newline(bs, mut cur)?
+                while cur.pos < n {
+                    if is_ws(bs[cur.pos]) {
+                        cur.pos += 1
+                    } else if !consume_newline(bs, mut cur)? {
+                        break
+                    }
+                }
+            } else {
+                parse_escape_seq(bs, mut cur, mut out)?
+            }
+        } else if b == '\n' {
+            out.push_byte('\n')
+            cur.pos += 1
+            cur.line += 1
+        } else if b == '\r' {
+            if cur.pos + 1 < n && bs[cur.pos + 1] == '\n' {
+                out.push_byte('\r')
+                out.push_byte('\n')
+                cur.pos += 2
+                cur.line += 1
+            } else {
+                fail cfg_err("config: parse: line ${cur.line}: bare carriage return in multiline string")
+            }
+        } else if is_multiline_disallowed_control(b) {
+            fail cfg_err("config: parse: line ${cur.line}: invalid control character in multiline string")
+        } else {
+            out.push_byte(b)
+            cur.pos += 1
+        }
+    }
+    fail cfg_err("config: parse: line ${cur.line}: unterminated multiline basic string")
+}
+
+priv fn parse_literal_string(bs: [u8], mut cur: Cursor) -> str fails { ConfigError } {
+    let n: u64 = bs.len()
+    cur.pos += 1
+    let start: u64 = cur.pos
+    while cur.pos < n {
+        let b: u8 = bs[cur.pos]
+        if b == '\'' {
+            let out: str = try {
+                std.text.from_utf8_slice(bs[start..cur.pos])?
+            } catch {
+                std.Malformed { .. } => fail cfg_err("config: parse: line ${cur.line}: invalid UTF-8 literal string"),
+            }
+            cur.pos += 1
+            return out
+        }
+        if is_disallowed_control(b) {
+            fail cfg_err("config: parse: line ${cur.line}: invalid control character in literal string")
+        }
+        cur.pos += 1
+    }
+    fail cfg_err("config: parse: line ${cur.line}: unterminated literal string")
+}
+
+priv fn parse_multiline_literal_string(bs: [u8], mut cur: Cursor) -> str fails { ConfigError } {
+    let n: u64 = bs.len()
+    cur.pos += 3
+    let _ = consume_newline(bs, mut cur)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while cur.pos < n {
+        let b: u8 = bs[cur.pos]
+        if b == '\'' {
+            let qcount: u64 = 0u64
+            while cur.pos + qcount < n && bs[cur.pos + qcount] == '\'' {
+                qcount += 1
+            }
+            if qcount < 3u64 {
+                for _ in 0..qcount { out.push_byte('\'') }
+                cur.pos += qcount
+            } else if qcount <= 5u64 {
+                let extra: u64 = qcount - 3u64
+                for _ in 0..extra { out.push_byte('\'') }
+                cur.pos += qcount
+                return finish_utf8(out, cur.line)?
+            } else {
+                fail cfg_err("config: parse: line ${cur.line}: too many quotes in multiline literal string")
+            }
+        } else if b == '\n' {
+            out.push_byte('\n')
+            cur.pos += 1
+            cur.line += 1
+        } else if b == '\r' {
+            if cur.pos + 1 < n && bs[cur.pos + 1] == '\n' {
+                out.push_byte('\r')
+                out.push_byte('\n')
+                cur.pos += 2
+                cur.line += 1
+            } else {
+                fail cfg_err("config: parse: line ${cur.line}: bare carriage return in multiline literal string")
+            }
+        } else if is_multiline_disallowed_control(b) {
+            fail cfg_err("config: parse: line ${cur.line}: invalid control character in multiline literal string")
+        } else {
+            out.push_byte(b)
+            cur.pos += 1
+        }
+    }
+    fail cfg_err("config: parse: line ${cur.line}: unterminated multiline literal string")
+}
+
+priv fn parse_key_part(bs: [u8], mut cur: Cursor) -> str fails { ConfigError } {
+    let n: u64 = bs.len()
+    if cur.pos >= n {
+        fail cfg_err("config: parse: line ${cur.line}: expected key")
+    }
+    let b: u8 = bs[cur.pos]
+    if b == '"' {
+        return parse_basic_string(bs, mut cur)?
+    }
+    if b == '\'' {
+        return parse_literal_string(bs, mut cur)?
+    }
+    let start: u64 = cur.pos
+    while cur.pos < n && is_bare_key_byte(bs[cur.pos]) {
+        cur.pos += 1
+    }
+    if cur.pos == start {
+        fail cfg_err("config: parse: line ${cur.line}: expected key")
+    }
+    try {
+        std.text.from_utf8_slice(bs[start..cur.pos])?
+    } catch {
+        std.Malformed { .. } => fail cfg_err("config: parse: line ${cur.line}: invalid key"),
+    }
+}
+
+priv fn parse_key_path(bs: [u8], mut cur: Cursor) -> Vec<str> fails { ConfigError } {
+    let parts: Vec<str> = []
+    let n: u64 = bs.len()
+    while true {
+        skip_inline_ws(bs, mut cur)
+        let part: str = parse_key_part(bs, mut cur)?
+        parts.push(move part)
+        skip_inline_ws(bs, mut cur)
+        if cur.pos < n && bs[cur.pos] == '.' {
+            cur.pos += 1
+            continue
+        }
+        break
+    }
+    parts
+}
+
+priv fn parse_prefixed_int(tok: [u8], base: u64, line: u64) -> i64 fails { ConfigError } {
+    let n: u64 = tok.len()
+    if n <= 2u64 {
+        fail cfg_err("config: parse: line $line: invalid integer literal")
+    }
+    let acc: u64 = 0u64
+    let prev_us: bool = true
+    let digits: u64 = 0u64
+    let i: u64 = 2u64
+    while i < n {
+        let b: u8 = tok[i]
+        if b == '_' {
+            if prev_us || i + 1 == n {
+                fail cfg_err("config: parse: line $line: invalid underscore in integer")
+            }
+            prev_us = true
+            i += 1
+            continue
+        }
+        prev_us = false
+        let d_opt: Option<u64> = if base == 16u64 {
+            match std.enc.hex_nibble(b) {
+                .Some(v) => .Some(v.to_u64()),
+                .None => .None,
+            }
+        } else if base == 8u64 {
+            if b >= '0' && b <= '7' { .Some((b - '0').to_u64()) } else { .None }
+        } else {
+            if b == '0' || b == '1' { .Some((b - '0').to_u64()) } else { .None }
+        }
+        let .Some(d) = d_opt else {
+            fail cfg_err("config: parse: line $line: invalid digit in integer literal")
+        }
+        let max_i64: u64 = 9_223_372_036_854_775_807u64
+        if acc > (max_i64 - d) / base {
+            fail cfg_err("config: parse: line $line: integer overflow")
+        }
+        acc = acc * base + d
+        digits += 1
+        i += 1
+    }
+    if digits == 0u64 {
+        fail cfg_err("config: parse: line $line: empty integer literal")
+    }
+    acc.to_i64()
+}
+
+priv fn strip_decimal_underscores(tok: [u8], start: u64, end: u64, line: u64) -> str fails { ConfigError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+    let prev_digit: bool = false
+    let i: u64 = start
+    while i < end {
+        let b: u8 = tok[i]
+        if b == '_' {
+            if !prev_digit || i + 1 >= end {
+                fail cfg_err("config: parse: line $line: invalid underscore in number")
+            }
+            let next: u8 = tok[i + 1]
+            if next < '0' || next > '9' {
+                fail cfg_err("config: parse: line $line: invalid underscore in number")
+            }
+            prev_digit = false
+        } else if b >= '0' && b <= '9' {
+            out.push_byte(b)
+            prev_digit = true
+        } else {
+            out.push_byte(b)
+            prev_digit = false
+        }
+        i += 1
+    }
+    finish_utf8(out, line)?
+}
+
+priv fn parse_number_or_bool(bs: [u8], mut cur: Cursor) -> TomlRef fails { ConfigError } {
+    let n: u64 = bs.len()
+    let start: u64 = cur.pos
+    while cur.pos < n && !is_value_delim(bs[cur.pos]) {
+        cur.pos += 1
+    }
+    let tok: [u8] = bs[start..cur.pos]
+    let tn: u64 = tok.len()
+    if tn == 0u64 {
+        fail cfg_err("config: parse: line ${cur.line}: expected value")
+    }
+    let tok_str: str = try {
+        std.text.from_utf8_slice(tok)?
+    } catch {
+        std.Malformed { .. } => fail cfg_err("config: parse: line ${cur.line}: invalid token"),
+    }
+    if tok_str == "true" { return TomlRef.Bool(true) }
+    if tok_str == "false" { return TomlRef.Bool(false) }
+
+    // Special float literals.
+    if tok_str == "inf" || tok_str == "+inf" || tok_str == "-inf"
+        || tok_str == "nan" || tok_str == "+nan" || tok_str == "-nan"
+    {
+        let f: f64 = try {
+            std.num.parse_f64(tok_str)?
+        } catch {
+            std.Malformed { .. } => fail cfg_err("config: parse: line ${cur.line}: invalid float"),
+        }
+        return TomlRef.Float(f)
+    }
+
+    // Prefixed integers (0x, 0o, 0b — no sign allowed per TOML 1.0).
+    if tn >= 2u64 && tok[0] == '0' {
+        if tok[1] == 'x' { return TomlRef.Int(parse_prefixed_int(tok, 16u64, cur.line)?) }
+        if tok[1] == 'o' { return TomlRef.Int(parse_prefixed_int(tok, 8u64, cur.line)?) }
+        if tok[1] == 'b' { return TomlRef.Int(parse_prefixed_int(tok, 2u64, cur.line)?) }
+    }
+
+    // Detect float vs decimal integer.
+    let has_dot: bool = false
+    let has_exp: bool = false
+    let dot_idx: u64 = tn
+    let exp_idx: u64 = tn
+    for i in 0..tn {
+        let b: u8 = tok[i]
+        if b == '.' {
+            if has_dot || has_exp {
+                fail cfg_err("config: parse: line ${cur.line}: invalid float literal")
+            }
+            has_dot = true
+            dot_idx = i
+        } else if b == 'e' || b == 'E' {
+            if has_exp {
+                fail cfg_err("config: parse: line ${cur.line}: invalid float literal")
+            }
+            has_exp = true
+            exp_idx = i
+        }
+    }
+
+    let num_start: u64 = if tok[0] == '+' || tok[0] == '-' { 1u64 } else { 0u64 }
+    if num_start >= tn || tok[num_start] < '0' || tok[num_start] > '9' {
+        fail cfg_err("config: parse: line ${cur.line}: invalid value \"$tok_str\"")
+    }
+
+    if has_dot || has_exp {
+        // TOML requires at least one digit immediately before and after '.'.
+        let int_end: u64 = if has_dot { dot_idx } else { exp_idx }
+        if int_end == num_start {
+            fail cfg_err("config: parse: line ${cur.line}: invalid float literal")
+        }
+        // Reject leading zero in integer part like 01.5.
+        if int_end - num_start > 1u64 && tok[num_start] == '0' {
+            fail cfg_err("config: parse: line ${cur.line}: leading zero in float literal")
+        }
+        if has_dot {
+            let frac_start: u64 = dot_idx + 1u64
+            let frac_end: u64 = if has_exp { exp_idx } else { tn }
+            if frac_start >= frac_end || tok[frac_start] < '0' || tok[frac_start] > '9' {
+                fail cfg_err("config: parse: line ${cur.line}: invalid float fraction")
+            }
+        }
+        if has_exp {
+            let e_pos: u64 = exp_idx + 1u64
+            if e_pos < tn && (tok[e_pos] == '+' || tok[e_pos] == '-') {
+                e_pos += 1
+            }
+            if e_pos >= tn || tok[e_pos] < '0' || tok[e_pos] > '9' {
+                fail cfg_err("config: parse: line ${cur.line}: invalid float exponent")
+            }
+        }
+        let clean: str = strip_decimal_underscores(tok, 0u64, tn, cur.line)?
+        let f: f64 = try {
+            std.num.parse_f64(clean)?
+        } catch {
+            std.Malformed { .. } => fail cfg_err("config: parse: line ${cur.line}: invalid float \"$tok_str\""),
+        }
+        return TomlRef.Float(f)
+    }
+
+    // Decimal integer.
+    if tn - num_start > 1u64 && tok[num_start] == '0' {
+        fail cfg_err("config: parse: line ${cur.line}: leading zero in integer literal")
+    }
+    let strip_start: u64 = if tok[0] == '+' { 1u64 } else { 0u64 }
+    let clean_int: str = strip_decimal_underscores(tok, strip_start, tn, cur.line)?
+    let v: i64 = try {
+        std.num.parse_i64(clean_int)?
+    } catch {
+        std.Malformed { .. } => fail cfg_err("config: parse: line ${cur.line}: invalid integer \"$tok_str\""),
+        std.Overflow { .. } => fail cfg_err("config: parse: line ${cur.line}: integer overflow \"$tok_str\""),
+    }
+    TomlRef.Int(v)
+}
+
+priv fn insert_dotted_value(
+    mut doc: TomlDoc,
+    root_tid: u64,
+    parts: Vec<str>,
+    val: TomlRef,
+    line: u64,
+) fails { ConfigError } {
+    let pn: u64 = parts.len()
+    if pn == 0u64 {
+        fail cfg_err("config: parse: line $line: empty key")
+    }
+    let cur_tid: u64 = root_tid
+    for i in 0..pn - 1u64 {
+        let seg: str = parts[i].clone()
+        match table_lookup(doc, cur_tid, seg) {
+            .None => {
+                let child: u64 = doc_add_table(mut doc, false, false, false, true)
+                table_insert(mut doc, cur_tid, move seg, TomlRef.Table(child), line)?
+                cur_tid = child
+            }
+            .Some(.Table(t)) => {
+                if doc.tables[t].inline {
+                    fail cfg_err("config: parse: line $line: cannot extend inline table")
+                }
+                cur_tid = t
+            }
+            .Some(_) => {
+                fail cfg_err("config: parse: line $line: key \"$seg\" is not a table")
+            }
+        }
+    }
+    let leaf: str = parts[pn - 1u64].clone()
+    table_insert(mut doc, cur_tid, move leaf, val, line)?
+}
+
+priv fn parse_value(
+    bs: [u8],
+    mut cur: Cursor,
+    mut doc: TomlDoc,
+    depth: u64,
+) -> TomlRef fails { ConfigError } {
+    if depth > MAX_TOML_DEPTH {
+        fail cfg_err("config: parse: line ${cur.line}: nesting depth exceeded")
+    }
+    skip_inline_ws(bs, mut cur)
+    let n: u64 = bs.len()
+    if cur.pos >= n {
+        fail cfg_err("config: parse: line ${cur.line}: expected value")
+    }
+    let b: u8 = bs[cur.pos]
+    if b == '"' {
+        let s: str = if cur.pos + 2 < n && bs[cur.pos + 1] == '"' && bs[cur.pos + 2] == '"' {
+            parse_multiline_basic_string(bs, mut cur)?
+        } else {
+            parse_basic_string(bs, mut cur)?
+        }
+        return doc_add_str(mut doc, move s)
+    }
+    if b == '\'' {
+        let s: str = if cur.pos + 2 < n && bs[cur.pos + 1] == '\'' && bs[cur.pos + 2] == '\'' {
+            parse_multiline_literal_string(bs, mut cur)?
+        } else {
+            parse_literal_string(bs, mut cur)?
+        }
+        return doc_add_str(mut doc, move s)
+    }
+    if b == '[' {
+        cur.pos += 1
+        let items: Vec<TomlRef> = []
+        while true {
+            skip_ws_and_comments_multiline(bs, mut cur)?
+            if cur.pos >= n {
+                fail cfg_err("config: parse: line ${cur.line}: unterminated array")
+            }
+            if bs[cur.pos] == ']' {
+                cur.pos += 1
+                break
+            }
+            let item: TomlRef = parse_value(bs, mut cur, mut doc, depth + 1u64)?
+            items.push(item)
+            skip_ws_and_comments_multiline(bs, mut cur)?
+            if cur.pos >= n {
+                fail cfg_err("config: parse: line ${cur.line}: unterminated array")
+            }
+            if bs[cur.pos] == ',' {
+                cur.pos += 1
+                continue
+            }
+            if bs[cur.pos] == ']' {
+                cur.pos += 1
+                break
+            }
+            fail cfg_err("config: parse: line ${cur.line}: expected ',' or ']' in array")
+        }
+        return doc_add_array(mut doc, move items)
+    }
+    if b == '{' {
+        cur.pos += 1
+        let tid: u64 = doc_add_table(mut doc, true, true, false, false)
+        skip_inline_ws(bs, mut cur)
+        if cur.pos < n && bs[cur.pos] == '}' {
+            cur.pos += 1
+            return TomlRef.Table(tid)
+        }
+        while true {
+            skip_inline_ws(bs, mut cur)
+            let parts: Vec<str> = parse_key_path(bs, mut cur)?
+            skip_inline_ws(bs, mut cur)
+            if cur.pos >= n || bs[cur.pos] != '=' {
+                fail cfg_err("config: parse: line ${cur.line}: expected '=' in inline table")
+            }
+            cur.pos += 1
+            let val: TomlRef = parse_value(bs, mut cur, mut doc, depth + 1u64)?
+            insert_dotted_value(mut doc, tid, parts, val, cur.line)?
+            skip_inline_ws(bs, mut cur)
+            if cur.pos >= n {
+                fail cfg_err("config: parse: line ${cur.line}: unterminated inline table")
+            }
+            if bs[cur.pos] == ',' {
+                cur.pos += 1
+                continue
+            }
+            if bs[cur.pos] == '}' {
+                cur.pos += 1
+                break
+            }
+            fail cfg_err("config: parse: line ${cur.line}: expected ',' or '}' in inline table")
+        }
+        return TomlRef.Table(tid)
+    }
+    parse_number_or_bool(bs, mut cur)?
+}
+
+priv fn navigate_header_parent(
+    mut doc: TomlDoc,
+    parts: Vec<str>,
+    line: u64,
+) -> u64 fails { ConfigError } {
+    let pn: u64 = parts.len()
+    let cur_tid: u64 = 0u64
+    for i in 0..pn - 1u64 {
+        let seg: str = parts[i].clone()
+        match table_lookup(doc, cur_tid, seg) {
+            .None => {
+                let child: u64 = doc_add_table(mut doc, false, false, false, false)
+                table_insert(mut doc, cur_tid, move seg, TomlRef.Table(child), line)?
+                cur_tid = child
+            }
+            .Some(.Table(t)) => {
+                if doc.tables[t].inline {
+                    fail cfg_err("config: parse: line $line: cannot extend inline table \"$seg\"")
+                }
+                cur_tid = t
+            }
+            .Some(.ArrayOfTables(aid)) => {
+                let alen: u64 = doc.aots[aid].len()
+                if alen == 0u64 {
+                    fail cfg_err("config: parse: line $line: empty array of tables \"$seg\"")
+                }
+                cur_tid = doc.aots[aid][alen - 1u64]
+            }
+            .Some(_) => {
+                fail cfg_err("config: parse: line $line: key \"$seg\" is not a table")
+            }
+        }
+    }
+    cur_tid
+}
+
+priv fn parse_toml(raw: str) -> TomlDoc fails { ConfigError } {
+    let bs: [u8] = raw
+    let n: u64 = bs.len()
+    let cur: Cursor = Cursor { pos: 0u64, line: 1u64 }
+    let doc: TomlDoc = new_toml_doc()
+    let cur_table: u64 = 0u64
+
+    while true {
+        skip_ws_and_comments_multiline(bs, mut cur)?
+        if cur.pos >= n { break }
+
+        if bs[cur.pos] == '[' {
+            let is_aot: bool = cur.pos + 1 < n && bs[cur.pos + 1] == '['
+            cur.pos += if is_aot { 2u64 } else { 1u64 }
+            let parts: Vec<str> = parse_key_path(bs, mut cur)?
+            skip_inline_ws(bs, mut cur)
+            if is_aot {
+                if cur.pos + 1 >= n || bs[cur.pos] != ']' || bs[cur.pos + 1] != ']' {
+                    fail cfg_err("config: parse: line ${cur.line}: expected ']]' to close array table header")
+                }
+                cur.pos += 2
+            } else {
+                if cur.pos >= n || bs[cur.pos] != ']' {
+                    fail cfg_err("config: parse: line ${cur.line}: expected ']' to close table header")
+                }
+                cur.pos += 1
+            }
+            expect_line_end(bs, mut cur)?
+
+            let parent_tid: u64 = navigate_header_parent(mut doc, parts, cur.line)?
+            let leaf: str = parts[parts.len() - 1u64].clone()
+            if is_aot {
+                match table_lookup(doc, parent_tid, leaf) {
+                    .None => {
+                        let new_tid: u64 = doc_add_table(mut doc, true, false, true, false)
+                        let aid: u64 = doc_add_aot(mut doc, new_tid)
+                        table_insert(mut doc, parent_tid, move leaf, TomlRef.ArrayOfTables(aid), cur.line)?
+                        cur_table = new_tid
+                    }
+                    .Some(.ArrayOfTables(aid)) => {
+                        let new_tid: u64 = doc_add_table(mut doc, true, false, true, false)
+                        doc.aots[aid].push(new_tid)
+                        cur_table = new_tid
+                    }
+                    .Some(_) => {
+                        fail cfg_err("config: parse: line ${cur.line}: cannot redefine \"$leaf\" as array of tables")
+                    }
+                }
+            } else {
+                match table_lookup(doc, parent_tid, leaf) {
+                    .None => {
+                        let new_tid: u64 = doc_add_table(mut doc, true, false, false, false)
+                        table_insert(mut doc, parent_tid, move leaf, TomlRef.Table(new_tid), cur.line)?
+                        cur_table = new_tid
+                    }
+                    .Some(.Table(t)) => {
+                        if doc.tables[t].explicit || doc.tables[t].inline || doc.tables[t].from_aot || doc.tables[t].from_dotted {
+                            fail cfg_err("config: parse: line ${cur.line}: duplicate table \"$leaf\"")
+                        }
+                        doc.tables[t].explicit = true
+                        cur_table = t
+                    }
+                    .Some(_) => {
+                        fail cfg_err("config: parse: line ${cur.line}: cannot redefine \"$leaf\" as table")
+                    }
+                }
+            }
+        } else {
+            let parts: Vec<str> = parse_key_path(bs, mut cur)?
+            skip_inline_ws(bs, mut cur)
+            if cur.pos >= n || bs[cur.pos] != '=' {
+                fail cfg_err("config: parse: line ${cur.line}: expected '=' after key")
+            }
+            cur.pos += 1
+            let val: TomlRef = parse_value(bs, mut cur, mut doc, 0u64)?
+            expect_line_end(bs, mut cur)?
+            insert_dotted_value(mut doc, cur_table, parts, val, cur.line)?
+        }
+    }
+
+    doc
+}
+
+// ---------------------------------------------------------------------------
+// Typed TOML Value Extractors (Strict `deny_unknown_fields`)
+// ---------------------------------------------------------------------------
+
+priv fn expect_str(doc: TomlDoc, val: TomlRef, field: str) -> str fails { ConfigError } {
+    match val {
+        .Str(sid) => doc.strings[sid].clone(),
+        _ => fail cfg_err("config: parse: field \"$field\" must be a string"),
+    }
+}
+
+priv fn expect_bool(val: TomlRef, field: str) -> bool fails { ConfigError } {
+    match val {
+        .Bool(b) => b,
+        _ => fail cfg_err("config: parse: field \"$field\" must be a boolean"),
+    }
+}
+
+priv fn expect_u64(val: TomlRef, field: str) -> u64 fails { ConfigError } {
+    match val {
+        .Int(v) => {
+            if v < 0 {
+                fail cfg_err("config: parse: field \"$field\" must be non-negative")
+            }
+            v.to_u64()
+        }
+        _ => fail cfg_err("config: parse: field \"$field\" must be an integer"),
+    }
+}
+
+priv fn expect_f64(val: TomlRef, field: str) -> f64 fails { ConfigError } {
+    match val {
+        .Float(f) => f,
+        .Int(v) => v.to_f64(),
+        _ => fail cfg_err("config: parse: field \"$field\" must be a number"),
+    }
+}
+
+priv fn expect_table(val: TomlRef, field: str) -> u64 fails { ConfigError } {
+    match val {
+        .Table(tid) => tid,
+        _ => fail cfg_err("config: parse: field \"$field\" must be a table"),
+    }
+}
+
+priv fn expect_str_vec(doc: TomlDoc, val: TomlRef, field: str) -> Vec<str> fails { ConfigError } {
+    match val {
+        .Array(aid) => {
+            let n: u64 = doc.arrays[aid].len()
+            let out: Vec<str> = Vec.with_capacity<str>(n)
+            for i in 0..n {
+                let s: str = expect_str(doc, doc.arrays[aid][i], field)?
+                out.push(move s)
+            }
+            out
+        }
+        _ => fail cfg_err("config: parse: field \"$field\" must be an array of strings"),
+    }
+}
+
+priv fn expect_u16_vec(doc: TomlDoc, val: TomlRef, field: str) -> Vec<u16> fails { ConfigError } {
+    match val {
+        .Array(aid) => {
+            let n: u64 = doc.arrays[aid].len()
+            let out: Vec<u16> = Vec.with_capacity<u16>(n)
+            for i in 0..n {
+                let v: u64 = expect_u64(doc.arrays[aid][i], field)?
+                if v > 65535u64 {
+                    fail cfg_err("config: parse: field \"$field\" entry $v exceeds u16::MAX")
+                }
+                out.push(v.to_u16())
+            }
+            out
+        }
+        _ => fail cfg_err("config: parse: field \"$field\" must be an array of ports"),
+    }
+}
+
+priv fn expect_duration_ns(doc: TomlDoc, val: TomlRef, field: str) -> u64 fails { ConfigError } {
+    match val {
+        .Str(sid) => {
+            let raw: str = doc.strings[sid].clone()
+            try {
+                egress.policy.parse_go_duration(raw)?
+            } catch {
+                egress.policy.PolicyError { msg } => fail cfg_err("config: parse: field \"$field\": $msg"),
+            }
+        }
+        .Int(v) => {
+            if v < 0 {
+                fail cfg_err("config: parse: field \"$field\" duration must be non-negative")
+            }
+            v.to_u64()
+        }
+        _ => fail cfg_err("config: parse: field \"$field\" must be a duration string or integer nanoseconds"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Struct Decoders (exact `deny_unknown_fields` parity with `src/config.rs`)
+// ---------------------------------------------------------------------------
+
+priv struct RawSocks5Config {
+    url: str,
+    country: str,
+    city: str,
+    sessions: u64,
+}
+
+priv struct RawProvider {
+    provider_type: str,
+    enabled: Option<bool>,
+    id: str,
+    catalog: Option<CatalogConfig>,
+    relays: Option<RelayConfig>,
+    entries: Option<EntryConfig>,
+    socks5: Option<RawSocks5Config>,
+    tor: Option<TorConfig>,
+}
+
+priv fn decode_mode(doc: TomlDoc, val: TomlRef) -> Mode fails { ConfigError } {
+    let s: str = expect_str(doc, val, "mode")?
+    match s {
+        "wireguard" => Mode.Wireguard,
+        "relay-socks" => Mode.RelaySocks,
+        _ => fail cfg_err("config: parse: invalid mode \"$s\" (expected \"wireguard\" or \"relay-socks\")"),
+    }
+}
+
+priv fn decode_listen(doc: TomlDoc, tid: u64) -> ListenConfig fails { ConfigError } {
+    let cfg: ListenConfig = ListenConfig.default()
+    let n: u64 = doc.tables[tid].keys.len()
+    for i in 0..n {
+        let k: str = doc.tables[tid].keys[i].clone()
+        let v: TomlRef = doc.tables[tid].vals[i]
+        match k {
+            "socks5" => cfg.socks5 = expect_str(doc, v, "listen.socks5")?,
+            "http" => cfg.http = expect_str(doc, v, "listen.http")?,
+            "control" => cfg.control = expect_str(doc, v, "listen.control")?,
+            _ => fail cfg_err("config: parse: unknown field \"listen.$k\""),
+        }
+    }
+    cfg
+}
+
+priv fn decode_access(doc: TomlDoc, tid: u64) -> AccessConfig fails { ConfigError } {
+    let cfg: AccessConfig = AccessConfig.default()
+    let n: u64 = doc.tables[tid].keys.len()
+    for i in 0..n {
+        let k: str = doc.tables[tid].keys[i].clone()
+        let v: TomlRef = doc.tables[tid].vals[i]
+        match k {
+            "allowed_clients" => cfg.allowed_clients = expect_str_vec(doc, v, "access.allowed_clients")?,
+            "password" => cfg.password = expect_str(doc, v, "access.password")?,
+            "password_file" => cfg.password_file = expect_str(doc, v, "access.password_file")?,
+            "require_auth" => cfg.require_auth = expect_bool(v, "access.require_auth")?,
+            "require_policy" => cfg.require_policy = expect_bool(v, "access.require_policy")?,
+            "control_token" => cfg.control_token = expect_str(doc, v, "access.control_token")?,
+            "control_token_file" => cfg.control_token_file = expect_str(doc, v, "access.control_token_file")?,
+            _ => fail cfg_err("config: parse: unknown field \"access.$k\""),
+        }
+    }
+    cfg
+}
+
+priv fn decode_pool(doc: TomlDoc, tid: u64) -> PoolConfig fails { ConfigError } {
+    let cfg: PoolConfig = PoolConfig.default()
+    let n: u64 = doc.tables[tid].keys.len()
+    for i in 0..n {
+        let k: str = doc.tables[tid].keys[i].clone()
+        let v: TomlRef = doc.tables[tid].vals[i]
+        match k {
+            "max_active" => cfg.max_active = expect_u64(v, "pool.max_active")?,
+            "preopen" => cfg.preopen = expect_u64(v, "pool.preopen")?,
+            "max_conns_per_exit" => cfg.max_conns_per_exit = expect_u64(v, "pool.max_conns_per_exit")?,
+            "max_concurrent_conns" => cfg.max_concurrent_conns = expect_u64(v, "pool.max_concurrent_conns")?,
+            "session_ttl" => cfg.session_ttl_ns = expect_duration_ns(doc, v, "pool.session_ttl")?,
+            "max_session_ttl" => cfg.max_session_ttl_ns = expect_duration_ns(doc, v, "pool.max_session_ttl")?,
+            "max_sessions" => cfg.max_sessions = expect_u64(v, "pool.max_sessions")?,
+            "batch_ttl" => cfg.batch_ttl_ns = expect_duration_ns(doc, v, "pool.batch_ttl")?,
+            "max_batch_ttl" => cfg.max_batch_ttl_ns = expect_duration_ns(doc, v, "pool.max_batch_ttl")?,
+            "max_unique_batches" => cfg.max_unique_batches = expect_u64(v, "pool.max_unique_batches")?,
+            "cooldown" => cfg.cooldown_ns = expect_duration_ns(doc, v, "pool.cooldown")?,
+            "preferred_ttl" => cfg.preferred_ttl_ns = expect_duration_ns(doc, v, "pool.preferred_ttl")?,
+            "preferred_max" => cfg.preferred_max = expect_u64(v, "pool.preferred_max")?,
+            "idle_timeout" => cfg.idle_timeout_ns = expect_duration_ns(doc, v, "pool.idle_timeout")?,
+            "handshake_timeout" => cfg.handshake_timeout_ns = expect_duration_ns(doc, v, "pool.handshake_timeout")?,
+            "dial_attempts" => cfg.dial_attempts = expect_u64(v, "pool.dial_attempts")?,
+            "failure_backoff" => cfg.failure_backoff_ns = expect_duration_ns(doc, v, "pool.failure_backoff")?,
+            "new_tunnels_per_window" => cfg.new_tunnels_per_window = expect_u64(v, "pool.new_tunnels_per_window")?,
+            "new_tunnel_window" => cfg.new_tunnel_window_ns = expect_duration_ns(doc, v, "pool.new_tunnel_window")?,
+            "entry_explore_rate" => cfg.entry_explore_rate = expect_f64(v, "pool.entry_explore_rate")?,
+            "stable_entry_routing" => cfg.stable_entry_routing = expect_bool(v, "pool.stable_entry_routing")?,
+            "dial_timeout" => cfg.dial_timeout_ns = expect_duration_ns(doc, v, "pool.dial_timeout")?,
+            "relay_idle_timeout" => cfg.relay_idle_timeout_ns = expect_duration_ns(doc, v, "pool.relay_idle_timeout")?,
+            "ip_check_url" => cfg.ip_check_url = expect_str(doc, v, "pool.ip_check_url")?,
+            "ip_check_timeout" => cfg.ip_check_timeout_ns = expect_duration_ns(doc, v, "pool.ip_check_timeout")?,
+            "ip_refresh_interval" => cfg.ip_refresh_interval_ns = expect_duration_ns(doc, v, "pool.ip_refresh_interval")?,
+            "ip_check_concurrency" => cfg.ip_check_concurrency = expect_u64(v, "pool.ip_check_concurrency")?,
+            _ => fail cfg_err("config: parse: unknown field \"pool.$k\""),
+        }
+    }
+    cfg
+}
+
+priv fn decode_destinations(doc: TomlDoc, tid: u64) -> DestinationConfig fails { ConfigError } {
+    let cfg: DestinationConfig = DestinationConfig.default()
+    let n: u64 = doc.tables[tid].keys.len()
+    for i in 0..n {
+        let k: str = doc.tables[tid].keys[i].clone()
+        let v: TomlRef = doc.tables[tid].vals[i]
+        match k {
+            "denied_cidrs" => cfg.denied_cidrs = .Some(expect_str_vec(doc, v, "destinations.denied_cidrs")?),
+            "allowed_ports" => cfg.allowed_ports = expect_u16_vec(doc, v, "destinations.allowed_ports")?,
+            _ => fail cfg_err("config: parse: unknown field \"destinations.$k\""),
+        }
+    }
+    cfg
+}
+
+priv fn decode_log(doc: TomlDoc, tid: u64) -> LogConfig fails { ConfigError } {
+    let cfg: LogConfig = LogConfig.default()
+    let n: u64 = doc.tables[tid].keys.len()
+    for i in 0..n {
+        let k: str = doc.tables[tid].keys[i].clone()
+        let v: TomlRef = doc.tables[tid].vals[i]
+        match k {
+            "level" => cfg.level = expect_str(doc, v, "log.level")?,
+            "format" => cfg.format = expect_str(doc, v, "log.format")?,
+            _ => fail cfg_err("config: parse: unknown field \"log.$k\""),
+        }
+    }
+    cfg
+}
+
+priv fn decode_catalog(doc: TomlDoc, tid: u64) -> CatalogConfig fails { ConfigError } {
+    let cfg: CatalogConfig = CatalogConfig.default()
+    let n: u64 = doc.tables[tid].keys.len()
+    for i in 0..n {
+        let k: str = doc.tables[tid].keys[i].clone()
+        let v: TomlRef = doc.tables[tid].vals[i]
+        match k {
+            "path" => cfg.path = expect_str(doc, v, "providers.catalog.path")?,
+            _ => fail cfg_err("config: parse: unknown field \"providers.catalog.$k\""),
+        }
+    }
+    cfg
+}
+
+priv fn decode_relays(doc: TomlDoc, tid: u64) -> RelayConfig fails { ConfigError } {
+    let cfg: RelayConfig = RelayConfig.default()
+    let n: u64 = doc.tables[tid].keys.len()
+    for i in 0..n {
+        let k: str = doc.tables[tid].keys[i].clone()
+        let v: TomlRef = doc.tables[tid].vals[i]
+        match k {
+            "url" => cfg.url = expect_str(doc, v, "providers.relays.url")?,
+            "cache" => cfg.cache = expect_str(doc, v, "providers.relays.cache")?,
+            "refresh" => cfg.refresh_ns = expect_duration_ns(doc, v, "providers.relays.refresh")?,
+            _ => fail cfg_err("config: parse: unknown field \"providers.relays.$k\""),
+        }
+    }
+    cfg
+}
+
+priv fn decode_entries(doc: TomlDoc, tid: u64) -> EntryConfig fails { ConfigError } {
+    let cfg: EntryConfig = EntryConfig.default()
+    let n: u64 = doc.tables[tid].keys.len()
+    for i in 0..n {
+        let k: str = doc.tables[tid].keys[i].clone()
+        let v: TomlRef = doc.tables[tid].vals[i]
+        match k {
+            "slots" => cfg.slots = expect_str_vec(doc, v, "providers.entries.slots")?,
+            "auto" => cfg.auto = expect_u64(v, "providers.entries.auto")?,
+            _ => fail cfg_err("config: parse: unknown field \"providers.entries.$k\""),
+        }
+    }
+    cfg
+}
+
+priv fn decode_raw_socks5(doc: TomlDoc, tid: u64) -> RawSocks5Config fails { ConfigError } {
+    let url: Option<str> = .None
+    let country: str = ""
+    let city: str = ""
+    let sessions: u64 = 0u64
+    let n: u64 = doc.tables[tid].keys.len()
+    for i in 0..n {
+        let k: str = doc.tables[tid].keys[i].clone()
+        let v: TomlRef = doc.tables[tid].vals[i]
+        match k {
+            "url" => url = .Some(expect_str(doc, v, "providers.socks5.url")?),
+            "country" => country = expect_str(doc, v, "providers.socks5.country")?,
+            "city" => city = expect_str(doc, v, "providers.socks5.city")?,
+            "sessions" => sessions = expect_u64(v, "providers.socks5.sessions")?,
+            _ => fail cfg_err("config: parse: unknown field \"providers.socks5.$k\""),
+        }
+    }
+    let .Some(u) = url else {
+        fail cfg_err("config: parse: missing field \"providers.socks5.url\"")
+    }
+    RawSocks5Config {
+        url: move u,
+        country: move country,
+        city: move city,
+        sessions,
+    }
+}
+
+priv fn decode_tor(doc: TomlDoc, tid: u64) -> TorConfig fails { ConfigError } {
+    let cfg: TorConfig = TorConfig.default()
+    let n: u64 = doc.tables[tid].keys.len()
+    for i in 0..n {
+        let k: str = doc.tables[tid].keys[i].clone()
+        let v: TomlRef = doc.tables[tid].vals[i]
+        match k {
+            "state_dir" => cfg.state_dir = expect_str(doc, v, "providers.tor.state_dir")?,
+            "cache_dir" => cfg.cache_dir = expect_str(doc, v, "providers.tor.cache_dir")?,
+            "sessions" => cfg.sessions = expect_u64(v, "providers.tor.sessions")?,
+            "bootstrap_timeout" => cfg.bootstrap_timeout_ns = expect_duration_ns(doc, v, "providers.tor.bootstrap_timeout")?,
+            "country" => cfg.country = expect_str(doc, v, "providers.tor.country")?,
+            _ => fail cfg_err("config: parse: unknown field \"providers.tor.$k\""),
+        }
+    }
+    cfg
+}
+
+priv fn decode_raw_provider(doc: TomlDoc, tid: u64) -> RawProvider fails { ConfigError } {
+    let provider_type: Option<str> = .None
+    let enabled: Option<bool> = .None
+    let id: Option<str> = .None
+    let catalog: Option<CatalogConfig> = .None
+    let relays: Option<RelayConfig> = .None
+    let entries: Option<EntryConfig> = .None
+    let socks5: Option<RawSocks5Config> = .None
+    let tor: Option<TorConfig> = .None
+
+    let n: u64 = doc.tables[tid].keys.len()
+    for i in 0..n {
+        let k: str = doc.tables[tid].keys[i].clone()
+        let v: TomlRef = doc.tables[tid].vals[i]
+        match k {
+            "type" => provider_type = .Some(expect_str(doc, v, "providers.type")?),
+            "enabled" => enabled = .Some(expect_bool(v, "providers.enabled")?),
+            "id" => id = .Some(expect_str(doc, v, "providers.id")?),
+            "catalog" => {
+                let sub: u64 = expect_table(v, "providers.catalog")?
+                catalog = .Some(decode_catalog(doc, sub)?)
+            }
+            "relays" => {
+                let sub: u64 = expect_table(v, "providers.relays")?
+                relays = .Some(decode_relays(doc, sub)?)
+            }
+            "entries" => {
+                let sub: u64 = expect_table(v, "providers.entries")?
+                entries = .Some(decode_entries(doc, sub)?)
+            }
+            "socks5" => {
+                let sub: u64 = expect_table(v, "providers.socks5")?
+                socks5 = .Some(decode_raw_socks5(doc, sub)?)
+            }
+            "tor" => {
+                let sub: u64 = expect_table(v, "providers.tor")?
+                tor = .Some(decode_tor(doc, sub)?)
+            }
+            _ => fail cfg_err("config: parse: unknown field \"providers.$k\""),
+        }
+    }
+
+    let .Some(pt) = provider_type else {
+        fail cfg_err("config: parse: missing field \"providers.type\"")
+    }
+    let .Some(pid) = id else {
+        fail cfg_err("config: parse: missing field \"providers.id\"")
+    }
+    RawProvider {
+        provider_type: move pt,
+        enabled,
+        id: move pid,
+        catalog: move catalog,
+        relays: move relays,
+        entries: move entries,
+        socks5: move socks5,
+        tor: move tor,
+    }
+}
+
+priv fn decode_providers_list(doc: TomlDoc, val: TomlRef) -> Vec<RawProvider> fails { ConfigError } {
+    let out: Vec<RawProvider> = []
+    match val {
+        .ArrayOfTables(aid) => {
+            let n: u64 = doc.aots[aid].len()
+            for i in 0..n {
+                let tid: u64 = doc.aots[aid][i]
+                out.push(decode_raw_provider(doc, tid)?)
+            }
+        }
+        .Array(aid) => {
+            let n: u64 = doc.arrays[aid].len()
+            for i in 0..n {
+                let tid: u64 = expect_table(doc.arrays[aid][i], "providers")?
+                out.push(decode_raw_provider(doc, tid)?)
+            }
+        }
+        _ => fail cfg_err("config: parse: field \"providers\" must be an array of tables"),
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Path Resolution, SOCKS5 URL Parsing, and Provider Normalization
+// ---------------------------------------------------------------------------
+
+priv fn resolve_path(base_dir: str, p: str) -> str {
+    if p.is_empty() { return "" }
+    if std.path.is_abs(p) { return p.clone() }
+    std.path.join(base_dir, p)
+}
+
+priv fn parse_u16_port_strict(s: [u8]) -> u16 fails { ConfigError } {
+    let n: u64 = s.len()
+    if n == 0u64 || n > 5u64 {
+        fail cfg_err("config: socks5 provider url is invalid")
+    }
+    let val: u64 = 0u64
+    for i in 0..n {
+        let b: u8 = s[i]
+        if b < '0' || b > '9' {
+            fail cfg_err("config: socks5 provider url is invalid")
+        }
+        val = val * 10u64 + (b - '0').to_u64()
+    }
+    if val > 65535u64 {
+        fail cfg_err("config: socks5 provider url is invalid")
+    }
+    val.to_u16()
+}
+
+priv fn percent_decode_cred(raw: str) -> str fails { ConfigError } {
+    try {
+        egress.util.percent_decode(raw)?
+    } catch {
+        egress.util.UtilError { msg } => {
+            if msg.contains("UTF-8") {
+                fail cfg_err("config: socks5 provider credentials must be valid UTF-8")
+            }
+            fail cfg_err("config: socks5 provider url has invalid percent-encoding")
+        }
+    }
+}
+
+priv fn parse_socks5_provider(raw: RawSocks5Config) -> Socks5ProviderConfig fails { ConfigError } {
+    let url_str: str = raw.url.clone()
+    let ubs: [u8] = url_str
+    let un: u64 = ubs.len()
+
+    let scheme: str = ""
+    let rest_start: u64 = 0u64
+    if egress.util.starts_with_ignore_ascii_case(url_str, "socks5h://") {
+        scheme = "socks5h"
+        rest_start = 10u64
+    } else if egress.util.starts_with_ignore_ascii_case(url_str, "socks5://") {
+        scheme = "socks5"
+        rest_start = 9u64
+    } else {
+        fail cfg_err("config: socks5 provider url is invalid")
+    }
+
+    // Reject path, query, fragment, backslash, whitespace, or control chars in authority.
+    for i in rest_start..un {
+        let b: u8 = ubs[i]
+        if b == '/' || b == '?' || b == '#' || b == '\\' || b <= 0x20u8 || b == 0x7Fu8 {
+            fail cfg_err("config: socks5 provider url is invalid")
+        }
+    }
+
+    let rest_view: view str = url_str[rest_start..un]
+    let rbs: [u8] = rest_view
+    let rn: u64 = rbs.len()
+    if rn == 0u64 {
+        fail cfg_err("config: socks5 provider url is invalid")
+    }
+
+    // Split userinfo@hostport at the LAST '@' (RFC 3986).
+    let at_opt: Option<u64> = std.bytes.rfind_byte(rbs, '@')
+    let .Some(at_pos) = at_opt else {
+        fail cfg_err("config: socks5 provider url needs username and password")
+    }
+    let userinfo: view str = rest_view[0..at_pos]
+    let hostport_view: view str = rest_view[at_pos + 1u64..rn]
+    let uibs: [u8] = userinfo
+    let uin: u64 = uibs.len()
+    let colon_pos: u64 = std.bytes.find_byte(uibs, 0u64, uin, ':')
+    if colon_pos == uin {
+        fail cfg_err("config: socks5 provider url needs username and password")
+    }
+    let raw_user_v: view str = userinfo[0..colon_pos]
+    let raw_pass_v: view str = userinfo[colon_pos + 1u64..uin]
+    let username: str = percent_decode_cred(raw_user_v.to_owned())?
+    let password: str = percent_decode_cred(raw_pass_v.to_owned())?
+    if username.is_empty() || password.is_empty() {
+        fail cfg_err("config: socks5 provider url needs username and password")
+    }
+
+    // Parse host and required non-zero port.
+    let hpbs: [u8] = hostport_view
+    let hpn: u64 = hpbs.len()
+    if hpn == 0u64 {
+        fail cfg_err("config: socks5 provider url is invalid")
+    }
+
+    let host: str = ""
+    let port: u16 = 0u16
+    if hpbs[0] == '[' {
+        let close: u64 = std.bytes.find_byte(hpbs, 1u64, hpn, ']')
+        if close == hpn || close == 1u64 {
+            fail cfg_err("config: socks5 provider url is invalid")
+        }
+        let inner_v: view str = hostport_view[1..close]
+        let _ = try {
+            std.sys.Ipv6Addr.parse(inner_v)?
+        } catch {
+            std.Malformed { .. } => fail cfg_err("config: socks5 provider url is invalid"),
+        }
+        if close + 1u64 >= hpn {
+            fail cfg_err("config: socks5 provider url needs a host and port")
+        }
+        if hpbs[close + 1u64] != ':' {
+            fail cfg_err("config: socks5 provider url is invalid")
+        }
+        port = parse_u16_port_strict(hpbs[close + 2u64..hpn])?
+        host = inner_v.to_owned()
+    } else {
+        let hp_colon_opt: Option<u64> = std.bytes.rfind_byte(hpbs, ':')
+        let .Some(hp_colon) = hp_colon_opt else {
+            fail cfg_err("config: socks5 provider url needs a host and port")
+        }
+        if hp_colon == 0u64 {
+            fail cfg_err("config: socks5 provider url is invalid")
+        }
+        // Reject stray brackets or extra colons in unbracketed host.
+        for i in 0..hp_colon {
+            let c: u8 = hpbs[i]
+            if c == ':' || c == '[' || c == ']' || c == '@' {
+                fail cfg_err("config: socks5 provider url is invalid")
+            }
+        }
+        port = parse_u16_port_strict(hpbs[hp_colon + 1u64..hpn])?
+        let h_v: view str = hostport_view[0..hp_colon]
+        host = h_v.to_owned()
+    }
+
+    if port == 0u16 {
+        fail cfg_err("config: socks5 provider url port must be non-zero")
+    }
+
+    let host_port: str = if host.contains(":") {
+        "[$host]:$port"
+    } else {
+        "$host:$port"
+    }
+
+    let cc_trim: view str = raw.country.trim_view()
+    let country: str = std.text.ascii_lower_str(cc_trim.to_owned())
+    let city_trim: view str = raw.city.trim_view()
+    let city: str = std.text.ascii_lower_str(city_trim.to_owned())
+    if !country.is_empty() && !egress.policy.is_ascii_country_code(country) {
+        fail cfg_err("config: socks5 provider country is invalid")
+    }
+    if !city.is_empty() && !egress.policy.is_safe_opaque_token(city) {
+        fail cfg_err("config: socks5 provider city is invalid")
+    }
+    if raw.sessions > MAX_SESSIONS {
+        fail cfg_err("config: socks5 provider sessions must be between 0 and 10000")
+    }
+
+    Socks5ProviderConfig {
+        url: move url_str,
+        scheme: move scheme,
+        host: move host,
+        port,
+        host_port: move host_port,
+        username: move username,
+        password: move password,
+        country: move country,
+        city: move city,
+        sessions: raw.sessions,
+    }
+}
+
+priv fn normalize_providers(
+    mode: Mode,
+    move raw: Vec<RawProvider>,
+    base_dir: str,
+) -> Vec<Provider> fails { ConfigError } {
+    if raw.is_empty() {
+        fail cfg_err("config: providers must contain at least one provider")
+    }
+    let out: Vec<Provider> = Vec.with_capacity<Provider>(raw.len())
+    let seen: Set<str> = Set.new<str>()
+    let mullvad_count: u64 = 0u64
+
+    for entry in raw {
+        let .Some(enabled) = entry.enabled else {
+            fail cfg_err("config: provider enabled is required")
+        }
+        if !egress.policy.is_safe_opaque_token(entry.id) {
+            fail cfg_err("config: provider id is invalid")
+        }
+        if !seen.insert(entry.id.clone()) {
+            fail cfg_err("config: duplicate provider id \"${entry.id}\"")
+        }
+
+        let prov: Provider = match entry.provider_type {
+            "mullvad" => {
+                mullvad_count += 1
+                if mullvad_count > 1u64 {
+                    fail cfg_err("config: only one Mullvad provider is supported")
+                }
+                let catalog: CatalogConfig = match entry.catalog {
+                    .Some(c) => CatalogConfig {
+                        path: if !c.path.is_empty() { resolve_path(base_dir, c.path) } else { "" },
+                    },
+                    .None => {
+                        if mode == Mode.Wireguard {
+                            fail cfg_err("config: Mullvad provider needs catalog")
+                        } else {
+                            fail cfg_err("config: Mullvad provider needs catalog, relays, and entries")
+                        }
+                    }
+                }
+                let relays: RelayConfig = match entry.relays {
+                    .Some(r) => RelayConfig { url: r.url.clone(), cache: r.cache.clone(), refresh_ns: r.refresh_ns },
+                    .None => {
+                        if mode == Mode.Wireguard {
+                            RelayConfig.default()
+                        } else {
+                            fail cfg_err("config: Mullvad provider needs catalog, relays, and entries")
+                        }
+                    }
+                }
+                let entries: EntryConfig = match entry.entries {
+                    .Some(e) => EntryConfig { slots: e.slots.clone(), auto: e.auto },
+                    .None => {
+                        if mode == Mode.Wireguard {
+                            EntryConfig.default()
+                        } else {
+                            fail cfg_err("config: Mullvad provider needs catalog, relays, and entries")
+                        }
+                    }
+                }
+                Provider {
+                    id: entry.id.clone(),
+                    provider_type: ProviderType.Mullvad,
+                    enabled,
+                    mullvad: .Some(MullvadConfig {
+                        catalog: move catalog,
+                        relays: move relays,
+                        entries: move entries,
+                    }),
+                    wireguard: .None,
+                    socks5: .None,
+                    tor: .None,
+                }
+            }
+            "wireguard" => {
+                let .Some(c) = entry.catalog else {
+                    fail cfg_err("config: wireguard provider needs catalog")
+                }
+                if c.path.is_empty() {
+                    fail cfg_err("config: wireguard provider catalog.path is required")
+                }
+                let cat: CatalogConfig = CatalogConfig {
+                    path: resolve_path(base_dir, c.path),
+                }
+                Provider {
+                    id: entry.id.clone(),
+                    provider_type: ProviderType.Wireguard,
+                    enabled,
+                    mullvad: .None,
+                    wireguard: .Some(move cat),
+                    socks5: .None,
+                    tor: .None,
+                }
+            }
+            "socks5" => {
+                let .Some(raw_s) = entry.socks5 else {
+                    fail cfg_err("config: socks5 provider needs socks5 settings")
+                }
+                let parsed: Socks5ProviderConfig = parse_socks5_provider(raw_s)?
+                Provider {
+                    id: entry.id.clone(),
+                    provider_type: ProviderType.Socks5,
+                    enabled,
+                    mullvad: .None,
+                    wireguard: .None,
+                    socks5: .Some(move parsed),
+                    tor: .None,
+                }
+            }
+            "tor" => {
+                let tor: TorConfig = match entry.tor {
+                    .Some(t) => TorConfig {
+                        state_dir: t.state_dir.clone(),
+                        cache_dir: t.cache_dir.clone(),
+                        sessions: t.sessions,
+                        bootstrap_timeout_ns: t.bootstrap_timeout_ns,
+                        country: t.country.clone(),
+                    },
+                    .None => TorConfig.default(),
+                }
+                let cc_trim: view str = tor.country.trim_view()
+                let cc_lower: str = std.text.ascii_lower_str(cc_trim.to_owned())
+                tor.country = move cc_lower
+                if !tor.country.is_empty() && !egress.policy.is_ascii_country_code(tor.country) {
+                    fail cfg_err("config: tor provider country is invalid")
+                }
+                if tor.sessions > MAX_SESSIONS {
+                    fail cfg_err("config: tor provider sessions must be between 0 and 10000")
+                }
+                Provider {
+                    id: entry.id.clone(),
+                    provider_type: ProviderType.Tor,
+                    enabled,
+                    mullvad: .None,
+                    wireguard: .None,
+                    socks5: .None,
+                    tor: .Some(move tor),
+                }
+            }
+            _ => fail cfg_err("config: unsupported provider type \"${entry.provider_type}\""),
+        }
+        out.push(move prov)
+    }
+
+    out
+}
+
+priv fn parse_config_core(raw: str, base_dir: str) -> Config fails { ConfigError } {
+    let doc: TomlDoc = parse_toml(raw)?
+
+    let mode: Mode = Mode.RelaySocks
+    let listen: ListenConfig = ListenConfig.default()
+    let access: AccessConfig = AccessConfig.default()
+    let pool: PoolConfig = PoolConfig.default()
+    let destinations: DestinationConfig = DestinationConfig.default()
+    let state_dir: str = DEFAULT_STATE_DIR
+    let log: LogConfig = LogConfig.default()
+    let raw_providers: Vec<RawProvider> = []
+
+    let n: u64 = doc.tables[0].keys.len()
+    for i in 0..n {
+        let k: str = doc.tables[0].keys[i].clone()
+        let v: TomlRef = doc.tables[0].vals[i]
+        match k {
+            "mode" => mode = decode_mode(doc, v)?,
+            "listen" => {
+                let tid: u64 = expect_table(v, "listen")?
+                listen = decode_listen(doc, tid)?
+            }
+            "access" => {
+                let tid: u64 = expect_table(v, "access")?
+                access = decode_access(doc, tid)?
+            }
+            "pool" => {
+                let tid: u64 = expect_table(v, "pool")?
+                pool = decode_pool(doc, tid)?
+            }
+            "destinations" => {
+                let tid: u64 = expect_table(v, "destinations")?
+                destinations = decode_destinations(doc, tid)?
+            }
+            "state_dir" => state_dir = expect_str(doc, v, "state_dir")?,
+            "log" => {
+                let tid: u64 = expect_table(v, "log")?
+                log = decode_log(doc, tid)?
+            }
+            "providers" => raw_providers = decode_providers_list(doc, v)?,
+            _ => fail cfg_err("config: parse: unknown field \"$k\""),
+        }
+    }
+
+    let resolved_state: str = resolve_path(base_dir, state_dir)
+    let providers: Vec<Provider> = normalize_providers(mode, move raw_providers, base_dir)?
+
+    // Resolve Tor state/cache paths relative to base_dir or state_dir.
+    for i in 0..providers.len() {
+        let prov_id: str = providers[i].id.clone()
+        if providers[i].tor is .Some(t) {
+            let new_state: str = if t.state_dir.is_empty() {
+                std.path.join(std.path.join(resolved_state, "tor-$prov_id"), "state")
+            } else {
+                resolve_path(base_dir, t.state_dir)
+            }
+            let new_cache: str = if t.cache_dir.is_empty() {
+                std.path.join(std.path.join(resolved_state, "tor-$prov_id"), "cache")
+            } else {
+                resolve_path(base_dir, t.cache_dir)
+            }
+            let updated: TorConfig = TorConfig {
+                state_dir: move new_state,
+                cache_dir: move new_cache,
+                sessions: t.sessions,
+                bootstrap_timeout_ns: t.bootstrap_timeout_ns,
+                country: t.country.clone(),
+            }
+            providers[i].tor = .Some(move updated)
+        }
+    }
+
+    Config {
+        mode,
+        providers: move providers,
+        listen: move listen,
+        access: move access,
+        pool: move pool,
+        destinations: move destinations,
+        state_dir: move resolved_state,
+        log: move log,
+    }
+}
+
+priv fn read_secret_file(path: str) -> str needs { std.sys.Fs } fails { ConfigError } {
+    let raw: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail cfg_err("config: read secret $path: I/O error"),
+        std.Malformed { .. } => fail cfg_err("config: read secret $path: invalid UTF-8"),
+    }
+    let trimmed: view str = raw.trim_view()
+    trimmed.to_owned()
+}
+
+// ---------------------------------------------------------------------------
+// Public `Config` Methods
+// ---------------------------------------------------------------------------
+
+/// Parses and validates TOML configuration text purely (no filesystem access).
+///
+/// Fails if `access.password_file` or `access.control_token_file` is set; use
+/// `Config.parse_str` or `Config.load` when loading external secret files.
+pub fn Config.parse_str_pure(raw: str, base_dir: str) -> Config fails { ConfigError } {
+    let cfg: Config = parse_config_core(raw, base_dir)?
+    if !cfg.access.password_file.is_empty() || !cfg.access.control_token_file.is_empty() {
+        fail cfg_err("config: password_file/control_token_file requires filesystem access")
+    }
+    cfg.validate()?
+    cfg
+}
+
+/// Parses and validates TOML configuration text relative to `base_dir`, loading
+/// `access.password_file` and `access.control_token_file` via `std.sys.Fs`.
+pub fn Config.parse_str(raw: str, base_dir: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let cfg: Config = parse_config_core(raw, base_dir)?
+    if !cfg.access.password_file.is_empty() {
+        let p: str = resolve_path(base_dir, cfg.access.password_file)
+        cfg.access.password = read_secret_file(p)?
+    }
+    if !cfg.access.control_token_file.is_empty() {
+        let p: str = resolve_path(base_dir, cfg.access.control_token_file)
+        cfg.access.control_token = read_secret_file(p)?
+    }
+    cfg.validate()?
+    cfg
+}
+
+/// Loads and validates a TOML configuration file from `path`.
+pub fn Config.load(path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let raw: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail cfg_err("config: read $path: I/O error"),
+        std.Malformed { .. } => fail cfg_err("config: read $path: invalid UTF-8"),
+    }
+    let base_dir: str = try {
+        std.path.parent(path)?
+    } catch {
+        NotFound { .. } => ".",
+    }
+    Config.parse_str(raw, base_dir)?
+}
+
+/// Parses the client ACL prefixes from `access.allowed_clients`.
+pub fn Config.allowed_client_prefixes(cfg: Config) -> Vec<egress.netguard.IpNet> fails { ConfigError } {
+    let out: Vec<egress.netguard.IpNet> = Vec.with_capacity<egress.netguard.IpNet>(cfg.access.allowed_clients.len())
+    for raw in cfg.access.allowed_clients {
+        let trimmed: view str = raw.trim_view()
+        let net: egress.netguard.IpNet = try {
+            egress.netguard.IpNet.parse(trimmed)?
+        } catch {
+            egress.netguard.GuardError { msg } => fail cfg_err("config: invalid access.allowed_clients entry \"$raw\": $msg"),
+        }
+        out.push(net)
+    }
+    out
+}
+
+/// Builds an `egress.netguard.IpAllowlist` from `access.allowed_clients`.
+pub fn Config.client_allowlist(cfg: Config) -> egress.netguard.IpAllowlist fails { ConfigError } {
+    let nets: Vec<egress.netguard.IpNet> = cfg.allowed_client_prefixes()?
+    egress.netguard.IpAllowlist.from_nets(move nets)
+}
+
+/// Builds an `egress.netguard.Guard` from `[destinations]`.
+pub fn Config.build_guard(cfg: Config) -> egress.netguard.Guard fails { ConfigError } {
+    try {
+        egress.netguard.Guard.new(cfg.destinations.denied_cidrs, cfg.destinations.allowed_ports)?
+    } catch {
+        egress.netguard.GuardError { msg } => fail cfg_err(msg),
+    }
+}
+
+/// Validates cross-field invariants (exact parity with Rust `Config::validate`).
+pub fn Config.validate(cfg: Config) fails { ConfigError } {
+    if cfg.providers.is_empty() {
+        fail cfg_err("config: providers must contain at least one provider")
+    }
+    let any_enabled: bool = for p in cfg.providers {
+        if p.enabled { break true }
+    } else {
+        false
+    }
+    if !any_enabled {
+        fail cfg_err("config: providers needs an enabled provider")
+    }
+    if cfg.mode == Mode.RelaySocks {
+        for p in cfg.providers {
+            if p.enabled && p.provider_type == ProviderType.Mullvad {
+                if p.mullvad is .Some(m) {
+                    if m.entries.slots.is_empty() && m.entries.auto == 0u64 {
+                        fail cfg_err("config: relay-socks mode needs entries.slots or entries.auto")
+                    }
+                }
+            }
+        }
+    }
+    if cfg.listen.socks5.is_empty() && cfg.listen.http.is_empty() {
+        fail cfg_err("config: at least one of listen.socks5 or listen.http must be set")
+    }
+    let _ = cfg.allowed_client_prefixes()?
+    if cfg.access.require_auth && cfg.access.password.trim_view().is_empty() {
+        fail cfg_err("config: access.require_auth needs a non-empty password")
+    }
+    let _ = cfg.build_guard()?
+
+    if cfg.pool.max_unique_batches == 0u64 {
+        fail cfg_err("config: pool.max_unique_batches must be positive")
+    }
+    if cfg.pool.max_sessions == 0u64 {
+        fail cfg_err("config: pool.max_sessions must be positive")
+    }
+    if cfg.pool.session_ttl_ns == 0u64 {
+        fail cfg_err("config: pool.session_ttl must be positive")
+    }
+    if cfg.pool.max_session_ttl_ns < cfg.pool.session_ttl_ns {
+        fail cfg_err("config: pool.max_session_ttl must be at least pool.session_ttl")
+    }
+    if cfg.pool.batch_ttl_ns == 0u64 {
+        fail cfg_err("config: pool.batch_ttl must be positive")
+    }
+    if cfg.pool.max_batch_ttl_ns < cfg.pool.batch_ttl_ns {
+        fail cfg_err("config: pool.max_batch_ttl must be at least pool.batch_ttl")
+    }
+    if !std.f64.is_finite(cfg.pool.entry_explore_rate)
+        || cfg.pool.entry_explore_rate < 0.0
+        || cfg.pool.entry_explore_rate >= 1.0
+    {
+        fail cfg_err("config: pool.entry_explore_rate must be in [0, 1)")
+    }
+    if cfg.pool.max_active > 0u64 && cfg.pool.preopen > cfg.pool.max_active {
+        fail cfg_err("config: pool.preopen (${cfg.pool.preopen}) exceeds pool.max_active (${cfg.pool.max_active})")
+    }
+
+    let lvl: str = std.text.ascii_lower_str(cfg.log.level)
+    match lvl {
+        "debug" | "info" | "warn" | "error" => (),
+        _ => fail cfg_err("config: log.level \"${cfg.log.level}\" is not one of debug, info, warn, error"),
+    }
+    let fmt: str = std.text.ascii_lower_str(cfg.log.format)
+    match fmt {
+        "text" | "json" => (),
+        _ => fail cfg_err("config: log.format \"${cfg.log.format}\" is not text or json"),
+    }
+}
+
+/// Resolves the Mullvad relay list cache path.
+pub fn Config.relay_cache_path(cfg: Config, relay_cfg: RelayConfig) -> str {
+    if relay_cfg.cache.is_empty() { return "" }
+    if std.path.is_abs(relay_cfg.cache) || cfg.state_dir.is_empty() {
+        return relay_cfg.cache.clone()
+    }
+    std.path.join(cfg.state_dir, relay_cfg.cache)
+}
+
+/// Returns the measured-IP inventory file path.
+pub fn Config.inventory_path(cfg: Config) -> str {
+    if cfg.state_dir.is_empty() { return "" }
+    std.path.join(cfg.state_dir, "inventory.json")
+}
+
+// ---------------------------------------------------------------------------
+// Tests (all Rust `src/config.rs` tests + `config.example.toml` + `bench.toml`
+// + secret files + adversarial TOML + validation error matrix)
+// ---------------------------------------------------------------------------
+
+test "parses tor and mullvad multi-provider config (Rust parity)" {
+    let toml: str = """
+mode = "relay-socks"
+state_dir = "/tmp/ge-state"
+
+[listen]
+socks5 = "127.0.0.1:1080"
+http = "127.0.0.1:3128"
+control = "127.0.0.1:8080"
+
+[[providers]]
+id = "tor"
+type = "tor"
+enabled = true
+[providers.tor]
+sessions = 4
+bootstrap_timeout = "60s"
+
+[[providers]]
+id = "mullvad"
+type = "mullvad"
+enabled = false
+[providers.catalog]
+path = "/tmp/wg"
+[providers.relays]
+url = "https://api.mullvad.net/www/relays/wireguard/"
+cache = "relays.json"
+refresh = "24h"
+[providers.entries]
+auto = 2
+"""
+    let cfg: Config = Config.parse_str_pure(toml, "/tmp")?
+    assert cfg.mode == Mode.RelaySocks
+    assert cfg.state_dir == "/tmp/ge-state"
+    assert cfg.inventory_path() == "/tmp/ge-state/inventory.json"
+    assert cfg.providers.len() == 2
+
+    let tor_caps: ProviderCapabilities = cfg.providers[0].capabilities()
+    assert cfg.providers[0].provider_type == ProviderType.Tor
+    assert tor_caps.country_filter
+    assert !tor_caps.city_filter
+    assert tor_caps.zero_credential
+    assert tor_caps.sticky_session
+    assert tor_caps.strict_unique_ip
+    assert !tor_caps.rotating_exit
+    if cfg.providers[0].tor is .Some(tc) {
+        assert tc.state_dir == "/tmp/ge-state/tor-tor/state"
+        assert tc.cache_dir == "/tmp/ge-state/tor-tor/cache"
+        assert tc.bootstrap_timeout_ns == 60u64 * NS_PER_SEC
+    } else {
+        assert false
+    }
+
+    assert cfg.providers[1].provider_type == ProviderType.Mullvad
+    assert !cfg.providers[1].enabled
+    if cfg.providers[1].mullvad is .Some(mc) {
+        assert cfg.relay_cache_path(mc.relays) == "/tmp/ge-state/relays.json"
+    } else {
+        assert false
+    }
+
+    // Verify ProviderCapabilities JSON serialization.
+    let caps_json: str = std.json.encode<ProviderCapabilities>(tor_caps)
+    assert caps_json.contains("\"zero_credential\":true")
+    assert caps_json.contains("\"rotating_exit\":false")
+}
+
+test "rejects unknown TOML fields at root and nested tables" {
+    let root_unknown: str = """
+unknown_knob = true
+[[providers]]
+id = "tor"
+type = "tor"
+enabled = true
+"""
+    assert (try Config.parse_str_pure(root_unknown, "/tmp")).is_err()
+
+    let pool_unknown: str = """
+[pool]
+mystery_timeout = "5s"
+[[providers]]
+id = "tor"
+type = "tor"
+enabled = true
+"""
+    assert (try Config.parse_str_pure(pool_unknown, "/tmp")).is_err()
+
+    let socks_unknown: str = """
+[[providers]]
+id = "s5"
+type = "socks5"
+enabled = true
+[providers.socks5]
+url = "socks5://u:p@127.0.0.1:1080"
+extra = 1
+"""
+    assert (try Config.parse_str_pure(socks_unknown, "/tmp")).is_err()
+}
+
+test "percent decodes socks5 credentials and rejects port zero or bad escapes" {
+    let toml: str = """
+[[providers]]
+id = "upstream"
+type = "socks5"
+enabled = true
+[providers.socks5]
+url = "socks5h://user+tag%40example.com:p%3As%2Fw%25d%201@proxy.example.com:1080"
+country = "US"
+city = "US-NYC"
+sessions = 2
+"""
+    let cfg: Config = Config.parse_str_pure(toml, "/tmp")?
+    if cfg.providers[0].socks5 is .Some(s5) {
+        assert s5.scheme == "socks5h"
+        assert s5.username == "user+tag@example.com"
+        assert s5.password == "p:s/w%d 1"
+        assert s5.host == "proxy.example.com"
+        assert s5.port == 1080u16
+        assert s5.host_port == "proxy.example.com:1080"
+        assert s5.country == "us"
+        assert s5.city == "us-nyc"
+        assert s5.sessions == 2u64
+    } else {
+        assert false
+    }
+    let caps: ProviderCapabilities = cfg.providers[0].capabilities()
+    assert caps.country_filter && caps.city_filter && caps.strict_unique_ip && !caps.rotating_exit
+
+    // IPv6 host URL formatting.
+    let v6_toml: str = """
+[[providers]]
+id = "v6"
+type = "socks5"
+enabled = true
+[providers.socks5]
+url = "socks5://u:p@[::1]:1080"
+"""
+    let v6_cfg: Config = Config.parse_str_pure(v6_toml, "/tmp")?
+    if v6_cfg.providers[0].socks5 is .Some(s5v6) {
+        assert s5v6.host == "::1"
+        assert s5v6.port == 1080u16
+        assert s5v6.host_port == "[::1]:1080"
+    } else {
+        assert false
+    }
+    let v6_caps: ProviderCapabilities = v6_cfg.providers[0].capabilities()
+    assert !v6_caps.country_filter && !v6_caps.strict_unique_ip && v6_caps.rotating_exit
+
+    // Port 0 rejected.
+    let bad_port: str = """
+[[providers]]
+id = "upstream"
+type = "socks5"
+enabled = true
+[providers.socks5]
+url = "socks5://user:pass@proxy.example.com:0"
+"""
+    assert (try Config.parse_str_pure(bad_port, "/tmp")).is_err()
+
+    // Invalid percent escape rejected.
+    let bad_escape: str = """
+[[providers]]
+id = "upstream"
+type = "socks5"
+enabled = true
+[providers.socks5]
+url = "socks5://user%ZZ:pass@proxy.example.com:1080"
+"""
+    assert (try Config.parse_str_pure(bad_escape, "/tmp")).is_err()
+
+    // Path, query, fragment, missing credentials rejected.
+    let with_path: str = """
+[[providers]]
+id = "u"
+type = "socks5"
+enabled = true
+[providers.socks5]
+url = "socks5://u:p@proxy.example:1080/path"
+"""
+    assert (try Config.parse_str_pure(with_path, "/tmp")).is_err()
+
+    let no_creds: str = """
+[[providers]]
+id = "u"
+type = "socks5"
+enabled = true
+[providers.socks5]
+url = "socks5://proxy.example:1080"
+"""
+    assert (try Config.parse_str_pure(no_creds, "/tmp")).is_err()
+}
+
+test "wireguard mode mullvad allows omitting relays and entries; relay-socks requires them" {
+    let wg_toml: str = """
+mode = "wireguard"
+[[providers]]
+id = "mullvad"
+type = "mullvad"
+enabled = true
+[providers.catalog]
+path = "wg"
+"""
+    let cfg: Config = Config.parse_str_pure(wg_toml, "/etc/ge")?
+    assert cfg.mode == Mode.Wireguard
+    assert cfg.providers.len() == 1
+    if cfg.providers[0].mullvad is .Some(m) {
+        assert m.catalog.path == "/etc/ge/wg"
+    } else {
+        assert false
+    }
+
+    let rs_toml: str = """
+mode = "relay-socks"
+[[providers]]
+id = "mullvad"
+type = "mullvad"
+enabled = true
+[providers.catalog]
+path = "/tmp/wg"
+"""
+    assert (try Config.parse_str_pure(rs_toml, "/tmp")).is_err()
+}
+
+test "parses benchmark config shape with comments, zero refresh, empty denied_cidrs, and integer ns durations" {
+    let bench_toml: str = """
+# Generated benchmark configuration
+mode = "relay-socks"
+state_dir = "/tmp/bench-state"
+
+[listen]
+socks5 = "127.0.0.1:11080"
+http = "127.0.0.1:13128"
+control = "127.0.0.1:18080"
+
+[access]
+allowed_clients = ["127.0.0.1/32", "::1/128"]
+password = "bench-password"
+require_auth = true
+require_policy = false
+control_token = "bench-token"
+
+[pool]
+max_active = 256
+max_conns_per_exit = 64
+max_concurrent_conns = 1024
+session_ttl = "10m"
+max_session_ttl = "24h"
+batch_ttl = "15m"
+max_batch_ttl = "15m"
+dial_timeout = 5000000000
+relay_idle_timeout = "5m"
+ip_check_url = ""
+ip_refresh_interval = "0"
+entry_explore_rate = 0.25
+stable_entry_routing = true
+
+[destinations]
+denied_cidrs = []
+allowed_ports = [80, 443, 18080]
+
+[log]
+level = "WARN"
+format = "JSON"
+
+[[providers]]
+id = "up-00"
+type = "socks5"
+enabled = true
+[providers.socks5]
+url = "socks5h://u0:p0@127.0.0.1:19001"
+country = "us"
+city = "us-nyc"
+sessions = 1
+
+[[providers]]
+id = "up-01"
+type = "socks5"
+enabled = true
+[providers.socks5]
+url = "socks5h://u1:p1@127.0.0.1:19002"
+country = "jp"
+city = "jp-tyo"
+sessions = 1
+"""
+    let cfg: Config = Config.parse_str_pure(bench_toml, "/tmp")?
+    assert cfg.pool.max_active == 256u64
+    assert cfg.pool.dial_timeout_ns == 5u64 * NS_PER_SEC
+    assert cfg.pool.ip_refresh_interval_ns == 0u64
+    assert cfg.pool.ip_check_url == ""
+    assert cfg.pool.stable_entry_routing
+    assert cfg.providers.len() == 2
+
+    // Explicit denied_cidrs = [] allows loopback when port is allowed.
+    let g: egress.netguard.Guard = cfg.build_guard()?
+    g.check_host("127.0.0.1")?
+    g.check_port(18080u16)?
+    assert (try g.check_port(22u16)).is_err()
+
+    let acl: egress.netguard.IpAllowlist = cfg.client_allowlist()?
+    assert acl.allows_proxy_client(std.sys.IpAddr.parse("127.0.0.1")?)
+    assert !acl.allows_proxy_client(std.sys.IpAddr.parse("192.0.2.1")?)
+}
+
+test "loads config and secret files via MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/etc/global-egress")?
+        std.sys.write_text("/etc/global-egress/proxy-password", "  my-secret-pass \n")?
+        std.sys.write_text("/etc/global-egress/control-token", "tok-999\r\n")?
+        let raw: str = """
+mode = "relay-socks"
+state_dir = "state"
+
+[listen]
+socks5 = "127.0.0.1:1080"
+http = ""
+control = "127.0.0.1:8080"
+
+[access]
+allowed_clients = ["10.0.0.0/24"]
+password_file = "proxy-password"
+require_auth = true
+control_token_file = "/etc/global-egress/control-token"
+
+[[providers]]
+id = "tor"
+type = "tor"
+enabled = true
+"""
+        std.sys.write_text("/etc/global-egress/config.toml", raw)?
+        let cfg: Config = Config.load("/etc/global-egress/config.toml")?
+        assert cfg.access.password == "my-secret-pass"
+        assert cfg.access.control_token == "tok-999"
+        assert cfg.state_dir == "/etc/global-egress/state"
+        assert (try Config.parse_str_pure(raw, "/etc/global-egress")).is_err()
+
+        // Exact deploy/config.example.toml shape with Mullvad entries + secret files.
+        let example: str = """
+mode = "relay-socks"
+state_dir = "/var/lib/global-egress"
+
+[listen]
+socks5 = "10.0.0.70:1080"
+http = "10.0.0.70:3128"
+control = "10.0.0.70:8080"
+
+[access]
+allowed_clients = ["10.0.0.0/24"]
+password_file = "/etc/global-egress/proxy-password"
+require_auth = true
+require_policy = true
+control_token_file = "/etc/global-egress/control-token"
+
+[pool]
+preopen = 3
+
+[destinations]
+allowed_ports = []
+
+[log]
+level = "info"
+format = "text"
+
+[[providers]]
+id = "mullvad"
+type = "mullvad"
+enabled = true
+
+[providers.catalog]
+path = "/var/lib/global-egress/wireguard"
+
+[providers.relays]
+url = "https://api.mullvad.net/www/relays/wireguard/"
+cache = "relays.json"
+refresh = "24h"
+
+[providers.entries]
+slots = ["jp-tyo-wg-101", "nl-ams-wg-004", "us-lax-wg-002"]
+auto = 2
+"""
+        let ex: Config = Config.parse_str(example, "/etc/global-egress")?
+        assert ex.pool.preopen == 3u64
+        assert ex.access.require_auth && ex.access.require_policy
+        assert ex.access.password == "my-secret-pass"
+        assert ex.providers.len() == 1
+        if ex.providers[0].mullvad is .Some(m) {
+            assert m.entries.slots.len() == 3 && m.entries.slots[0] == "jp-tyo-wg-101"
+            assert m.entries.auto == 2u64
+        } else {
+            assert false
+        }
+    }
+}
+
+test "validates cross-field invariants and rejects malformed TOML without trapping" {
+    let bad_configs: Vec<str> = []
+    // No providers.
+    bad_configs.push("[listen]\nsocks5 = \"127.0.0.1:1080\"\n")
+    // All providers disabled.
+    bad_configs.push("[[providers]]\nid = \"tor\"\ntype = \"tor\"\nenabled = false\n")
+    // Missing enabled.
+    bad_configs.push("[[providers]]\nid = \"tor\"\ntype = \"tor\"\n")
+    // Duplicate provider id.
+    bad_configs.push("[[providers]]\nid = \"a\"\ntype = \"tor\"\nenabled = true\n[[providers]]\nid = \"a\"\ntype = \"tor\"\nenabled = true\n")
+    // Two Mullvad providers.
+    bad_configs.push("mode = \"wireguard\"\n[[providers]]\nid = \"m1\"\ntype = \"mullvad\"\nenabled = true\n[providers.catalog]\npath = \"/tmp/1\"\n[[providers]]\nid = \"m2\"\ntype = \"mullvad\"\nenabled = true\n[providers.catalog]\npath = \"/tmp/2\"\n")
+    // require_auth without password.
+    bad_configs.push("[access]\nrequire_auth = true\n[[providers]]\nid = \"tor\"\ntype = \"tor\"\nenabled = true\n")
+    // preopen > max_active.
+    bad_configs.push("[pool]\nmax_active = 2\npreopen = 3\n[[providers]]\nid = \"tor\"\ntype = \"tor\"\nenabled = true\n")
+    // entry_explore_rate >= 1.0 or < 0.0 or nan.
+    bad_configs.push("[pool]\nentry_explore_rate = 1.0\n[[providers]]\nid = \"tor\"\ntype = \"tor\"\nenabled = true\n")
+    bad_configs.push("[pool]\nentry_explore_rate = -0.1\n[[providers]]\nid = \"tor\"\ntype = \"tor\"\nenabled = true\n")
+    bad_configs.push("[pool]\nentry_explore_rate = nan\n[[providers]]\nid = \"tor\"\ntype = \"tor\"\nenabled = true\n")
+    // max_session_ttl < session_ttl.
+    bad_configs.push("[pool]\nsession_ttl = \"20m\"\nmax_session_ttl = \"10m\"\n[[providers]]\nid = \"tor\"\ntype = \"tor\"\nenabled = true\n")
+    // Bad log level / format.
+    bad_configs.push("[log]\nlevel = \"trace\"\n[[providers]]\nid = \"tor\"\ntype = \"tor\"\nenabled = true\n")
+    bad_configs.push("[log]\nformat = \"yaml\"\n[[providers]]\nid = \"tor\"\ntype = \"tor\"\nenabled = true\n")
+    // Port 0 in destinations.allowed_ports.
+    bad_configs.push("[destinations]\nallowed_ports = [0]\n[[providers]]\nid = \"tor\"\ntype = \"tor\"\nenabled = true\n")
+    // Both socks5 and http listen empty.
+    bad_configs.push("[listen]\nsocks5 = \"\"\nhttp = \"\"\n[[providers]]\nid = \"tor\"\ntype = \"tor\"\nenabled = true\n")
+    // Duplicate key in TOML.
+    bad_configs.push("mode = \"wireguard\"\nmode = \"relay-socks\"\n[[providers]]\nid = \"tor\"\ntype = \"tor\"\nenabled = true\n")
+    // Duplicate table header in TOML.
+    bad_configs.push("[log]\nlevel = \"info\"\n[log]\nformat = \"text\"\n[[providers]]\nid = \"tor\"\ntype = \"tor\"\nenabled = true\n")
+    // Truncated / broken / adversarial TOML syntax.
+    bad_configs.push("[[[broken")
+    bad_configs.push("mode = \"unterminated")
+    bad_configs.push("mode = \"\\uD800\"")
+    bad_configs.push("mode = \"\\uZZZZ\"")
+    bad_configs.push("[pool]\nmax_active = 999999999999999999999999999999999\n[[providers]]\nid = \"tor\"\ntype = \"tor\"\nenabled = true\n")
+    bad_configs.push("[pool]\nmax_active = -5\n[[providers]]\nid = \"tor\"\ntype = \"tor\"\nenabled = true\n")
+
+    for raw in bad_configs {
+        assert (try Config.parse_str_pure(raw, "/tmp")).is_err()
+    }
+}

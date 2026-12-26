@@ -1,0 +1,481 @@
+/// Mullvad WireGuard relay list client, tolerant JSON parser, and atomic disk cache.
+///
+/// Exact port of Rust `src/mullvad.rs` (`egress.mullvad`).
+namespace egress.mullvad
+
+/// Mullvad's public WireGuard relay list endpoint.
+pub const DEFAULT_URL: str = "https://api.mullvad.net/www/relays/wireguard/"
+
+/// Default Mullvad in-tunnel SOCKS5 port.
+pub const DEFAULT_SOCKS_PORT: u16 = 1080u16
+
+/// Hard response body cap (8 MiB), matching Rust `MAX_RESPONSE_BYTES`.
+pub const MAX_RELAY_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+
+priv const HTTP_TIMEOUT_MS: i64 = 30_000i64
+priv const NS_PER_SEC: u64 = 1_000_000_000u64
+
+/// Error returned by Mullvad relay list fetch, parse, or cache operations.
+@derive(Eq, Show)
+pub struct MullvadError {
+    pub msg: str,
+}
+
+priv fn mv_err(msg: str) -> MullvadError {
+    MullvadError { msg: msg.clone() }
+}
+
+/// One Mullvad relay and its in-tunnel SOCKS5 proxy metadata.
+@derive(Eq, Show, std.Json)
+pub struct Relay {
+    pub hostname: str = "",
+    pub country_name: str = "",
+    pub country_code: str = "",
+    pub city_name: str = "",
+    pub city_code: str = "",
+    pub fqdn: str = "",
+    pub active: bool = false,
+    pub owned: bool = false,
+    pub provider: str = "",
+    pub ipv4_addr_in: str = "",
+    pub ipv6_addr_in: str = "",
+    pub network_port_speed: u64 = 0u64,
+    pub pubkey: str = "",
+    pub multihop_port: u16 = 0u16,
+    pub socks_name: str = "",
+    pub socks_port: u16 = 0u16,
+    pub daita: bool = false,
+    pub weight: Option<u64> = .None,
+}
+
+/// Tolerant wire representation accepting omitted fields, explicit `null` values,
+/// and arbitrary extra fields returned by Mullvad's live JSON API.
+@derive(std.Json)
+priv struct RelayWire {
+    hostname: Option<str> = .None,
+    country_name: Option<str> = .None,
+    country_code: Option<str> = .None,
+    city_name: Option<str> = .None,
+    city_code: Option<str> = .None,
+    fqdn: Option<str> = .None,
+    active: Option<bool> = .None,
+    owned: Option<bool> = .None,
+    provider: Option<str> = .None,
+    ipv4_addr_in: Option<str> = .None,
+    ipv6_addr_in: Option<str> = .None,
+    network_port_speed: Option<u64> = .None,
+    pubkey: Option<str> = .None,
+    multihop_port: Option<u16> = .None,
+    socks_name: Option<str> = .None,
+    socks_port: Option<u16> = .None,
+    daita: Option<bool> = .None,
+    weight: Option<u64> = .None,
+}
+
+priv fn opt_str(opt: Option<str>) -> str {
+    match opt {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+}
+
+priv fn wire_to_relay(w: RelayWire) -> Relay {
+    let cc: str = egress.util.to_ascii_lower(opt_str(w.country_code))
+    let raw_city: str = egress.util.to_ascii_lower(opt_str(w.city_code))
+    Relay {
+        hostname: opt_str(w.hostname),
+        country_name: opt_str(w.country_name),
+        country_code: move cc,
+        city_name: opt_str(w.city_name),
+        city_code: move raw_city,
+        fqdn: opt_str(w.fqdn),
+        active: w.active ?? false,
+        owned: w.owned ?? false,
+        provider: opt_str(w.provider),
+        ipv4_addr_in: opt_str(w.ipv4_addr_in),
+        ipv6_addr_in: opt_str(w.ipv6_addr_in),
+        network_port_speed: w.network_port_speed ?? 0u64,
+        pubkey: opt_str(w.pubkey),
+        multihop_port: w.multihop_port ?? 0u16,
+        socks_name: opt_str(w.socks_name),
+        socks_port: w.socks_port ?? 0u16,
+        daita: w.daita ?? false,
+        weight: w.weight,
+    }
+}
+
+/// Returns `<country>-<city>` matching WireGuard catalog labels (e.g. `"us-lax"`).
+pub fn Relay.city(r: Relay) -> str {
+    if r.country_code.is_empty() || r.city_code.is_empty() {
+        return ""
+    }
+    let prefix: str = "${r.country_code}-"
+    if r.city_code.starts_with(prefix) {
+        return r.city_code.clone()
+    }
+    "$prefix${r.city_code}"
+}
+
+priv fn is_valid_u16_str(s: str) -> bool {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    if n == 0u64 || n > 5u64 { return false }
+    let acc: u64 = 0u64
+    for i in 0u64..n {
+        let b: u8 = bs[i]
+        if b < '0' || b > '9' { return false }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        if acc > 65535u64 { return false }
+    }
+    true
+}
+
+/// Returns `host:port` of the relay's in-tunnel SOCKS5 proxy, stripping any trailing `:port`
+/// from `socks_name` and defaulting `socks_port == 0` to `1080`.
+pub fn Relay.socks_addr(r: Relay) -> str {
+    let port: u16 = if r.socks_port == 0u16 { DEFAULT_SOCKS_PORT } else { r.socks_port }
+    let bs: [u8] = r.socks_name
+    let host: str = match std.bytes.rfind_byte(bs, ':') {
+        .Some(colon) => {
+            let tail: str = r.socks_name[colon + 1u64..bs.len()].clone()
+            if is_valid_u16_str(tail) {
+                r.socks_name[0u64..colon].clone()
+            } else {
+                r.socks_name.clone()
+            }
+        }
+        .None => r.socks_name.clone(),
+    }
+    "$host:$port"
+}
+
+/// Returns a stable slot identifier derived from `socks_name` (or `<hostname>-socks` fallback).
+pub fn Relay.slot_id(r: Relay) -> str {
+    let bs: [u8] = r.socks_name
+    let dot: u64 = std.bytes.find_byte(bs, 0u64, bs.len(), '.')
+    let host: view str = r.socks_name[0u64..dot]
+    if host.is_empty() {
+        "${r.hostname}-socks"
+    } else {
+        host.to_owned()
+    }
+}
+
+/// Set of Mullvad relays plus fetch wall-clock timestamp (Unix nanoseconds).
+@derive(Eq, Show)
+pub struct RelayList {
+    pub relays: Vec<Relay>,
+    pub fetched_at_ns: i64,
+}
+
+/// Returns active relays exposing a SOCKS5 proxy (excluding zero-weight relays),
+/// sorted deterministically by `slot_id` (tie-broken by `hostname`).
+pub fn usable(relays: [Relay]) -> Vec<Relay> {
+    let out: Vec<Relay> = []
+    for r in relays {
+        if r.active && !r.socks_name.is_empty() && !(r.weight is .Some(0u64)) {
+            out.push(r.clone())
+        }
+    }
+    out.sort_by { a, b =>
+        let c: Ordering = std.Ord.cmp(a.slot_id(), b.slot_id())
+        if c is .Equal {
+            std.Ord.cmp(a.hostname, b.hostname)
+        } else {
+            c
+        }
+    }
+    out
+}
+
+/// Returns sorted distinct country codes among usable relays.
+pub fn countries(relays: [Relay]) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    for r in usable(relays) {
+        if !r.country_code.is_empty() {
+            let _ = seen.insert(r.country_code.clone())
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(seen.len())
+    for item in seen.items_view() {
+        out.push(item.clone())
+    }
+    out.sort()
+    out
+}
+
+/// Returns sorted distinct `<country>-<city>` labels among usable relays.
+pub fn cities(relays: [Relay]) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    for r in usable(relays) {
+        let c: str = r.city()
+        if !c.is_empty() {
+            let _ = seen.insert(move c)
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(seen.len())
+    for item in seen.items_view() {
+        out.push(item.clone())
+    }
+    out.sort()
+    out
+}
+
+pub fn RelayList.usable(list: RelayList) -> Vec<Relay> {
+    usable(list.relays.view_of())
+}
+
+pub fn RelayList.countries(list: RelayList) -> Vec<str> {
+    countries(list.relays.view_of())
+}
+
+pub fn RelayList.cities(list: RelayList) -> Vec<str> {
+    cities(list.relays.view_of())
+}
+
+/// Encodes `relays` as pretty-printed JSON bytes suitable for `save()`.
+pub fn encode_relays_json(relays: [Relay]) -> Vec<u8> {
+    let owned: Vec<Relay> = Vec.with_capacity<Relay>(relays.len())
+    for r in relays {
+        owned.push(r.clone())
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    std.json.encode_pretty_into(
+        owned,
+        std.json.PrettyOptions { indent: 2u64, max_output: 0u64 },
+        mut buf,
+    )
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Downloads raw Mullvad relay list JSON bytes with an 8 MiB response cap.
+pub fn fetch(url: str) -> Vec<u8> needs { egress.native.CoreNative } fails { MullvadError } {
+    let target: str = if url.is_empty() { DEFAULT_URL } else { url.clone() }
+    let resp: egress.native.HttpResponse = try {
+        egress.native.http_request(
+            "GET",
+            target,
+            "",
+            "global-egress/relaylist",
+            HTTP_TIMEOUT_MS,
+            MAX_RELAY_BYTES,
+            5i32,
+            true,
+        )?
+    } catch {
+        egress.native.NativeError { msg } => {
+            if msg.contains("too large") || msg.contains("max_body") || msg.contains("exceeds") {
+                fail mv_err("mullvad: relay response too large")
+            }
+            fail mv_err("mullvad: relay fetch failed")
+        }
+    }
+    if resp.status < 200i32 || resp.status >= 300i32 {
+        fail mv_err("mullvad: relay fetch returned status ${resp.status}")
+    }
+    resp.body
+}
+
+/// Parses a Mullvad WireGuard relay JSON blob into normalized `Relay` records.
+pub fn parse_blob(raw: [u8]) -> Vec<Relay> fails { MullvadError } {
+    let wires: Vec<RelayWire> = try {
+        std.json.decode_bytes<Vec<RelayWire>>(raw)?
+    } catch {
+        std.json.Bad { at, expected, .. } => {
+            fail mv_err("mullvad: parse failed at byte $at (expected $expected)")
+        }
+    }
+    if wires.is_empty() {
+        fail mv_err("mullvad: list is empty")
+    }
+    let out: Vec<Relay> = Vec.with_capacity<Relay>(wires.len())
+    for w in wires {
+        out.push(wire_to_relay(w))
+    }
+    out
+}
+
+/// Loads and parses a cached Mullvad relay list from disk.
+pub fn load_file(path: str) -> Vec<Relay> needs { std.sys.Fs } fails { MullvadError } {
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail mv_err("mullvad: read $path: $kind"),
+    }
+    parse_blob(raw.view_of())?
+}
+
+/// Atomically persists raw relay list JSON bytes to `path` (creating parent dirs as needed).
+pub fn save(path: str, raw: [u8]) needs { egress.native.CoreNative } fails { MullvadError } {
+    if path.is_empty() {
+        fail mv_err("mullvad: empty cache path")
+    }
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    if parent_opt is .Some(parent) && !parent.is_empty() && parent != "." {
+        if !egress.native.mkdir_private_all(parent, 0o755u32) {
+            fail mv_err("mullvad: create cache dir failed")
+        }
+    }
+    let pid: i32 = egress.native.getpid()
+    let tmp: str = "$path.tmp.$pid"
+    if !egress.native.write_file_mode(tmp, raw, 0o644u32) {
+        fail mv_err("mullvad: write cache failed")
+    }
+    if !egress.native.rename_path(tmp, path) {
+        let _ = egress.native.remove_dir_all(tmp)
+        fail mv_err("mullvad: replace cache failed")
+    }
+}
+
+/// Atomically saves a `RelayList` as pretty JSON to `path`.
+pub fn RelayList.save(list: RelayList, path: str) needs { egress.native.CoreNative } fails { MullvadError } {
+    let blob: Vec<u8> = encode_relays_json(list.relays.view_of())
+    save(path, blob.view_of())?
+}
+
+/// Prefers a fresh disk cache (within `max_age_secs`), falls back to network fetch
+/// (persisting the fresh blob), and falls back to stale cache on network error.
+/// Returns `(relays, fetched_from_network)`.
+pub fn load_or_fetch_with_source(
+    url: str,
+    cache_path: str,
+    max_age_secs: u64,
+) -> (Vec<Relay>, bool) needs { std.sys.Fs, std.sys.Clock, egress.native.CoreNative } fails { MullvadError } {
+    if !cache_path.is_empty() && max_age_secs > 0u64 {
+        let cached_res = try load_file(cache_path)
+        if cached_res is .Ok(relays) {
+            let st_res = try std.sys.Fs.stat(cache_path)
+            if st_res is .Ok(st) {
+                let wall_now: i64 = std.sys.Clock.wall().ns
+                let age_ns: u64 = if wall_now > st.modified.ns {
+                    (wall_now - st.modified.ns).to_u64()
+                } else {
+                    0u64
+                }
+                let max_age_ns: u64 = if max_age_secs > std.u64.MAX / NS_PER_SEC {
+                    std.u64.MAX
+                } else {
+                    max_age_secs * NS_PER_SEC
+                }
+                if age_ns < max_age_ns {
+                    return (move relays, false)
+                }
+            }
+        }
+    }
+
+    let fetched_res: Result<(Vec<Relay>, Vec<u8>), MullvadError> = try {
+        let raw: Vec<u8> = fetch(url)?
+        let parsed: Vec<Relay> = parse_blob(raw.view_of())?
+        .Ok((move parsed, move raw))
+    } catch {
+        e => .Err(e),
+    }
+
+    match fetched_res {
+        .Ok((relays, raw)) => {
+            if !cache_path.is_empty() {
+                let _ = try save(cache_path, raw.view_of())
+            }
+            (move relays, true)
+        }
+        .Err(fetch_err) => {
+            if !cache_path.is_empty() {
+                let stale_res = try load_file(cache_path)
+                if stale_res is .Ok(stale) {
+                    return (move stale, false)
+                }
+            }
+            fail fetch_err
+        }
+    }
+}
+
+/// Prefers a fresh disk cache, falls back to network fetch, and falls back to stale cache on error.
+pub fn load_or_fetch(
+    url: str,
+    cache_path: str,
+    max_age_secs: u64,
+) -> Vec<Relay> needs { std.sys.Fs, std.sys.Clock, egress.native.CoreNative } fails { MullvadError } {
+    let (relays, _fetched) = load_or_fetch_with_source(url, cache_path, max_age_secs)?
+    relays
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "filters active relays with socks and ignores unknown/null fields (Rust parity)" {
+    let json: str = """
+[
+  {"hostname":"us-lax-wg-002","country_code":"US","city_code":"LAX","socks_name":"us-lax-wg-socks5-002.relays.mullvad.net","socks_port":1080,"active":true,"owned":true,"network_port_speed":10,"weight":100,"unknown_future_field":{"nested":true}},
+  {"hostname":"jp-tyo-wg-101","country_code":"jp","city_code":"tyo","socks_name":"","socks_port":1080,"active":true},
+  {"hostname":"de-fra-wg-001","country_code":"de","city_code":"fra","socks_name":"de-fra-wg-socks5-001.relays.mullvad.net","socks_port":0,"active":false},
+  {"hostname":"nl-ams-wg-004","country_code":"nl","city_code":"ams","socks_name":"nl-ams-wg-socks5-004.relays.mullvad.net","socks_port":1080,"active":true,"weight":0}
+]
+"""
+    let relays: Vec<Relay> = parse_blob(json)?
+    let list: Vec<Relay> = usable(relays.view_of())
+    assert list.len() == 1u64
+    assert list[0].slot_id() == "us-lax-wg-socks5-002"
+    assert list[0].country_code == "us"
+    assert list[0].city() == "us-lax"
+    assert list[0].owned
+    assert list[0].network_port_speed == 10u64
+    assert list[0].weight == .Some(100u64)
+    assert list[0].socks_addr() == "us-lax-wg-socks5-002.relays.mullvad.net:1080"
+    let want_cc: Vec<str> = ["us"]
+    let want_city: Vec<str> = ["us-lax"]
+    assert countries(relays.view_of()) == want_cc
+    assert cities(relays.view_of()) == want_city
+}
+
+test "socks_addr defaults port 0 to 1080 and strips embedded port" {
+    let r: Relay = Relay {
+        hostname: "se-sto-wg-001",
+        country_code: "se",
+        city_code: "sto",
+        socks_name: "se-sto-wg-socks5-001.relays.mullvad.net:9999",
+        socks_port: 0u16,
+        active: true,
+    }
+    assert r.socks_addr() == "se-sto-wg-socks5-001.relays.mullvad.net:1080"
+    assert (try parse_blob("[]")).is_err()
+}
+
+test "load_or_fetch uses fresh cache and falls back to stale cache on network error (Rust parity)" {
+    provide { std.sys.Host } {
+        provide { egress.native.CoreNative } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("ge-mullvad-")?
+            defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+            let cache_path: str = tmp.join("relays.json")?
+            let raw: str = """
+[{"hostname":"jp-tyo-wg-002","country_code":"jp","city_code":"tyo","socks_name":"jp-tyo-wg-socks5-002.relays.mullvad.net","socks_port":1080,"active":true}]
+"""
+            save(cache_path, raw)?
+
+            // Fresh cache within TTL does not hit the network.
+            let (loaded, fetched) = load_or_fetch_with_source(
+                "http://127.0.0.1:1/unreachable",
+                cache_path,
+                3600u64,
+            )?
+            assert !fetched
+            assert usable(loaded.view_of()).len() == 1u64
+
+            // Forced refresh (max_age_secs = 0) falls back to stale cache when fetch fails.
+            let (stale, fetched2) = load_or_fetch_with_source(
+                "http://127.0.0.1:1/unreachable",
+                cache_path,
+                0u64,
+            )?
+            assert !fetched2
+            assert usable(stale.view_of()).len() == 1u64
+        }
+    }
+}

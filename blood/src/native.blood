@@ -1,0 +1,409 @@
+/// Core OpenSSL 3.x + zlib + POSIX native shim FFI wrapper (`egress.native`).
+///
+/// Zero `std.Unsafe` in Blood code; all C symbols live behind `priv` methods on
+/// `CoreNative` and are exposed via safe Blood wrappers.
+namespace egress.native
+
+/// Error raised by native HTTP, zlib, or TCP operations.
+@derive(Eq, Show)
+pub struct NativeError {
+    pub msg: str,
+}
+
+/// Completed HTTP/1.1 response returned by `http_request` or `http_get_over_fd`.
+pub struct HttpResponse {
+    pub status: i32,
+    pub body: Vec<u8>,
+}
+
+/// Extern FFI bindings to `blood/csrc/ge_core.c` (`ge_*` symbols).
+pub shareable extern service CoreNative {
+    // 1. OpenSSL 3.x crypto
+    priv fn crypto_ct_eq(a: [u8], b: [u8]) -> i32 = "ge_crypto_ct_eq"
+    priv fn crypto_rand_bytes(mut buf: [u8]) -> i32 = "ge_crypto_rand_bytes"
+
+    // 2. OpenSSL 3.x HTTP/1.1 + HTTPS client
+    priv fn http_request(
+        method: [u8],
+        url: [u8],
+        bearer: [u8],
+        user_agent: [u8],
+        timeout_ms: i64,
+        max_body_bytes: u64,
+        max_redirects: i32,
+        allow_cross_host_redirect: i32,
+    ) -> Option<std.ffi.MutPtr<u8>> = "ge_http_request"
+
+    priv fn http_get_over_fd(
+        fd: i32,
+        use_tls: i32,
+        host: [u8],
+        port: u16,
+        path_query: [u8],
+        user_agent: [u8],
+        timeout_ms: i64,
+        max_body_bytes: u64,
+    ) -> Option<std.ffi.MutPtr<u8>> = "ge_http_get_over_fd"
+
+    priv fn http_resp_ok(h: std.ffi.MutPtr<u8>) -> i32 = "ge_http_resp_ok"
+    priv fn http_resp_status(h: std.ffi.MutPtr<u8>) -> i32 = "ge_http_resp_status"
+    priv fn http_resp_body_len(h: std.ffi.MutPtr<u8>) -> u64 = "ge_http_resp_body_len"
+    priv fn http_resp_copy_body(
+        h: std.ffi.MutPtr<u8>,
+        offset: u64,
+        mut dst: [u8],
+    ) -> u64 = "ge_http_resp_copy_body"
+    priv fn http_resp_copy_err(
+        h: std.ffi.MutPtr<u8>,
+        mut dst: [u8],
+    ) -> u64 = "ge_http_resp_copy_err"
+    priv fn http_resp_free(h: std.ffi.MutPtr<u8>) = "ge_http_resp_free"
+
+    // 3. zlib helpers
+    priv fn zlib_inflate(
+        src: [u8],
+        mode: i32,
+        max_out_bytes: u64,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> Option<std.ffi.MutPtr<u8>> = "ge_zlib_inflate"
+
+    priv fn buf_len(h: std.ffi.MutPtr<u8>) -> u64 = "ge_buf_len"
+    priv fn buf_copy(
+        h: std.ffi.MutPtr<u8>,
+        offset: u64,
+        mut dst: [u8],
+    ) -> u64 = "ge_buf_copy"
+    priv fn buf_free(h: std.ffi.MutPtr<u8>) = "ge_buf_free"
+    priv fn zlib_crc32(src: [u8]) -> u32 = "ge_zlib_crc32"
+
+    // 4. POSIX filesystem & fd helpers
+    priv fn posix_chmod(path: [u8], mode: u32) -> i32 = "ge_posix_chmod"
+    priv fn posix_stat_mode(path: [u8], mut mode_out: u32) -> i32 = "ge_posix_stat_mode"
+    priv fn posix_is_symlink(path: [u8]) -> i32 = "ge_posix_is_symlink"
+    priv fn posix_mkdir_private_all(path: [u8], mode: u32) -> i32 = "ge_posix_mkdir_private_all"
+    priv fn posix_mkdir_single(path: [u8], mode: u32) -> i32 = "ge_posix_mkdir_single"
+    priv fn posix_write_file_mode(path: [u8], data: [u8], mode: u32) -> i32 = "ge_posix_write_file_mode"
+    priv fn posix_rename(from: [u8], to: [u8]) -> i32 = "ge_posix_rename"
+    priv fn posix_remove_dir_all(path: [u8]) -> i32 = "ge_posix_remove_dir_all"
+    priv fn posix_getpid() -> i32 = "ge_posix_getpid"
+    priv fn posix_close_fd(fd: i32) -> i32 = "ge_posix_close_fd"
+    priv fn posix_shutdown_wr(fd: i32) -> i32 = "ge_posix_shutdown_wr"
+    priv fn posix_set_nonblock(fd: i32, nonblock: i32) -> i32 = "ge_posix_set_nonblock"
+    priv fn posix_read_fd(fd: i32, mut buf: [u8], mut errno_out: i32) -> i32 = "ge_posix_read_fd"
+    priv fn posix_write_fd(fd: i32, buf: [u8], mut errno_out: i32) -> i32 = "ge_posix_write_fd"
+    priv fn posix_poll_fd(
+        fd: i32,
+        want_read: i32,
+        want_write: i32,
+        timeout_ms: i64,
+    ) -> i32 = "ge_posix_poll_fd"
+    priv fn posix_peek_eof(fd: i32) -> i32 = "ge_posix_peek_eof"
+    priv fn posix_sleep_ms(ms: i64) -> i32 = "ge_posix_sleep_ms"
+    priv fn posix_tcp_connect(
+        host: [u8],
+        port: u16,
+        timeout_ms: i64,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "ge_posix_tcp_connect"
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn err_from_u64_buf(buf: [u8], n: u64, fallback: str) -> str {
+    if n == 0u64 || n > buf.len() { return fallback.clone() }
+    std.text.from_utf8_slice(buf[0u64..n]) ?? fallback.clone()
+}
+
+priv fn err_from_csize_buf(buf: [u8], len: std.ffi.CSize, fallback: str) -> str {
+    err_from_u64_buf(buf, len.to_u64(), fallback)
+}
+
+priv fn decode_http_resp(
+    handle_opt: Option<std.ffi.MutPtr<u8>>,
+    oom_msg: str,
+) -> HttpResponse needs { CoreNative } fails { NativeError } {
+    let .Some(h) = handle_opt else {
+        fail NativeError { msg: oom_msg.clone() }
+    }
+    defer CoreNative.http_resp_free(h)
+
+    if CoreNative.http_resp_ok(h) == 0i32 {
+        let err_buf: [u8; 512] = [0u8; 512]
+        let n: u64 = CoreNative.http_resp_copy_err(h, mut err_buf)
+        let msg: str = err_from_u64_buf(err_buf, n, "http request failed")
+        fail NativeError { msg }
+    }
+
+    let status: i32 = CoreNative.http_resp_status(h)
+    let total: u64 = CoreNative.http_resp_body_len(h)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    let chunk: [u8; 8192] = [0u8; 8192]
+    let off: u64 = 0u64
+    while off < total {
+        let copied: u64 = CoreNative.http_resp_copy_body(h, off, mut chunk)
+        if copied == 0u64 { break }
+        out.push_bytes(chunk[0u64..copied])
+        off += copied
+    }
+    HttpResponse { status, body: std.bytes.Bytes.into_vec(move out) }
+}
+
+priv fn zlib_inflate_mode(
+    src: [u8],
+    mode: i32,
+    max_out_bytes: u64,
+) -> Vec<u8> needs { CoreNative } fails { NativeError } {
+    let err_buf: [u8; 256] = [0u8; 256]
+    let err_len: std.ffi.CSize = std.ffi.CSize.from_u64(0u64)
+    let handle_opt = CoreNative.zlib_inflate(
+        src,
+        mode,
+        max_out_bytes,
+        mut err_buf,
+        mut err_len,
+    )
+    let .Some(h) = handle_opt else {
+        let msg: str = err_from_csize_buf(err_buf, err_len, "zlib inflate failed")
+        fail NativeError { msg }
+    }
+    defer CoreNative.buf_free(h)
+
+    let total: u64 = CoreNative.buf_len(h)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    let chunk: [u8; 8192] = [0u8; 8192]
+    let off: u64 = 0u64
+    while off < total {
+        let copied: u64 = CoreNative.buf_copy(h, off, mut chunk)
+        if copied == 0u64 { break }
+        out.push_bytes(chunk[0u64..copied])
+        off += copied
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Constant-time equality & cryptographic randomness
+// ---------------------------------------------------------------------------
+
+/// Constant-time byte-slice equality backed by OpenSSL `CRYPTO_memcmp`.
+pub fn ct_eq_bytes(a: [u8], b: [u8]) -> bool needs { CoreNative } {
+    CoreNative.crypto_ct_eq(a, b) != 0i32
+}
+
+/// Constant-time string equality backed by OpenSSL `CRYPTO_memcmp`.
+pub fn ct_eq(a: str, b: str) -> bool needs { CoreNative } {
+    CoreNative.crypto_ct_eq(a, b) != 0i32
+}
+
+/// Fills `buf` with cryptographically strong random bytes via OpenSSL `RAND_bytes`.
+pub fn rand_bytes(mut buf: [u8]) -> bool needs { CoreNative } {
+    CoreNative.crypto_rand_bytes(mut buf) == 0i32
+}
+
+// ---------------------------------------------------------------------------
+// 2. OpenSSL 3.x HTTP/1.1 + HTTPS Client
+// ---------------------------------------------------------------------------
+
+/// Performs a direct HTTP/1.1 or HTTPS request (ignoring `HTTP_PROXY`/`HTTPS_PROXY`).
+pub fn http_request(
+    method: str,
+    url: str,
+    bearer: str,
+    user_agent: str,
+    timeout_ms: i64,
+    max_body_bytes: u64,
+    max_redirects: i32,
+    allow_cross_host_redirect: bool,
+) -> HttpResponse needs { CoreNative } fails { NativeError } {
+    let allow_cross: i32 = if allow_cross_host_redirect { 1i32 } else { 0i32 }
+    let h = CoreNative.http_request(
+        method,
+        url,
+        bearer,
+        user_agent,
+        timeout_ms,
+        max_body_bytes,
+        max_redirects,
+        allow_cross,
+    )
+    decode_http_resp(h, "http_request: out of memory")?
+}
+
+/// Performs an HTTP/1.1 GET (optionally with OpenSSL 3.x TLS verification) over an
+/// already-connected socket descriptor `fd` without closing `fd`.
+pub fn http_get_over_fd(
+    fd: i32,
+    use_tls: bool,
+    host: str,
+    port: u16,
+    path_query: str,
+    user_agent: str,
+    timeout_ms: i64,
+    max_body_bytes: u64,
+) -> HttpResponse needs { CoreNative } fails { NativeError } {
+    let tls_flag: i32 = if use_tls { 1i32 } else { 0i32 }
+    let h = CoreNative.http_get_over_fd(
+        fd,
+        tls_flag,
+        host,
+        port,
+        path_query,
+        user_agent,
+        timeout_ms,
+        max_body_bytes,
+    )
+    decode_http_resp(h, "http_get_over_fd: out of memory")?
+}
+
+// ---------------------------------------------------------------------------
+// 3. zlib Decompression & CRC32
+// ---------------------------------------------------------------------------
+
+/// Inflates a raw deflate stream (`-MAX_WBITS`), strictly capped at `max_out_bytes`.
+pub fn zlib_inflate_raw(src: [u8], max_out_bytes: u64) -> Vec<u8> needs { CoreNative } fails { NativeError } {
+    zlib_inflate_mode(src, 0i32, max_out_bytes)?
+}
+
+/// Inflates a zlib-wrapped stream (`MAX_WBITS`), strictly capped at `max_out_bytes`.
+pub fn zlib_inflate(src: [u8], max_out_bytes: u64) -> Vec<u8> needs { CoreNative } fails { NativeError } {
+    zlib_inflate_mode(src, 1i32, max_out_bytes)?
+}
+
+/// Inflates a zlib or gzip stream (`MAX_WBITS + 32`), strictly capped at `max_out_bytes`.
+pub fn zlib_inflate_auto(src: [u8], max_out_bytes: u64) -> Vec<u8> needs { CoreNative } fails { NativeError } {
+    zlib_inflate_mode(src, 2i32, max_out_bytes)?
+}
+
+/// Computes IEEE 802.3 CRC-32 via zlib `crc32`.
+pub fn crc32(src: [u8]) -> u32 needs { CoreNative } {
+    CoreNative.zlib_crc32(src)
+}
+
+// ---------------------------------------------------------------------------
+// 4. POSIX Filesystem & Socket/FD Helpers
+// ---------------------------------------------------------------------------
+
+/// Sets POSIX permission bits on `path`.
+pub fn chmod(path: str, mode: u32) -> bool needs { CoreNative } {
+    CoreNative.posix_chmod(path, mode) == 0i32
+}
+
+/// Returns permission bits (`st_mode & 07777`) for `path`, or `.None` on error.
+pub fn stat_mode(path: str) -> Option<u32> needs { CoreNative } {
+    let mode: u32 = 0u32
+    if CoreNative.posix_stat_mode(path, mut mode) == 0i32 {
+        .Some(mode)
+    } else {
+        .None
+    }
+}
+
+/// Checks via `lstat` whether `path` is a symlink: `1` = symlink, `0` = non-symlink,
+/// `-1` = ENOENT, `-2` = other error.
+pub fn is_symlink(path: str) -> i32 needs { CoreNative } {
+    CoreNative.posix_is_symlink(path)
+}
+
+/// Creates missing directory components with `mode` and `chmod`s only newly created directories.
+pub fn mkdir_private_all(path: str, mode: u32) -> bool needs { CoreNative } {
+    CoreNative.posix_mkdir_private_all(path, mode) == 0i32
+}
+
+/// Creates a single directory with `mode` (leaving preexisting directory permissions unchanged).
+pub fn mkdir_single(path: str, mode: u32) -> bool needs { CoreNative } {
+    CoreNative.posix_mkdir_single(path, mode) == 0i32
+}
+
+/// Creates or truncates `path` with exact `mode` (`fchmod`) and writes all `data` bytes.
+pub fn write_file_mode(path: str, data: [u8], mode: u32) -> bool needs { CoreNative } {
+    CoreNative.posix_write_file_mode(path, data, mode) == 0i32
+}
+
+/// Atomically renames `from` to `to`.
+pub fn rename_path(from: str, to: str) -> bool needs { CoreNative } {
+    CoreNative.posix_rename(from, to) == 0i32
+}
+
+/// Recursively removes a directory tree or file without following symlinks.
+pub fn remove_dir_all(path: str) -> bool needs { CoreNative } {
+    CoreNative.posix_remove_dir_all(path) == 0i32
+}
+
+/// Returns the current process ID (`getpid`).
+pub fn getpid() -> i32 needs { CoreNative } {
+    CoreNative.posix_getpid()
+}
+
+/// Closes a raw POSIX file descriptor.
+pub fn close_fd(fd: i32) needs { CoreNative } {
+    let _ = CoreNative.posix_close_fd(fd)
+}
+
+/// Shuts down the write half of a socket (`SHUT_WR`).
+pub fn shutdown_wr(fd: i32) needs { CoreNative } {
+    let _ = CoreNative.posix_shutdown_wr(fd)
+}
+
+/// Sets or clears `O_NONBLOCK` on `fd`.
+pub fn set_nonblock(fd: i32, nonblock: bool) -> bool needs { CoreNative } {
+    CoreNative.posix_set_nonblock(fd, if nonblock { 1i32 } else { 0i32 }) == 0i32
+}
+
+/// Reads from `fd` into `buf`, returning `(bytes_read_or_neg1, errno)`.
+pub fn read_fd(fd: i32, mut buf: [u8]) -> (i32, i32) needs { CoreNative } {
+    let err_no: i32 = 0i32
+    let n: i32 = CoreNative.posix_read_fd(fd, mut buf, mut err_no)
+    (n, err_no)
+}
+
+/// Writes `buf` to `fd`, returning `(bytes_written_or_neg1, errno)`.
+pub fn write_fd(fd: i32, buf: [u8]) -> (i32, i32) needs { CoreNative } {
+    let err_no: i32 = 0i32
+    let n: i32 = CoreNative.posix_write_fd(fd, buf, mut err_no)
+    (n, err_no)
+}
+
+/// Polls `fd` for readability/writability up to `timeout_ms`.
+/// Returns bitmask (`1=POLLIN`, `2=POLLOUT`, `4=POLLERR|POLLHUP|POLLNVAL`), `0` on timeout, `-1` on error.
+pub fn poll_fd(fd: i32, want_read: bool, want_write: bool, timeout_ms: i64) -> i32 needs { CoreNative } {
+    CoreNative.posix_poll_fd(
+        fd,
+        if want_read { 1i32 } else { 0i32 },
+        if want_write { 1i32 } else { 0i32 },
+        timeout_ms,
+    )
+}
+
+/// Non-destructive `MSG_PEEK` probe for peer FIN/RST on a non-blocking socket.
+/// Returns `1` on EOF/RST, `2` if unread pipelined data exists, `0` on `EAGAIN`.
+pub fn peek_eof(fd: i32) -> i32 needs { CoreNative } {
+    CoreNative.posix_peek_eof(fd)
+}
+
+/// Sleeps for `ms` milliseconds (`nanosleep`, retrying `EINTR`).
+pub fn sleep_ms(ms: i64) needs { CoreNative } {
+    let _ = CoreNative.posix_sleep_ms(ms)
+}
+
+/// Establishes a non-blocking TCP connection to `host:port` within `timeout_ms`.
+pub fn tcp_connect(host: str, port: u16, timeout_ms: i64) -> i32 needs { CoreNative } fails { NativeError } {
+    let err_buf: [u8; 256] = [0u8; 256]
+    let err_len: std.ffi.CSize = std.ffi.CSize.from_u64(0u64)
+    let fd: i32 = CoreNative.posix_tcp_connect(
+        host,
+        port,
+        timeout_ms,
+        mut err_buf,
+        mut err_len,
+    )
+    if fd < 0i32 {
+        let fallback: str = if fd == -2i32 { "tcp_connect timed out" } else { "tcp_connect failed" }
+        let msg: str = err_from_csize_buf(err_buf, err_len, fallback)
+        fail NativeError { msg }
+    }
+    fd
+}

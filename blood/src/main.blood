@@ -1,0 +1,29 @@
+/// Entrypoint for the Blood `global-egress` unified proxy & Control API binary (`egress.main`).
+namespace egress
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        egress.native.CoreNative,
+        egress.wgtunnel.WgNative,
+        egress.tor.TorNative,
+        egress.async_dial.AsyncNative,
+    } {
+        let args: Vec<str> = std.os.args()
+        try {
+            egress.cli.run(args)?
+            0u8
+        } catch {
+            egress.cli.CliError { msg, is_help } => {
+                if is_help {
+                    0u8
+                } else {
+                    std.sys.Stdio.eprintln("error: $msg")
+                    1u8
+                }
+            }
+        }
+    }
+}

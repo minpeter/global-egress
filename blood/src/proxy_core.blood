@@ -1,0 +1,3374 @@
+/// Shared proxy dataplane primitives: client ACL, constant-time auth, policy parsing,
+/// protocol status mappings, zero-latency shutdown signaling, SO_REUSEPORT listener
+/// binding, non-blocking multi-attempt upstream dial state machine, and zero-alloc
+/// fast-path full-duplex TCP relay.
+///
+/// Exact semantic port of Rust `src/proxy/mod.rs` + `git show 1f62486` optimizations,
+/// built for multi-reactor `std.sys.Poll` (`epoll`) event loops (`egress.proxy_core`).
+namespace egress.proxy_core
+
+// ---------------------------------------------------------------------------
+// Constants & Poll Token Layout
+// ---------------------------------------------------------------------------
+
+/// Default bidirectional idle timeout for proxied TCP tunnels (120 seconds).
+pub const DEFAULT_RELAY_IDLE_TIMEOUT_NS: u64 = 120_000_000_000u64
+
+/// Default per-attempt upstream dial timeout (10 seconds).
+pub const DEFAULT_DIAL_TIMEOUT_NS: u64 = 10_000_000_000u64
+
+/// Default maximum upstream dial attempts per client request.
+pub const DEFAULT_DIAL_ATTEMPTS: u64 = 3u64
+
+/// Per-reactor reusable scratch buffer size for bulk relay transfers (64 KiB).
+pub const RELAY_CHUNK_SIZE: u64 = 65_536u64
+
+/// Maximum consecutive read/write rounds per direction per epoll turn (up to 1 MiB/turn)
+/// before yielding fairly via `RelayStep.Reschedule`.
+priv const MAX_RELAY_PUMP_ROUNDS: u64 = 16u64
+
+/// Minimum elapsed time before re-arming a connection's idle timer in `TimerHeap` (1 second).
+/// Avoids O(log n) heap churn on every 64 KiB bulk streaming packet.
+pub const IDLE_TIMER_REARM_GRANULARITY_NS: u64 = 1_000_000_000u64
+
+/// Token reserved for the reactor's listening socket (`0xffff_fffd_0000_0000`, disjoint from
+/// `std.sys.WAKE_TOKEN = 0xffff_ffff_ffff_ffff` and `std.sys.TIMER_TOKEN_TAG = 0xffff_fffe_0000_0000`).
+pub const LISTENER_TOKEN: std.sys.Token = std.sys.Token { raw: 0xffff_fffd_0000_0000u64 }
+
+/// Cross-thread shutdown wakeup token (`std.sys.WAKE_TOKEN`).
+pub const SHUTDOWN_WAKE_TOKEN: std.sys.Token = std.sys.WAKE_TOKEN
+
+/// Encodes connection slab index `slot` as a client-socket `std.sys.Token`.
+@inline
+pub fn token_client(slot: u64) -> std.sys.Token {
+    std.sys.Token { raw: slot << 1u64 }
+}
+
+/// Encodes connection slab index `slot` as an upstream-socket `std.sys.Token`.
+@inline
+pub fn token_upstream(slot: u64) -> std.sys.Token {
+    std.sys.Token { raw: (slot << 1u64) | 1u64 }
+}
+
+/// Decodes the connection slab index from a client or upstream `std.sys.Token`.
+@inline
+pub fn token_slot(tok: std.sys.Token) -> u64 {
+    tok.raw >> 1u64
+}
+
+/// Returns `true` when `tok` identifies a connection's upstream socket (`bit 0 == 1`).
+@inline
+pub fn token_is_upstream(tok: std.sys.Token) -> bool {
+    (tok.raw & 1u64) == 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Error Types & Protocol Status Mappings
+// ---------------------------------------------------------------------------
+
+/// Policy parsing failure during proxy authentication.
+@derive(Eq, Show)
+pub enum ParsePolicyError {
+    Invalid { msg: str },
+    Required,
+}
+
+/// Categorized upstream transport/SOCKS5 dial failure.
+@derive(Eq, Show)
+pub enum DialError {
+    PermissionDenied { msg: str },
+    Refused { msg: str },
+    Timeout { msg: str },
+    HostUnreachable { msg: str },
+    NetworkUnreachable { msg: str },
+    DestinationRefused { msg: str },
+    Other { msg: str },
+}
+
+/// Reports whether `e` indicates an upstream dial timeout.
+@inline
+pub fn DialError.is_timeout(e: DialError) -> bool {
+    e is .Timeout { .. }
+}
+
+/// Reports whether `e` proves the upstream proxy/entry worked and the destination itself failed.
+@inline
+pub fn DialError.is_destination_refused(e: DialError) -> bool {
+    e is .DestinationRefused { .. }
+}
+
+/// Unified upstream acquisition/dial failure returned by `UpstreamDial`.
+@derive(Eq, Show)
+pub enum UpstreamError {
+    Guard { err: egress.netguard.GuardError },
+    Pool { err: egress.pool.PoolError },
+    Dial { err: DialError },
+}
+
+/// Maps `UpstreamError` to an RFC 1928 SOCKS5 reply code (matches Rust `src/proxy/mod.rs`,
+/// intentionally preserving upstream RFC 1928 `DestinationRefused` reply codes such as `0x05`
+/// instead of flattening `SocksDialError` to `0x01`).
+pub fn UpstreamError.socks5_reply_code(e: UpstreamError) -> u8 {
+    match e {
+        .Guard { .. } => 0x02u8,
+        .Pool { err } => err.socks5_reply_code(),
+        .Dial { err } => match err {
+            .PermissionDenied { .. } => 0x02u8,
+            .Refused { .. } | .DestinationRefused { .. } => 0x05u8,
+            .Timeout { .. } => 0x06u8,
+            .HostUnreachable { .. } => 0x04u8,
+            .NetworkUnreachable { .. } => 0x03u8,
+            .Other { .. } => 0x01u8,
+        },
+    }
+}
+
+/// Maps `UpstreamError` to `(HTTP status code, safe generic body)` (never leaks destination).
+pub fn UpstreamError.http_status(e: UpstreamError) -> (u16, str) {
+    match e {
+        .Guard { .. } => (403u16, "destination blocked by netguard"),
+        .Pool { err } => (err.http_status(), err.http_message()),
+        .Dial { err } => match err {
+            .Timeout { .. } => (504u16, "upstream connect timed out"),
+            _ => (502u16, "upstream connect failed"),
+        },
+    }
+}
+
+/// Classifies an OS socket `IoError` during TCP connect into a `DialError`.
+pub fn classify_io_dial_error(e: std.sys.IoError) -> DialError {
+    match e.kind {
+        .TimedOut => .Timeout { msg: "upstream connect timed out" },
+        .Other { code } => {
+            if code == std.os.ECONNREFUSED {
+                .Refused { msg: "connection refused" }
+            } else if code == std.os.ETIMEDOUT {
+                .Timeout { msg: "upstream connect timed out" }
+            } else if code == std.os.EHOSTUNREACH {
+                .HostUnreachable { msg: "host unreachable" }
+            } else if code == std.os.ENETUNREACH {
+                .NetworkUnreachable { msg: "network unreachable" }
+            } else {
+                .Other { msg: "upstream TCP connect failed: ${e.kind}" }
+            }
+        }
+        _ => .Other { msg: "upstream TCP connect failed: ${e.kind}" },
+    }
+}
+
+/// Classifies a `SocksDialError` into `(DialError, proved_proxy_alive)`.
+pub fn classify_socks_dial_error(e: egress.socksdial.SocksDialError) -> (DialError, bool) {
+    match e {
+        .Timeout => (.Timeout { msg: "upstream SOCKS5 handshake timed out" }, false),
+        .ConnectTimeout => (.Timeout { msg: "socksdial: destination connect timed out" }, true),
+        .ProxyReply { code: _, msg } => (.Other { msg: msg.clone() }, true),
+        .DestinationRefused { code, msg } => {
+            let owned_msg: str = msg.clone()
+            let derr: DialError = if code == 0x02u8 {
+                .PermissionDenied { msg: move owned_msg }
+            } else if code == 0x03u8 {
+                .NetworkUnreachable { msg: move owned_msg }
+            } else if code == 0x04u8 {
+                .HostUnreachable { msg: move owned_msg }
+            } else if code == 0x05u8 {
+                .Refused { msg: move owned_msg }
+            } else if code == 0x06u8 {
+                .Timeout { msg: move owned_msg }
+            } else {
+                .DestinationRefused { msg: move owned_msg }
+            }
+            (move derr, true)
+        }
+        .Proxy { msg } => (.Other { msg: msg.clone() }, false),
+    }
+}
+
+/// Converts a nanosecond timeout to a clamped positive millisecond duration for C FFI dials.
+@inline
+priv fn timeout_ns_to_ms(ns: u64) -> i64 {
+    let ms: u64 = ns / 1_000_000u64
+    if ms == 0u64 {
+        1i64
+    } else if ms > 3_600_000u64 {
+        3_600_000i64
+    } else {
+        ms.to_i64()
+    }
+}
+
+/// Classifies a negative return code from `ge_async_dial_wg` / `ge_wg_dial_tcp_measured`.
+priv fn classify_wg_async_error(rc: i32, msg: str) -> DialError {
+    let text: str = if msg.is_empty() { "wireguard dial failed" } else { msg.clone() }
+    if rc == -2i32 {
+        .Timeout { msg: move text }
+    } else if rc == -3i32 {
+        .Refused { msg: move text }
+    } else if rc == -4i32 {
+        .HostUnreachable { msg: move text }
+    } else {
+        .Other { msg: move text }
+    }
+}
+
+/// Classifies a negative return code from `ge_async_dial_tor` / `ge_tor_dial`.
+priv fn classify_tor_async_error(rc: i32, msg: str) -> DialError {
+    let text: str = if msg.is_empty() { "tor dial failed" } else { msg.clone() }
+    if rc == -2i32 {
+        .Timeout { msg: move text }
+    } else if rc == -3i32 {
+        .Refused { msg: move text }
+    } else if rc == -4i32 {
+        .PermissionDenied { msg: move text }
+    } else {
+        .Other { msg: move text }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared Proxy Configuration & Dependencies
+// ---------------------------------------------------------------------------
+
+/// Runtime proxy access, dial, and idle-timeout parameters.
+@derive(Eq, Show)
+pub struct ProxyConfig {
+    pub password: str = "",
+    pub require_auth: bool = false,
+    pub require_policy: bool = false,
+    pub dial_timeout_ns: u64 = DEFAULT_DIAL_TIMEOUT_NS,
+    pub dial_attempts: u64 = DEFAULT_DIAL_ATTEMPTS,
+    pub relay_idle_timeout_ns: u64 = DEFAULT_RELAY_IDLE_TIMEOUT_NS,
+}
+
+/// Immutable proxy policy/ACL/guard state shared across all reactor threads via `Shared`.
+pub struct ProxySharedConfig {
+    pub password: str,
+    pub require_auth: bool,
+    pub require_policy: bool,
+    pub dial_timeout_ns: u64,
+    pub dial_attempts: u64,
+    pub relay_idle_timeout_ns: u64,
+    pub guard: egress.netguard.Guard,
+    pub allowed_clients: egress.netguard.IpAllowlist,
+}
+
+/// Shared proxy dependency bundle passed to SOCKS5 and HTTP reactor pools.
+/// Cheap O(1) atomic-refcounted sharing across worker threads via `ProxyDeps.share`,
+/// and `Portable` so reactor startup jobs can be handed off to `fork` workers via
+/// `std.sync.Channel<ReactorJob>` (zero mutex overhead during steady-state serving).
+pub linear struct ProxyDeps {
+    pub pool: egress.pool.Pool,
+    pub shared: std.sync.Shared<ProxySharedConfig>,
+}
+
+/// Portable startup job packet sent once over a `std.sync.Channel` to spawn a reactor worker
+/// without violating Blood's `Shareable` rule on linear outer locals inside `fork { ... }`.
+pub linear struct ReactorJob {
+    pub fd: std.os.Fd,
+    pub deps: ProxyDeps,
+    pub shutdown: ShutdownToken,
+}
+
+/// Constructs a `ReactorJob` (cross-module constructor since linear struct literals are module-private).
+pub fn ReactorJob.new(
+    move fd: std.os.Fd,
+    move deps: ProxyDeps,
+    move shutdown: ShutdownToken,
+) -> ReactorJob {
+    ReactorJob {
+        fd: move fd,
+        deps: move deps,
+        shutdown: move shutdown,
+    }
+}
+
+/// Destructures and closes a `ReactorJob` if a channel send ever fails.
+pub fn ReactorJob.release(move job: ReactorJob) needs { std.sys.Net } {
+    let ReactorJob { fd, deps, shutdown } = move job
+    std.sys.Net.close_quiet(move fd)
+    ProxyDeps.release(move deps)
+    ShutdownToken.release(move shutdown)
+}
+
+/// Unpacks a `ReactorJob` into its owned `(Fd, ProxyDeps, ShutdownToken)` tuple.
+pub fn ReactorJob.into_parts(move job: ReactorJob) -> (std.os.Fd, ProxyDeps, ShutdownToken) {
+    let ReactorJob { fd, deps, shutdown } = move job
+    (move fd, move deps, move shutdown)
+}
+
+/// Portable startup bundle for spawning a full multi-reactor proxy (`serve_socks5_listeners` /
+/// `serve_http_listeners`) inside a `fork { ... }` task via a `std.sync.Channel<ListenersJob>`.
+pub linear struct ListenersJob {
+    pub listeners: BoundListeners,
+    pub deps: ProxyDeps,
+    pub shutdown: ShutdownToken,
+}
+
+/// Constructs a `ListenersJob`.
+pub fn ListenersJob.new(
+    move listeners: BoundListeners,
+    move deps: ProxyDeps,
+    move shutdown: ShutdownToken,
+) -> ListenersJob {
+    ListenersJob {
+        listeners: move listeners,
+        deps: move deps,
+        shutdown: move shutdown,
+    }
+}
+
+/// Destructures and releases a `ListenersJob`.
+pub fn ListenersJob.release(move job: ListenersJob) needs { std.sys.Net } {
+    let ListenersJob { listeners, deps, shutdown } = move job
+    BoundListeners.close_all(move listeners)
+    ProxyDeps.release(move deps)
+    ShutdownToken.release(move shutdown)
+}
+
+/// Unpacks a `ListenersJob` into `(BoundListeners, ProxyDeps, ShutdownToken)`.
+pub fn ListenersJob.into_parts(move job: ListenersJob) -> (BoundListeners, ProxyDeps, ShutdownToken) {
+    let ListenersJob { listeners, deps, shutdown } = move job
+    (move listeners, move deps, move shutdown)
+}
+
+/// Constructs a `ProxyDeps` handle from explicit pool, guard, allowlist, and config.
+pub fn ProxyDeps.new(
+    move pool: egress.pool.Pool,
+    move guard: egress.netguard.Guard,
+    move allowed_clients: egress.netguard.IpAllowlist,
+    cfg: ProxyConfig,
+) -> ProxyDeps {
+    let dial_timeout_ns: u64 = if cfg.dial_timeout_ns > 0 {
+        cfg.dial_timeout_ns
+    } else {
+        DEFAULT_DIAL_TIMEOUT_NS
+    }
+    let dial_attempts: u64 = if cfg.dial_attempts > 0 {
+        cfg.dial_attempts
+    } else {
+        1u64
+    }
+    let relay_idle_timeout_ns: u64 = if cfg.relay_idle_timeout_ns > 0 {
+        cfg.relay_idle_timeout_ns
+    } else {
+        DEFAULT_RELAY_IDLE_TIMEOUT_NS
+    }
+    let shared_cfg: ProxySharedConfig = ProxySharedConfig {
+        password: cfg.password.clone(),
+        require_auth: cfg.require_auth,
+        require_policy: cfg.require_policy,
+        dial_timeout_ns,
+        dial_attempts,
+        relay_idle_timeout_ns,
+        guard: move guard,
+        allowed_clients: move allowed_clients,
+    }
+    ProxyDeps {
+        pool: move pool,
+        shared: std.sync.Shared.new<ProxySharedConfig>(move shared_cfg),
+    }
+}
+
+/// Constructs a `ProxyDeps` handle directly from a validated `egress.config.Config`.
+pub fn ProxyDeps.from_config(
+    move pool: egress.pool.Pool,
+    cfg: egress.config.Config,
+) -> ProxyDeps fails { egress.config.ConfigError } {
+    let guard: egress.netguard.Guard = try {
+        cfg.build_guard()?
+    } catch {
+        e => {
+            egress.pool.Pool.release(move pool)
+            fail e
+        }
+    }
+    let allowed: egress.netguard.IpAllowlist = try {
+        cfg.client_allowlist()?
+    } catch {
+        e => {
+            egress.pool.Pool.release(move pool)
+            fail e
+        }
+    }
+    let pcfg: ProxyConfig = ProxyConfig {
+        password: cfg.access.password.clone(),
+        require_auth: cfg.access.require_auth,
+        require_policy: cfg.access.require_policy,
+        dial_timeout_ns: cfg.pool.dial_timeout_ns,
+        dial_attempts: cfg.pool.dial_attempts,
+        relay_idle_timeout_ns: cfg.pool.relay_idle_timeout_ns,
+    }
+    ProxyDeps.new(move pool, move guard, move allowed, pcfg)
+}
+
+/// Clones the reference-counted handles for another reactor thread.
+pub fn ProxyDeps.share(d: ProxyDeps) -> ProxyDeps {
+    ProxyDeps {
+        pool: d.pool.share(),
+        shared: d.shared.share(),
+    }
+}
+
+/// Releases this handle's references to `Pool` and `ProxySharedConfig`.
+pub fn ProxyDeps.release(move d: ProxyDeps) {
+    let ProxyDeps { pool, shared } = move d
+    egress.pool.Pool.release(move pool)
+    std.sync.Shared.release<ProxySharedConfig>(move shared)
+}
+
+/// Reports whether clients MUST authenticate (`require_auth` or non-empty password;
+/// excludes `require_policy` to match Rust `src/proxy/socks5.rs:132` & `src/proxy/http.rs:138`).
+pub fn ProxyDeps.must_auth(d: ProxyDeps) -> bool {
+    d.shared.with { c => c.require_auth || !c.password.is_empty() }
+}
+
+/// Reports whether clients must supply a non-zero policy directive.
+pub fn ProxyDeps.require_policy(d: ProxyDeps) -> bool {
+    d.shared.with { c => c.require_policy }
+}
+
+/// Configured per-attempt upstream dial timeout in nanoseconds.
+pub fn ProxyDeps.dial_timeout_ns(d: ProxyDeps) -> u64 {
+    d.shared.with { c => c.dial_timeout_ns }
+}
+
+/// Configured maximum upstream dial attempts.
+pub fn ProxyDeps.dial_attempts(d: ProxyDeps) -> u64 {
+    d.shared.with { c => c.dial_attempts }
+}
+
+/// Configured bidirectional relay idle timeout in nanoseconds.
+pub fn ProxyDeps.relay_idle_timeout_ns(d: ProxyDeps) -> u64 {
+    d.shared.with { c => c.relay_idle_timeout_ns }
+}
+
+/// Checks whether a client IP is permitted by the configured CIDR allowlist.
+pub fn ProxyDeps.check_client_ip(d: ProxyDeps, ip: std.sys.IpAddr) -> bool {
+    d.shared.with { c => c.allowed_clients.allows_proxy_client(ip) }
+}
+
+/// Checks whether an accepted client socket's peer IP passes the CIDR allowlist.
+/// Fast-paths empty allowlists with zero syscalls; fails closed if `getpeername` fails.
+pub fn ProxyDeps.check_client_fd(d: ProxyDeps, fd: std.os.Fd) -> bool needs { std.os.Libc } {
+    let empty: bool = d.shared.with { c => c.allowed_clients.is_empty() }
+    if empty { return true }
+    match egress.util.peer_ip_of(fd) {
+        .Some(ip) => d.check_client_ip(ip),
+        .None => false,
+    }
+}
+
+/// Constant-time password check (empty configured password accepts any supplied string).
+pub fn ProxyDeps.password_ok(d: ProxyDeps, supplied: str) -> bool needs { egress.native.CoreNative } {
+    d.shared.with { c =>
+        if c.password.is_empty() {
+            true
+        } else {
+            egress.util.ct_eq(supplied, c.password)
+        }
+    }
+}
+
+/// Parses proxy username routing directives enforcing `require_policy`.
+pub fn ProxyDeps.parse_policy(d: ProxyDeps, username: str) -> egress.policy.Policy fails { ParsePolicyError } {
+    let req_pol: bool = d.require_policy()
+    if username.is_empty() {
+        if req_pol {
+            fail .Required
+        }
+        return try {
+            egress.policy.Policy.parse("")?
+        } catch {
+            e => fail .Invalid { msg: e.msg },
+        }
+    }
+    let pol: egress.policy.Policy = try {
+        egress.policy.Policy.parse(username)?
+    } catch {
+        e => fail .Invalid { msg: e.msg },
+    }
+    if req_pol && pol.is_zero() {
+        fail .Required
+    }
+    pol
+}
+
+/// Validates destination port against `netguard`.
+pub fn ProxyDeps.check_guard_port(d: ProxyDeps, port: u16) fails { egress.netguard.GuardError } {
+    let res: Result<(), egress.netguard.GuardError> = d.shared.with { c =>
+        try c.guard.check_port(port)
+    }
+    match res {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+/// Validates destination host against `netguard`.
+pub fn ProxyDeps.check_guard_host(d: ProxyDeps, host: str) fails { egress.netguard.GuardError } {
+    let res: Result<(), egress.netguard.GuardError> = d.shared.with { c =>
+        try c.guard.check_host(host)
+    }
+    match res {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+/// Validates a post-dial resolved peer socket address against `netguard`.
+pub fn ProxyDeps.check_guard_resolved(
+    d: ProxyDeps,
+    addr: Option<std.sys.SocketAddr>,
+) fails { egress.netguard.GuardError } {
+    let res: Result<(), egress.netguard.GuardError> = d.shared.with { c =>
+        try c.guard.check_resolved(addr)
+    }
+    match res {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Latency Cross-Thread Shutdown Signaling
+// ---------------------------------------------------------------------------
+
+/// Owner handle that triggers graceful shutdown across all registered epoll reactors.
+pub linear struct ShutdownHandle {
+    priv flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv waker_rx: std.sync.Channel<std.sys.Waker>,
+    priv waker_tx: std.sync.Sink<std.sys.Waker>,
+}
+
+/// Shareable reactor-side shutdown token; reactors register their `Poller` `Waker` so
+/// `ShutdownHandle.trigger` wakes every sleeping `epoll_wait` immediately with 0ms latency.
+pub linear struct ShutdownToken {
+    priv flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv waker_tx: std.sync.Sink<std.sys.Waker>,
+}
+
+/// Creates a connected `(ShutdownHandle, ShutdownToken)` pair.
+pub fn shutdown_pair() -> (ShutdownHandle, ShutdownToken) {
+    let flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+    let ch: std.sync.Channel<std.sys.Waker> = std.sync.Channel.unbounded<std.sys.Waker>()
+    let tx1: std.sync.Sink<std.sys.Waker> = ch.sink()
+    let tx2: std.sync.Sink<std.sys.Waker> = tx1.share()
+    let handle: ShutdownHandle = ShutdownHandle {
+        flag: flag.share(),
+        waker_rx: move ch,
+        waker_tx: move tx1,
+    }
+    let token: ShutdownToken = ShutdownToken {
+        flag: move flag,
+        waker_tx: move tx2,
+    }
+    (move handle, move token)
+}
+
+/// Reports whether shutdown has already been triggered.
+pub fn ShutdownHandle.is_shutdown(h: ShutdownHandle) -> bool {
+    h.flag.with { a => a.load(std.sync.Ordering.Acquire) }
+}
+
+/// Triggers shutdown, waking and releasing every registered reactor `Waker`.
+pub fn ShutdownHandle.trigger(move h: ShutdownHandle) {
+    let ShutdownHandle { flag, waker_rx, waker_tx } = move h
+    flag.with { a => a.store(true, std.sync.Ordering.Release) }
+    waker_tx.close()
+    std.sync.Sink.release<std.sys.Waker>(move waker_tx)
+    std.sync.Channel.close_drain<std.sys.Waker>(move waker_rx) { move w =>
+        w.wake()
+        std.sys.Waker.release(move w)
+    }
+    std.sync.Shared.release_atomic<bool>(move flag)
+}
+
+/// Clones a `ShutdownToken` for another reactor thread.
+pub fn ShutdownToken.share(t: ShutdownToken) -> ShutdownToken {
+    ShutdownToken {
+        flag: t.flag.share(),
+        waker_tx: t.waker_tx.share(),
+    }
+}
+
+/// Releases this `ShutdownToken`.
+pub fn ShutdownToken.release(move t: ShutdownToken) {
+    let ShutdownToken { flag, waker_tx } = move t
+    std.sync.Shared.release_atomic<bool>(move flag)
+    std.sync.Sink.release<std.sys.Waker>(move waker_tx)
+}
+
+/// Lock-free check for whether shutdown has been triggered.
+@inline
+pub fn ShutdownToken.is_shutdown(t: ShutdownToken) -> bool {
+    t.flag.with { a => a.load(std.sync.Ordering.Acquire) }
+}
+
+/// Registers a reactor's `Poller` `Waker` so `ShutdownHandle.trigger` wakes it immediately.
+/// Race-free: if shutdown already occurred, wakes and releases `w` immediately.
+pub fn ShutdownToken.register_waker(t: ShutdownToken, move w: std.sys.Waker) {
+    if t.is_shutdown() {
+        w.wake()
+        std.sys.Waker.release(move w)
+        return
+    }
+    match t.waker_tx.try_send(move w) {
+        .Ok(_) => (),
+        .Err(.Closed { item: w2 }) => {
+            w2.wake()
+            std.sys.Waker.release(move w2)
+        }
+        .Err(.Full { item: w2 }) => {
+            w2.wake()
+            std.sys.Waker.release(move w2)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Reactor SO_REUSEPORT Listeners & Address Resolution
+// ---------------------------------------------------------------------------
+
+/// Computes reactor count: uses `requested` if `> 0`, else clamps `Tasks.width()` to `1..=8`.
+pub fn default_reactor_count(requested: u64) -> u64 needs { std.tasks.Tasks } {
+    if requested > 0 {
+        return requested
+    }
+    let w: u64 = std.tasks.Tasks.width()
+    if w < 1u64 {
+        1u64
+    } else if w > 8u64 {
+        8u64
+    } else {
+        w
+    }
+}
+
+/// Builds a `SocketAddr` from an `IpAddr` and `port`.
+@inline
+pub fn socket_addr_of_ip(ip: std.sys.IpAddr, port: u16) -> std.sys.SocketAddr {
+    match ip {
+        .V4(v4) => std.sys.SocketAddr.v4(v4, port),
+        .V6(v6) => std.sys.SocketAddr.v6(v6, port),
+    }
+}
+
+/// Parses a bind address string like `"127.0.0.1:1080"`, `"[::1]:1080"`, or `":1080"` (`0.0.0.0:1080`).
+pub fn parse_listen_addr(raw: str) -> std.sys.SocketAddr fails { egress.util.UtilError } {
+    let trimmed: view str = raw.trim_view()
+    if trimmed.is_empty() {
+        fail egress.util.UtilError { msg: "empty listen address" }
+    }
+    if trimmed.byte(0) == ':' {
+        let port_str: view str = trimmed[1..trimmed.len()]
+        let port_u64: u64 = try {
+            std.num.parse_u64(port_str)?
+        } catch {
+            _ => fail egress.util.UtilError { msg: "invalid port in listen address" },
+        }
+        if port_u64 > 65535u64 {
+            fail egress.util.UtilError { msg: "port out of range" }
+        }
+        return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, port_u64.to_u16())
+    }
+    let hp: egress.util.HostPort = egress.util.split_host_port(trimmed)?
+    let ip: std.sys.IpAddr = try {
+        std.sys.IpAddr.parse(hp.host)?
+    } catch {
+        _ => {
+            if egress.util.eq_ignore_ascii_case(hp.host, "localhost") {
+                std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)
+            } else {
+                fail egress.util.UtilError { msg: "listen host must be an IP literal or localhost" }
+            }
+        }
+    }
+    socket_addr_of_ip(ip, hp.port)
+}
+
+/// Set of non-blocking `SO_REUSEPORT` TCP listener sockets bound to the same port.
+pub linear struct BoundListeners {
+    pub addr: std.sys.SocketAddr,
+    pub fds: Vec<std.os.Fd>,
+}
+
+/// Closes every listener socket owned by `b`.
+pub fn BoundListeners.close_all(move b: BoundListeners) needs { std.sys.Net } {
+    let BoundListeners { addr: _, fds } = move b
+    fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+/// Consumes `b` and returns its owned non-blocking listener `Vec<std.os.Fd>`.
+pub fn BoundListeners.into_fds(move b: BoundListeners) -> Vec<std.os.Fd> {
+    let BoundListeners { addr: _, fds } = move b
+    fds
+}
+
+/// Binds `count` non-blocking `SO_REUSEPORT` TCP listeners on `addr`.
+/// Supports ephemeral port `0`: queries the OS-assigned port on listener 0 before binding siblings.
+pub fn bind_reuseport_listeners(
+    addr: std.sys.SocketAddr,
+    count: u64,
+    backlog: u32,
+) -> BoundListeners needs { std.sys.Net } fails { std.sys.IoError } {
+    let n: u64 = if count == 0u64 { 1u64 } else { count }
+    let bl: i32 = if backlog == 0u32 { 4096i32 } else { backlog.to_i32() }
+    let opts: std.sys.ListenOptions = std.sys.ListenOptions {
+        backlog: bl,
+        reuse_addr: true,
+        reuse_port: n > 1u64,
+    }
+    let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    errdefer fds.drain_with { move f => std.sys.Net.close_quiet(move f) }
+
+    let fd0: std.os.Fd = std.sys.Net.listen(addr, opts)?
+    let init0: Result<u16, std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd0, true)?
+        std.sys.Net.local_port(fd0)?
+    }
+    let actual_port: u16 = match init0 {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd0)
+            fail e
+        }
+    }
+    let bound_addr: std.sys.SocketAddr = socket_addr_of_ip(addr.ip(), actual_port)
+    fds.push_linear(move fd0)
+
+    for _ in 1..n {
+        let fdi: std.os.Fd = std.sys.Net.listen(bound_addr, opts)?
+        let nb: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fdi, true)
+        if nb is .Err(e) {
+            std.sys.Net.close_quiet(move fdi)
+            fail e
+        }
+        fds.push_linear(move fdi)
+    }
+
+    BoundListeners {
+        addr: bound_addr,
+        fds: move fds,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Upstream Endpoint & Poll Interest Helpers
+// ---------------------------------------------------------------------------
+
+/// Extracts the normalized requested country label for metrics (`"any"` if not a single country,
+/// matching Rust `src/proxy/mod.rs:336-342`).
+pub fn requested_country(pol: egress.policy.Policy) -> str {
+    if pol.countries.len() == 1 {
+        pol.countries[0].clone()
+    } else {
+        "any"
+    }
+}
+
+/// Converts pool `SocksAuth` into `socksdial.SocksAuth`, mapping empty username+password to `.None`.
+pub fn pool_auth_to_socks(auth: Option<egress.pool.SocksAuth>) -> Option<egress.socksdial.SocksAuth> {
+    match auth {
+        .None => .None,
+        .Some(a) => {
+            if a.username.is_empty() && a.password.is_empty() {
+                .None
+            } else {
+                .Some(egress.socksdial.SocksAuth {
+                    username: a.username.clone(),
+                    password: a.password.clone(),
+                })
+            }
+        }
+    }
+}
+
+/// Resolves an upstream proxy `host:port` string into a `SocketAddr`.
+/// Fast-paths IPv4/IPv6 literals with zero DNS calls; falls back to `std.sys.Dns.resolve`.
+pub fn resolve_proxy_addr(raw: str) -> std.sys.SocketAddr needs { std.sys.Dns } fails { DialError } {
+    let hp: egress.util.HostPort = try {
+        egress.util.split_host_port(raw)?
+    } catch {
+        e => fail .Other { msg: "invalid upstream proxy address: ${e.msg}" },
+    }
+    if hp.port == 0u16 {
+        fail .Other { msg: "invalid upstream proxy port 0" }
+    }
+    let parsed_ip: Result<std.sys.IpAddr, std.Malformed> = try std.sys.IpAddr.parse(hp.host)
+    if parsed_ip is .Ok(ip) {
+        return socket_addr_of_ip(ip, hp.port)
+    }
+    let resolved: Vec<str> = try {
+        std.sys.Dns.resolve(hp.host)?
+    } catch {
+        _ => fail .HostUnreachable { msg: "failed to resolve upstream proxy host" },
+    }
+    for cand in resolved {
+        if (try std.sys.IpAddr.parse(cand)) is .Ok(ip) {
+            return socket_addr_of_ip(ip, hp.port)
+        }
+    }
+    fail .HostUnreachable { msg: "upstream proxy host resolved to no valid IP" }
+}
+
+/// Computes `std.sys.Interest` from boolean read/write flags (`Option.None` when neither is needed).
+@inline
+pub fn interest_from_rw(want_read: bool, want_write: bool) -> Option<std.sys.Interest> {
+    if want_read && want_write {
+        .Some(std.sys.Interest.of(.Readable).with(.Writable))
+    } else if want_read {
+        .Some(std.sys.Interest.of(.Readable))
+    } else if want_write {
+        .Some(std.sys.Interest.of(.Writable))
+    } else {
+        .None
+    }
+}
+
+/// Synchronizes `fd`'s epoll registration with `(want_read, want_write)` issuing a syscall ONLY on diff.
+/// Safely deregisters when both flags are `false` (epoll rejects empty interest with `EINVAL`).
+pub fn sync_fd_interest(
+    mut poller: std.sys.Poller,
+    fd: std.os.Fd,
+    token: std.sys.Token,
+    mut registered: bool,
+    mut cur_interest: std.sys.Interest,
+    want_read: bool,
+    want_write: bool,
+) needs { std.sys.Poll } {
+    match interest_from_rw(want_read, want_write) {
+        .None => {
+            if registered {
+                let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+                registered = false
+                cur_interest = std.sys.Interest.empty()
+            }
+        }
+        .Some(desired) => {
+            if !registered {
+                if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), token, desired)).is_ok() {
+                    registered = true
+                    cur_interest = desired
+                }
+            } else if desired != cur_interest {
+                if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), token, desired)).is_ok() {
+                    cur_interest = desired
+                }
+            }
+        }
+    }
+}
+
+/// Safely deregisters `fd` (if registered) and closes it without throwing.
+pub fn deregister_and_close(
+    mut poller: std.sys.Poller,
+    move fd: std.os.Fd,
+    registered: bool,
+) needs { std.sys.Poll, std.sys.Net } {
+    if registered {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+// ---------------------------------------------------------------------------
+// Raw-Descriptor Slab Helpers (Zero-Move In-Place Epoll Connections)
+// ---------------------------------------------------------------------------
+
+/// Closes raw socket descriptor `fd_raw` (no-op if `< 0`).
+@inline
+pub fn raw_close(fd_raw: i32) needs { std.sys.Net } {
+    if fd_raw < 0 { return }
+    let f: std.os.Fd = std.os.from_raw(fd_raw)
+    std.sys.Net.close_quiet(move f)
+}
+
+/// Safely deregisters `fd_raw` from `poller` (if registered) and closes it (no-op if `< 0`).
+@inline
+pub fn raw_deregister_and_close(
+    mut poller: std.sys.Poller,
+    fd_raw: i32,
+    registered: bool,
+) needs { std.sys.Poll, std.sys.Net } {
+    if fd_raw < 0 { return }
+    if registered {
+        let _ = try std.sys.Poll.deregister(mut poller, fd_raw)
+    }
+    raw_close(fd_raw)
+}
+
+/// Synchronizes raw `fd_raw`'s epoll registration with `(want_read, want_write)`,
+/// issuing an `epoll_ctl` syscall ONLY when registration/interest actually changes.
+pub fn raw_sync_fd_interest(
+    mut poller: std.sys.Poller,
+    fd_raw: i32,
+    token: std.sys.Token,
+    mut registered: bool,
+    mut cur_interest: std.sys.Interest,
+    want_read: bool,
+    want_write: bool,
+) needs { std.sys.Poll } {
+    if fd_raw < 0 { return }
+    match interest_from_rw(want_read, want_write) {
+        .None => {
+            if registered {
+                let _ = try std.sys.Poll.deregister(mut poller, fd_raw)
+                registered = false
+                cur_interest = std.sys.Interest.empty()
+            }
+        }
+        .Some(desired) => {
+            if !registered {
+                if (try std.sys.Poll.register(mut poller, fd_raw, token, desired)).is_ok() {
+                    registered = true
+                    cur_interest = desired
+                }
+            } else if desired != cur_interest {
+                if (try std.sys.Poll.modify(mut poller, fd_raw, token, desired)).is_ok() {
+                    cur_interest = desired
+                }
+            }
+        }
+    }
+}
+
+/// Registers or modifies raw `fd_raw` with edge-triggered `Readable | Writable | Edge` (`EPOLLET`).
+/// Armed ONCE on tunnel entry so steady-state bidirectional relays perform ZERO `epoll_ctl` syscalls.
+/// Returns `true` when `fd_raw` is armed with edge-triggered RW interest.
+pub fn raw_arm_edge_rw(
+    mut poller: std.sys.Poller,
+    fd_raw: i32,
+    token: std.sys.Token,
+    mut registered: bool,
+    mut cur_interest: std.sys.Interest,
+) -> bool needs { std.sys.Poll } {
+    if fd_raw < 0 { return false }
+    let desired: std.sys.Interest = std.sys.Interest.of(.Readable).with(.Writable).with(.Edge)
+    if !registered {
+        if (try std.sys.Poll.register(mut poller, fd_raw, token, desired)).is_ok() {
+            registered = true
+            cur_interest = desired
+            return true
+        }
+        return false
+    }
+    if desired != cur_interest {
+        if (try std.sys.Poll.modify(mut poller, fd_raw, token, desired)).is_ok() {
+            cur_interest = desired
+            return true
+        }
+        return false
+    }
+    true
+}
+
+/// Non-blocking `accept4(SOCK_CLOEXEC | SOCK_NONBLOCK)` + `TCP_NODELAY` returning raw fd (or `-1`).
+/// Calls `std.os.accept_nonblocking` directly on Linux/macOS to avoid `Net.Live`'s per-accept
+/// `fcntl(F_GETFL)` and `PoolTasks` `enter_blocking` overhead.
+@inline
+pub fn raw_accept_nonblocking(listener: std.os.Fd) -> i32 needs { std.sys.Net, std.os.Libc } {
+    if std.os.target() is .Linux | .MacOs {
+        return try {
+            let cfd: std.os.Fd = std.os.accept_nonblocking(listener)?
+            std.os.into_raw(move cfd)
+        } catch {
+            std.os.Errno { .. } => -1i32,
+        }
+    }
+    try {
+        let cfd: std.os.Fd = std.sys.Net.accept_nonblocking(listener)?
+        std.os.into_raw(move cfd)
+    } catch {
+        _ => -1i32,
+    }
+}
+
+/// Non-blocking `recv_upto` on a raw socket descriptor without relinquishing ownership.
+/// Uses direct POSIX `Bytes.read_from_fd_upto` on Linux/macOS to avoid `Net.Live.recv_upto`'s
+/// per-`EAGAIN` `fcntl(F_GETFL)` probe when running inside `PoolTasks`.
+@inline
+pub fn raw_recv_upto(
+    fd_raw: i32,
+    mut into: std.bytes.Bytes,
+    max_bytes: u64,
+) -> Result<u64, std.sys.IoError> needs { std.sys.Net, std.os.Libc } {
+    if std.os.target() is .Linux | .MacOs {
+        let f: std.os.Fd = std.os.from_raw(fd_raw)
+        let res: Result<u64, std.sys.IoError> = try {
+            let n: u64 = into.read_from_fd_upto(f, max_bytes)?
+            .Ok(n)
+        } catch {
+            std.os.Errno { code } => .Err(std.sys.io_of(code, "")),
+        }
+        let _ = std.os.into_raw(move f)
+        return res
+    }
+    let f: std.os.Fd = std.os.from_raw(fd_raw)
+    let res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(f, mut into, max_bytes)
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+/// Non-blocking slice send (`MSG_NOSIGNAL`) on a raw socket descriptor (zero heap allocation).
+@inline
+pub fn raw_send_slice(
+    fd_raw: i32,
+    data: [u8],
+) -> Result<u64, std.sys.IoError> needs { std.sys.Net, std.os.Libc } {
+    if data.len() == 0u64 {
+        return .Ok(0u64)
+    }
+    if std.os.target() is .Linux | .MacOs {
+        let f: std.os.Fd = std.os.from_raw(fd_raw)
+        let res: Result<u64, std.sys.IoError> = try {
+            let n: u64 = std.os.send(f, data)?
+            .Ok(n)
+        } catch {
+            std.os.Errno { code } => .Err(std.sys.io_of(code, "")),
+        }
+        let _ = std.os.into_raw(move f)
+        return res
+    }
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len())
+    tmp.push_bytes(data)
+    raw_send_from(fd_raw, tmp, 0u64)
+}
+
+/// Non-blocking `send_from` on a raw socket descriptor without relinquishing ownership
+/// (`std.sys.Net` signature preserved for callers without `std.os.Libc`).
+@inline
+pub fn raw_send_from(
+    fd_raw: i32,
+    tx: std.bytes.Bytes,
+    from: u64,
+) -> Result<u64, std.sys.IoError> needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(fd_raw)
+    let res: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(f, tx, from)
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+/// Direct POSIX non-blocking `send_from` (`MSG_NOSIGNAL`) on a raw socket descriptor.
+/// Avoids `Net.Live.send_from`'s per-`EAGAIN` `fcntl(F_GETFL)` probe when running inside `PoolTasks`.
+@inline
+pub fn raw_send_from_fast(
+    fd_raw: i32,
+    tx: std.bytes.Bytes,
+    from: u64,
+) -> Result<u64, std.sys.IoError> needs { std.sys.Net, std.os.Libc } {
+    if std.os.target() is .Linux | .MacOs {
+        let end: u64 = tx.len()
+        if from > end {
+            return .Err(std.sys.io_of(std.os.EINVAL, ""))
+        }
+        if from == end {
+            return .Ok(0u64)
+        }
+        let f: std.os.Fd = std.os.from_raw(fd_raw)
+        let res: Result<u64, std.sys.IoError> = try {
+            let n: u64 = std.os.send(f, tx.view_of()[from..end])?
+            .Ok(n)
+        } catch {
+            std.os.Errno { code } => .Err(std.sys.io_of(code, "")),
+        }
+        let _ = std.os.into_raw(move f)
+        return res
+    }
+    raw_send_from(fd_raw, tx, from)
+}
+
+/// Sends a half-close (`SHUT_WR`) on raw socket descriptor `fd_raw`.
+@inline
+pub fn raw_shutdown_write(fd_raw: i32) needs { std.sys.Net } {
+    if fd_raw < 0 { return }
+    let f: std.os.Fd = std.os.from_raw(fd_raw)
+    let _ = try std.sys.Net.shutdown_write(f)
+    let _ = std.os.into_raw(move f)
+}
+
+/// Direct POSIX half-close (`SHUT_WR`) on raw socket descriptor `fd_raw`.
+@inline
+pub fn raw_shutdown_write_fast(fd_raw: i32) needs { std.sys.Net, std.os.Libc } {
+    if fd_raw < 0 { return }
+    let f: std.os.Fd = std.os.from_raw(fd_raw)
+    if std.os.target() is .Linux | .MacOs {
+        let _ = try std.os.shutdown_write(f)
+    } else {
+        let _ = try std.sys.Net.shutdown_write(f)
+    }
+    let _ = std.os.into_raw(move f)
+}
+
+/// Completes a non-blocking `connect_start` on raw socket descriptor `fd_raw`.
+@inline
+pub fn raw_connect_finish(fd_raw: i32) -> Result<(), std.sys.IoError> needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(fd_raw)
+    let res: Result<(), std.sys.IoError> = try std.sys.Net.connect_finish(f)
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+/// Drives a `SocksDialMachine` on raw socket descriptor `fd_raw`.
+@inline
+pub fn raw_socks_drive(
+    mut m: egress.socksdial.SocksDialMachine,
+    fd_raw: i32,
+) -> Result<bool, egress.socksdial.SocksDialError> needs { std.sys.Net, std.os.Libc } {
+    let f: std.os.Fd = std.os.from_raw(fd_raw)
+    let res: Result<bool, egress.socksdial.SocksDialError> = try m.drive(f)
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+/// Checks client CIDR allowlist for a raw socket descriptor (zero syscalls when empty).
+pub fn ProxyDeps.check_client_raw(d: ProxyDeps, fd_raw: i32) -> bool needs { std.os.Libc } {
+    let empty: bool = d.shared.with { c => c.allowed_clients.is_empty() }
+    if empty { return true }
+    match egress.util.peer_ip_raw(fd_raw) {
+        .Some(ip) => d.check_client_ip(ip),
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Non-Blocking Multi-Attempt Upstream Dial State Machine
+// ---------------------------------------------------------------------------
+
+/// Internal transport phase of an in-flight `UpstreamDial` attempt.
+priv enum DialSubPhase {
+    TcpConnect { auth: Option<egress.socksdial.SocksAuth> },
+    SocksHandshake { machine: egress.socksdial.SocksDialMachine, entry_rtt_ns: u64 },
+    AsyncRelayConnect { job: egress.async_dial.AsyncDialJob },
+    AsyncWgConnect { job: egress.async_dial.AsyncDialJob },
+    AsyncTorConnect { job: egress.async_dial.AsyncDialJob },
+}
+
+/// Deregisters an async dial job's `notify_fd` from `poller` BEFORE cancelling `job`.
+/// Never calls `raw_close(fd_raw)` because `job.cancel()` closes `notify_fd` race-free.
+priv fn cancel_async_job(
+    mut poller: std.sys.Poller,
+    fd_raw: i32,
+    registered: bool,
+    mut job: egress.async_dial.AsyncDialJob,
+) needs { std.sys.Poll, egress.async_dial.AsyncNative } {
+    if registered && fd_raw >= 0i32 {
+        let _ = try std.sys.Poll.deregister(mut poller, fd_raw)
+    }
+    job.cancel()
+}
+
+/// Completed upstream dial result handed to SOCKS5 or HTTP connection handlers.
+/// `fd_raw` is ALREADY registered on the reactor's `Poller` under `upstream_token` when `registered == true`.
+pub struct DialReady {
+    pub fd_raw: i32,
+    pub registered: bool,
+    pub interest: std.sys.Interest,
+    pub meta: egress.pool.PickMeta,
+    pub lease: egress.pool.LeaseHandle,
+    pub local_addr: Option<std.sys.SocketAddr>,
+    pub trailing: std.bytes.Bytes,
+}
+
+/// Releases resources of a `DialReady` if aborted before handoff (e.g. client disconnected).
+pub fn DialReady.abort(
+    r: DialReady,
+    deps: ProxyDeps,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Poll, std.sys.Net } {
+    raw_deregister_and_close(mut poller, r.fd_raw, r.registered)
+    deps.pool.release_lease(r.lease)
+}
+
+/// In-flight non-blocking upstream dial state machine (stored inline in connection slabs).
+/// Always holds a live non-blocking `fd_raw >= 0` registered under `upstream_token` while `.Pending`.
+pub struct UpstreamDial {
+    priv fd_raw: i32,
+    priv registered: bool,
+    priv interest: std.sys.Interest,
+    priv upstream_token: std.sys.Token,
+    priv pol: egress.policy.Policy,
+    priv host: str,
+    priv port: u16,
+    priv started_ns: u64,
+    priv attempt_started_ns: u64,
+    priv attempt_deadline_ns: u64,
+    priv attempt: u64,
+    priv max_attempts: u64,
+    priv avoid_entries: Set<str>,
+    priv pick_meta: egress.pool.PickMeta,
+    priv reservation: egress.pool.PickReservation,
+    priv sub: DialSubPhase,
+}
+
+/// Outcome of starting or advancing `UpstreamDial`.
+pub enum DialStep {
+    Pending { dial: UpstreamDial },
+    Ready { out: DialReady },
+    Failed { err: UpstreamError },
+}
+
+/// Deadline (monotonic ns) of the currently active dial attempt.
+@inline
+pub fn UpstreamDial.deadline_ns(d: UpstreamDial) -> u64 {
+    d.attempt_deadline_ns
+}
+
+/// Records `RequestObservation` for a pre-dial netguard rejection (exact parity with
+/// Rust `src/proxy/mod.rs:102-117`). Exported so plain HTTP forward pre-checks record identically.
+pub fn observe_guard_rejection(
+    deps: ProxyDeps,
+    pol: egress.policy.Policy,
+    started_ns: u64,
+    now_ns: u64,
+) {
+    deps.pool.observe_request(egress.pool.RequestObservation {
+        result: .UpstreamFailure,
+        requested_country: requested_country(pol),
+        selected_country: .None,
+        entry: .None,
+        has_lease: false,
+        duration_ns: now_ns.saturating_sub(started_ns),
+        timeout_phase: .Unknown,
+    })
+}
+
+/// Helper: records `RequestObservation` for a failed `Pool.pick`.
+priv fn observe_pool_error(
+    deps: ProxyDeps,
+    pol: egress.policy.Policy,
+    err: egress.pool.PoolError,
+    started_ns: u64,
+    now_ns: u64,
+) {
+    let dur: u64 = now_ns.saturating_sub(started_ns)
+    deps.pool.observe_request(egress.pool.RequestObservation {
+        result: err.to_request_result(),
+        requested_country: requested_country(pol),
+        selected_country: .None,
+        entry: .None,
+        has_lease: false,
+        duration_ns: dur,
+        timeout_phase: .Acquire,
+    })
+}
+
+/// Helper: records `RequestObservation` for a terminal dial failure.
+priv fn observe_dial_failure(
+    deps: ProxyDeps,
+    pol: egress.policy.Policy,
+    meta: egress.pool.PickMeta,
+    err: DialError,
+    started_ns: u64,
+    now_ns: u64,
+) {
+    let dur: u64 = now_ns.saturating_sub(started_ns)
+    let is_to: bool = err.is_timeout()
+    let cc: Option<str> = if meta.country.is_empty() { .None } else { .Some(meta.country.clone()) }
+    let en: Option<str> = if meta.entry_id.is_empty() { .None } else { .Some(meta.entry_id.clone()) }
+    deps.pool.observe_request(egress.pool.RequestObservation {
+        result: if is_to { .Timeout } else { .DialFailure },
+        requested_country: requested_country(pol),
+        selected_country: move cc,
+        entry: move en,
+        has_lease: true,
+        duration_ns: dur,
+        timeout_phase: if is_to { .Upstream } else { .Unknown },
+    })
+}
+
+/// Helper: finalizes a completed upstream dial, committing the reservation and metrics.
+priv fn finish_dial_success(
+    deps: ProxyDeps,
+    pol: egress.policy.Policy,
+    mut poller: std.sys.Poller,
+    fd_raw: i32,
+    registered: bool,
+    interest: std.sys.Interest,
+    meta: egress.pool.PickMeta,
+    reservation: egress.pool.PickReservation,
+    move trailing: std.bytes.Bytes,
+    started_ns: u64,
+    attempt_started_ns: u64,
+    entry_rtt_ns: u64,
+    now_ns: u64,
+) -> DialStep needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    // Post-dial guard check applies ONLY to direct WireGuard sockets (never DirectSocks/chained
+    // proxy sockets whose peer address is the upstream SOCKS5 proxy, e.g. 127.0.0.1:19001).
+    if meta.kind is .WireGuard {
+        let peer_addr: Option<std.sys.SocketAddr> = egress.util.peer_addr_raw(fd_raw)
+        let gres: Result<(), egress.netguard.GuardError> = try deps.check_guard_resolved(peer_addr)
+        if gres is .Err(gerr) {
+            raw_deregister_and_close(mut poller, fd_raw, registered)
+            let cc: Option<str> = if meta.country.is_empty() { .None } else { .Some(meta.country.clone()) }
+            let en: Option<str> = if meta.entry_id.is_empty() { .None } else { .Some(meta.entry_id.clone()) }
+            deps.pool.observe_request(egress.pool.RequestObservation {
+                result: .UpstreamFailure,
+                requested_country: requested_country(pol),
+                selected_country: move cc,
+                entry: move en,
+                has_lease: true,
+                duration_ns: now_ns.saturating_sub(started_ns),
+                timeout_phase: .Unknown,
+            })
+            deps.pool.rollback_pick(reservation)
+            return .Failed { err: .Guard { err: gerr } }
+        }
+    }
+
+    let local_addr: Option<std.sys.SocketAddr> = egress.util.local_addr_raw(fd_raw)
+    let lease: egress.pool.LeaseHandle = reservation.lease
+    deps.pool.commit_pick(reservation)
+    let recorded_rtt_ns: u64 = if meta.kind is .RelaySocks {
+        entry_rtt_ns
+    } else {
+        now_ns.saturating_sub(attempt_started_ns)
+    }
+    deps.pool.note_dial_success_for(
+        meta.slot_id,
+        meta.entry_id,
+        meta.country,
+        meta.city,
+        recorded_rtt_ns,
+    )
+    let cc: Option<str> = if meta.country.is_empty() { .None } else { .Some(meta.country.clone()) }
+    let en: Option<str> = if meta.entry_id.is_empty() { .None } else { .Some(meta.entry_id.clone()) }
+    deps.pool.observe_request(egress.pool.RequestObservation {
+        result: .Success,
+        requested_country: requested_country(pol),
+        selected_country: move cc,
+        entry: move en,
+        has_lease: true,
+        duration_ns: now_ns.saturating_sub(started_ns),
+        timeout_phase: .Unknown,
+    })
+
+    .Ready {
+        out: DialReady {
+            fd_raw,
+            registered,
+            interest,
+            meta: meta.clone(),
+            lease,
+            local_addr,
+            trailing: move trailing,
+        },
+    }
+}
+
+/// Reports whether a dial failure indicates a RelaySocks entry-tunnel fault (matches Rust
+/// `src/proxy/mod.rs`: only `RelaySocks` with non-empty `entry_id` and `!proved_entry_alive`).
+@inline
+priv fn is_entry_dial_error(meta: egress.pool.PickMeta, proved_entry_alive: bool) -> bool {
+    (meta.kind is .RelaySocks) && !meta.entry_id.is_empty() && !proved_entry_alive
+}
+
+/// Reports whether a failed attempt may retry another slot/entry (exact match to Rust
+/// `src/proxy/mod.rs` commit `fae78b5`):
+/// - Pinned slot requests retry ONLY on an entry-level fault when another entry is available.
+/// - Sticky session requests do NOT repeat identical exit/destination errors on the same still-bound
+///   slot, while preserving entry failover and unbound/rotated session retries.
+priv fn should_retry_attempt(
+    deps: ProxyDeps,
+    pol: egress.policy.Policy,
+    meta: egress.pool.PickMeta,
+    host: str,
+    proved_entry_alive: bool,
+    attempt: u64,
+    max_attempts: u64,
+) -> bool needs { std.sys.Clock } {
+    if attempt >= max_attempts {
+        return false
+    }
+    let entry_err: bool = is_entry_dial_error(meta, proved_entry_alive)
+    if !pol.slot.is_empty() {
+        return entry_err && deps.pool.can_retry_pinned_slot_entry(meta.slot_id)
+    }
+    entry_err
+        || pol.session.is_empty()
+        || !deps.pool.session_still_bound_to(pol.session, meta.slot_id, pol, host)
+}
+
+/// Starts a non-blocking TCP connect and returns `(fd_raw, connected_immediately)`.
+priv fn start_raw_tcp_connect(addr: std.sys.SocketAddr) -> (i32, bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    let started: std.os.TcpConnectStart = std.sys.Net.connect_start(addr)?
+    match started {
+        .Connected { fd } => (std.os.into_raw(move fd), true),
+        .InProgress { fd } => (std.os.into_raw(move fd), false),
+    }
+}
+
+/// Runs the attempt loop synchronously until an attempt either returns `.Pending` (with an active
+/// registered non-blocking `fd_raw`), succeeds immediately (`.Ready`), or exhausts retries (`.Failed`).
+priv fn drive_attempts(
+    deps: ProxyDeps,
+    pol: egress.policy.Policy,
+    host: str,
+    port: u16,
+    mut poller: std.sys.Poller,
+    upstream_token: std.sys.Token,
+    started_ns: u64,
+    start_attempt: u64,
+    max_attempts: u64,
+    mut avoid_entries: Set<str>,
+    now_ns: u64,
+) -> DialStep needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.os.Libc, egress.wgtunnel.WgNative, egress.tor.TorNative, egress.async_dial.AsyncNative } {
+    let dial_timeout_ns: u64 = deps.dial_timeout_ns()
+    let attempt: u64 = start_attempt
+
+    while attempt < max_attempts {
+        attempt += 1u64
+        let attempt_started_ns: u64 = now_ns
+        let attempt_deadline_ns: u64 = attempt_started_ns.saturating_add(dial_timeout_ns)
+
+        let picked_res: Result<egress.pool.PickResult, egress.pool.PoolError> = try {
+            deps.pool.pick_avoiding_entries(pol, host, avoid_entries)?
+        }
+        deps.pool.flush_tor_rotations()
+        deps.pool.flush_closed_tunnels()
+        let picked: egress.pool.PickResult = match picked_res {
+            .Ok(p) => p,
+            .Err(perr) => {
+                observe_pool_error(deps, pol, perr, started_ns, now_ns)
+                return .Failed { err: .Pool { err: perr } }
+            }
+        }
+
+        let endpoint: egress.pool.UpstreamEndpoint = picked.endpoint
+        let meta: egress.pool.PickMeta = picked.meta
+        let reservation: egress.pool.PickReservation = picked.reservation
+
+        match endpoint {
+            .DirectSocks { addr, auth } => {
+                let socks_auth: Option<egress.socksdial.SocksAuth> = pool_auth_to_socks(auth)
+                let resolved: Result<std.sys.SocketAddr, DialError> = try resolve_proxy_addr(addr)
+                let proxy_sockaddr: std.sys.SocketAddr = match resolved {
+                    .Ok(sa) => sa,
+                    .Err(derr) => {
+                        deps.pool.rollback_pick(reservation)
+                        deps.pool.note_dial_failure(meta.slot_id, meta.entry_id, false)
+                        deps.pool.flush_tor_rotations()
+                        if should_retry_attempt(deps, pol, meta, host, false, attempt, max_attempts) {
+                            if is_entry_dial_error(meta, false) {
+                                let _ = avoid_entries.insert(meta.entry_id.clone())
+                            }
+                            continue
+                        }
+                        observe_dial_failure(deps, pol, meta, derr, started_ns, now_ns)
+                        return .Failed { err: .Dial { err: derr } }
+                    }
+                }
+
+                let conn_res: Result<(i32, bool), std.sys.IoError> = try start_raw_tcp_connect(proxy_sockaddr)
+                match conn_res {
+                    .Err(ioe) => {
+                        let derr: DialError = classify_io_dial_error(ioe)
+                        deps.pool.rollback_pick(reservation)
+                        deps.pool.note_dial_failure(meta.slot_id, meta.entry_id, false)
+                        deps.pool.flush_tor_rotations()
+                        if should_retry_attempt(deps, pol, meta, host, false, attempt, max_attempts) {
+                            if is_entry_dial_error(meta, false) {
+                                let _ = avoid_entries.insert(meta.entry_id.clone())
+                            }
+                            continue
+                        }
+                        observe_dial_failure(deps, pol, meta, derr, started_ns, now_ns)
+                        return .Failed { err: .Dial { err: derr } }
+                    }
+                    .Ok((fd_raw, connected_now)) => {
+                        if !connected_now {
+                            let want: std.sys.Interest = std.sys.Interest.of(.Writable)
+                            let reg_res: Result<(), std.sys.IoError> = try {
+                                std.sys.Poll.register(mut poller, fd_raw, upstream_token, want)?
+                            }
+                            if reg_res is .Err(ioe) {
+                                raw_close(fd_raw)
+                                let derr: DialError = classify_io_dial_error(ioe)
+                                deps.pool.rollback_pick(reservation)
+                                deps.pool.note_dial_failure(meta.slot_id, meta.entry_id, false)
+                                deps.pool.flush_tor_rotations()
+                                if should_retry_attempt(deps, pol, meta, host, false, attempt, max_attempts) {
+                                    if is_entry_dial_error(meta, false) {
+                                        let _ = avoid_entries.insert(meta.entry_id.clone())
+                                    }
+                                    continue
+                                }
+                                observe_dial_failure(deps, pol, meta, derr, started_ns, now_ns)
+                                return .Failed { err: .Dial { err: derr } }
+                            }
+                            return .Pending {
+                                dial: UpstreamDial {
+                                    fd_raw,
+                                    registered: true,
+                                    interest: want,
+                                    upstream_token,
+                                    pol: pol.clone(),
+                                    host: host.clone(),
+                                    port,
+                                    started_ns,
+                                    attempt_started_ns,
+                                    attempt_deadline_ns,
+                                    attempt,
+                                    max_attempts,
+                                    avoid_entries: avoid_entries.clone(),
+                                    pick_meta: meta,
+                                    reservation,
+                                    sub: .TcpConnect { auth: move socks_auth },
+                                },
+                            }
+                        }
+
+                        let m_res: Result<egress.socksdial.SocksDialMachine, egress.socksdial.SocksDialError> = try {
+                            egress.socksdial.SocksDialMachine.start(host, port, socks_auth)?
+                        }
+                        let machine: egress.socksdial.SocksDialMachine = match m_res {
+                            .Ok(m) => m,
+                            .Err(sde) => {
+                                raw_close(fd_raw)
+                                let (derr, proved_alive): (DialError, bool) = classify_socks_dial_error(sde)
+                                deps.pool.rollback_pick(reservation)
+                                deps.pool.note_dial_failure(meta.slot_id, meta.entry_id, proved_alive)
+                                deps.pool.flush_tor_rotations()
+                                if should_retry_attempt(deps, pol, meta, host, proved_alive, attempt, max_attempts) {
+                                    if is_entry_dial_error(meta, proved_alive) {
+                                        let _ = avoid_entries.insert(meta.entry_id.clone())
+                                    }
+                                    continue
+                                }
+                                observe_dial_failure(deps, pol, meta, derr, started_ns, now_ns)
+                                return .Failed { err: .Dial { err: derr } }
+                            }
+                        }
+                        let drv: Result<bool, egress.socksdial.SocksDialError> = raw_socks_drive(mut machine, fd_raw)
+                        match drv {
+                            .Ok(true) => {
+                                let trail: std.bytes.Bytes = machine.take_trailing()
+                                return finish_dial_success(
+                                    deps,
+                                    pol,
+                                    mut poller,
+                                    fd_raw,
+                                    false,
+                                    std.sys.Interest.empty(),
+                                    meta,
+                                    reservation,
+                                    move trail,
+                                    started_ns,
+                                    attempt_started_ns,
+                                    0u64,
+                                    now_ns,
+                                )
+                            }
+                            .Ok(false) => {
+                                let want: std.sys.Interest = machine.interest()
+                                let reg_res: Result<(), std.sys.IoError> = try {
+                                    std.sys.Poll.register(mut poller, fd_raw, upstream_token, want)?
+                                }
+                                if reg_res is .Err(ioe) {
+                                    raw_close(fd_raw)
+                                    let derr: DialError = classify_io_dial_error(ioe)
+                                    deps.pool.rollback_pick(reservation)
+                                    deps.pool.note_dial_failure(meta.slot_id, meta.entry_id, false)
+                                    deps.pool.flush_tor_rotations()
+                                    observe_dial_failure(deps, pol, meta, derr, started_ns, now_ns)
+                                    return .Failed { err: .Dial { err: derr } }
+                                }
+                                return .Pending {
+                                    dial: UpstreamDial {
+                                        fd_raw,
+                                        registered: true,
+                                        interest: want,
+                                        upstream_token,
+                                        pol: pol.clone(),
+                                        host: host.clone(),
+                                        port,
+                                        started_ns,
+                                        attempt_started_ns,
+                                        attempt_deadline_ns,
+                                        attempt,
+                                        max_attempts,
+                                        avoid_entries: avoid_entries.clone(),
+                                        pick_meta: meta,
+                                        reservation,
+                                        sub: .SocksHandshake { machine: move machine, entry_rtt_ns: 0u64 },
+                                    },
+                                }
+                            }
+                            .Err(sde) => {
+                                raw_close(fd_raw)
+                                let (derr, proved_alive): (DialError, bool) = classify_socks_dial_error(sde)
+                                deps.pool.rollback_pick(reservation)
+                                deps.pool.note_dial_failure(meta.slot_id, meta.entry_id, proved_alive)
+                                deps.pool.flush_tor_rotations()
+                                if should_retry_attempt(deps, pol, meta, host, proved_alive, attempt, max_attempts) {
+                                    if is_entry_dial_error(meta, proved_alive) {
+                                        let _ = avoid_entries.insert(meta.entry_id.clone())
+                                    }
+                                    continue
+                                }
+                                observe_dial_failure(deps, pol, meta, derr, started_ns, now_ns)
+                                return .Failed { err: .Dial { err: derr } }
+                            }
+                        }
+                    }
+                }
+            }
+            .RelaySocks { socks_addr, entry_id } => {
+                let hp_res: Result<egress.util.HostPort, egress.util.UtilError> = try {
+                    egress.util.split_host_port(socks_addr)?
+                }
+                let hp: egress.util.HostPort = match hp_res {
+                    .Ok(v) => v,
+                    .Err(ue) => {
+                        let derr: DialError = .Other { msg: "invalid relay socks address: ${ue.msg}" }
+                        deps.pool.rollback_pick(reservation)
+                        deps.pool.note_dial_failure(meta.slot_id, meta.entry_id, false)
+                        deps.pool.flush_tor_rotations()
+                        if should_retry_attempt(deps, pol, meta, host, false, attempt, max_attempts) {
+                            if is_entry_dial_error(meta, false) {
+                                let _ = avoid_entries.insert(meta.entry_id.clone())
+                            }
+                            continue
+                        }
+                        observe_dial_failure(deps, pol, meta, derr, started_ns, now_ns)
+                        return .Failed { err: .Dial { err: derr } }
+                    }
+                }
+                let eff_entry: str = if !entry_id.is_empty() { entry_id } else { meta.entry_id.clone() }
+                let tun_res: Result<egress.wgtunnel.TunnelHandle, egress.pool.PoolError> = try {
+                    deps.pool.ensure_entry_tunnel(eff_entry)?
+                }
+                let tunnel: egress.wgtunnel.TunnelHandle = match tun_res {
+                    .Ok(t) => t,
+                    .Err(perr) => {
+                        // `ensure_entry_tunnel` already penalized the entry & recorded `.Open`
+                        // failure when `TunnelHandle.open` failed; avoid double-penalizing.
+                        deps.pool.rollback_pick(reservation)
+                        deps.pool.flush_tor_rotations()
+                        deps.pool.flush_closed_tunnels()
+                        if !(perr is .Closed) && should_retry_attempt(deps, pol, meta, host, false, attempt, max_attempts) {
+                            if is_entry_dial_error(meta, false) {
+                                let _ = avoid_entries.insert(eff_entry.clone())
+                            }
+                            continue
+                        }
+                        observe_pool_error(deps, pol, perr, started_ns, now_ns)
+                        return .Failed { err: .Pool { err: perr } }
+                    }
+                }
+                let relay_connect_ns: u64 = if dial_timeout_ns < egress.pool.RELAY_CONNECT_TIMEOUT_NS {
+                    dial_timeout_ns
+                } else {
+                    egress.pool.RELAY_CONNECT_TIMEOUT_NS
+                }
+                let relay_timeout_ms: i64 = timeout_ns_to_ms(relay_connect_ns)
+                let job_opt: Option<egress.async_dial.AsyncDialJob> = egress.async_dial.start_wg(
+                    tunnel,
+                    hp.host,
+                    hp.port,
+                    relay_timeout_ms,
+                    egress.pool.RELAY_DNS_CACHE_TTL_MS,
+                )
+                tunnel.release()
+                match job_opt {
+                    .None => {
+                        let derr: DialError = .Other { msg: "failed to start async relay wireguard dial" }
+                        deps.pool.rollback_pick(reservation)
+                        deps.pool.note_dial_failure(meta.slot_id, meta.entry_id, false)
+                        deps.pool.flush_tor_rotations()
+                        deps.pool.flush_closed_tunnels()
+                        if should_retry_attempt(deps, pol, meta, host, false, attempt, max_attempts) {
+                            if is_entry_dial_error(meta, false) {
+                                let _ = avoid_entries.insert(meta.entry_id.clone())
+                            }
+                            continue
+                        }
+                        observe_dial_failure(deps, pol, meta, derr, started_ns, now_ns)
+                        return .Failed { err: .Dial { err: derr } }
+                    }
+                    .Some(job) => {
+                        let nfd: i32 = job.notify_fd
+                        let want: std.sys.Interest = std.sys.Interest.of(.Readable)
+                        let reg_res: Result<(), std.sys.IoError> = try {
+                            std.sys.Poll.register(mut poller, nfd, upstream_token, want)?
+                        }
+                        if reg_res is .Err(ioe) {
+                            job.cancel()
+                            let derr: DialError = classify_io_dial_error(ioe)
+                            deps.pool.rollback_pick(reservation)
+                            deps.pool.note_dial_failure(meta.slot_id, meta.entry_id, false)
+                            deps.pool.flush_tor_rotations()
+                            if should_retry_attempt(deps, pol, meta, host, false, attempt, max_attempts) {
+                                if is_entry_dial_error(meta, false) {
+                                    let _ = avoid_entries.insert(meta.entry_id.clone())
+                                }
+                                continue
+                            }
+                            observe_dial_failure(deps, pol, meta, derr, started_ns, now_ns)
+                            return .Failed { err: .Dial { err: derr } }
+                        }
+                        return .Pending {
+                            dial: UpstreamDial {
+                                fd_raw: nfd,
+                                registered: true,
+                                interest: want,
+                                upstream_token,
+                                pol: pol.clone(),
+                                host: host.clone(),
+                                port,
+                                started_ns,
+                                attempt_started_ns,
+                                attempt_deadline_ns,
+                                attempt,
+                                max_attempts,
+                                avoid_entries: avoid_entries.clone(),
+                                pick_meta: meta,
+                                reservation,
+                                sub: .AsyncRelayConnect { job: move job },
+                            },
+                        }
+                    }
+                }
+            }
+            .WireGuard { .. } => {
+                let tun_res: Result<egress.wgtunnel.TunnelHandle, egress.pool.PoolError> = try {
+                    deps.pool.ensure_slot_tunnel(meta.slot_id)?
+                }
+                let tunnel: egress.wgtunnel.TunnelHandle = match tun_res {
+                    .Ok(t) => t,
+                    .Err(perr) => {
+                        let derr: DialError = .Other { msg: perr.message() }
+                        deps.pool.rollback_pick(reservation)
+                        deps.pool.note_dial_failure(meta.slot_id, meta.entry_id, false)
+                        deps.pool.flush_tor_rotations()
+                        deps.pool.flush_closed_tunnels()
+                        if should_retry_attempt(deps, pol, meta, host, false, attempt, max_attempts) {
+                            continue
+                        }
+                        observe_dial_failure(deps, pol, meta, derr, started_ns, now_ns)
+                        return .Failed { err: .Dial { err: derr } }
+                    }
+                }
+                let timeout_ms: i64 = timeout_ns_to_ms(dial_timeout_ns)
+                let job_opt: Option<egress.async_dial.AsyncDialJob> = egress.async_dial.start_wg(
+                    tunnel,
+                    host,
+                    port,
+                    timeout_ms,
+                    egress.wgtunnel.DEFAULT_DNS_CACHE_TTL_MS,
+                )
+                tunnel.release()
+                match job_opt {
+                    .None => {
+                        let derr: DialError = .Other { msg: "failed to start async wireguard dial" }
+                        deps.pool.rollback_pick(reservation)
+                        deps.pool.note_dial_failure(meta.slot_id, meta.entry_id, false)
+                        deps.pool.flush_tor_rotations()
+                        deps.pool.flush_closed_tunnels()
+                        if should_retry_attempt(deps, pol, meta, host, false, attempt, max_attempts) {
+                            continue
+                        }
+                        observe_dial_failure(deps, pol, meta, derr, started_ns, now_ns)
+                        return .Failed { err: .Dial { err: derr } }
+                    }
+                    .Some(job) => {
+                        let nfd: i32 = job.notify_fd
+                        let want: std.sys.Interest = std.sys.Interest.of(.Readable)
+                        let reg_res: Result<(), std.sys.IoError> = try {
+                            std.sys.Poll.register(mut poller, nfd, upstream_token, want)?
+                        }
+                        if reg_res is .Err(ioe) {
+                            job.cancel()
+                            let derr: DialError = classify_io_dial_error(ioe)
+                            deps.pool.rollback_pick(reservation)
+                            deps.pool.note_dial_failure(meta.slot_id, meta.entry_id, false)
+                            deps.pool.flush_tor_rotations()
+                            if should_retry_attempt(deps, pol, meta, host, false, attempt, max_attempts) {
+                                continue
+                            }
+                            observe_dial_failure(deps, pol, meta, derr, started_ns, now_ns)
+                            return .Failed { err: .Dial { err: derr } }
+                        }
+                        return .Pending {
+                            dial: UpstreamDial {
+                                fd_raw: nfd,
+                                registered: true,
+                                interest: want,
+                                upstream_token,
+                                pol: pol.clone(),
+                                host: host.clone(),
+                                port,
+                                started_ns,
+                                attempt_started_ns,
+                                attempt_deadline_ns,
+                                attempt,
+                                max_attempts,
+                                avoid_entries: avoid_entries.clone(),
+                                pick_meta: meta,
+                                reservation,
+                                sub: .AsyncWgConnect { job: move job },
+                            },
+                        }
+                    }
+                }
+            }
+            .Tor { session_key, country } => {
+                let backend_opt: Option<egress.tor.TorBackend> = deps.pool.get_tor_backend(meta.provider)
+                let backend: egress.tor.TorBackend = match backend_opt {
+                    .Some(b) => b,
+                    .None => {
+                        let derr: DialError = .Other { msg: "embedded tor backend unavailable for provider ${meta.provider}" }
+                        deps.pool.rollback_pick(reservation)
+                        deps.pool.note_dial_failure(meta.slot_id, meta.entry_id, false)
+                        deps.pool.flush_tor_rotations()
+                        if should_retry_attempt(deps, pol, meta, host, false, attempt, max_attempts) {
+                            continue
+                        }
+                        observe_dial_failure(deps, pol, meta, derr, started_ns, now_ns)
+                        return .Failed { err: .Dial { err: derr } }
+                    }
+                }
+                let sk: str = match session_key {
+                    .Some(k) => k,
+                    .None => "",
+                }
+                let timeout_ms: i64 = timeout_ns_to_ms(dial_timeout_ns)
+                let job_opt: Option<egress.async_dial.AsyncDialJob> = egress.async_dial.start_tor(
+                    backend,
+                    host,
+                    port,
+                    sk,
+                    country,
+                    timeout_ms,
+                )
+                backend.release()
+                match job_opt {
+                    .None => {
+                        let derr: DialError = .Other { msg: "failed to start async tor dial" }
+                        deps.pool.rollback_pick(reservation)
+                        deps.pool.note_dial_failure(meta.slot_id, meta.entry_id, false)
+                        deps.pool.flush_tor_rotations()
+                        if should_retry_attempt(deps, pol, meta, host, false, attempt, max_attempts) {
+                            continue
+                        }
+                        observe_dial_failure(deps, pol, meta, derr, started_ns, now_ns)
+                        return .Failed { err: .Dial { err: derr } }
+                    }
+                    .Some(job) => {
+                        let nfd: i32 = job.notify_fd
+                        let want: std.sys.Interest = std.sys.Interest.of(.Readable)
+                        let reg_res: Result<(), std.sys.IoError> = try {
+                            std.sys.Poll.register(mut poller, nfd, upstream_token, want)?
+                        }
+                        if reg_res is .Err(ioe) {
+                            job.cancel()
+                            let derr: DialError = classify_io_dial_error(ioe)
+                            deps.pool.rollback_pick(reservation)
+                            deps.pool.note_dial_failure(meta.slot_id, meta.entry_id, false)
+                            deps.pool.flush_tor_rotations()
+                            if should_retry_attempt(deps, pol, meta, host, false, attempt, max_attempts) {
+                                continue
+                            }
+                            observe_dial_failure(deps, pol, meta, derr, started_ns, now_ns)
+                            return .Failed { err: .Dial { err: derr } }
+                        }
+                        return .Pending {
+                            dial: UpstreamDial {
+                                fd_raw: nfd,
+                                registered: true,
+                                interest: want,
+                                upstream_token,
+                                pol: pol.clone(),
+                                host: host.clone(),
+                                port,
+                                started_ns,
+                                attempt_started_ns,
+                                attempt_deadline_ns,
+                                attempt,
+                                max_attempts,
+                                avoid_entries: avoid_entries.clone(),
+                                pick_meta: meta,
+                                reservation,
+                                sub: .AsyncTorConnect { job: move job },
+                            },
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    .Failed { err: .Dial { err: .Other { msg: "upstream dial failed after retries" } } }
+}
+
+/// Begins an upstream dial: runs `netguard` pre-checks (port + host) BEFORE touching the pool
+/// (recording `UpstreamFailure` metrics on block to match Rust `src/proxy/mod.rs:102-117`),
+/// then kicks off attempt 1 non-blockingly.
+pub fn UpstreamDial.start(
+    deps: ProxyDeps,
+    pol: egress.policy.Policy,
+    host: str,
+    port: u16,
+    mut poller: std.sys.Poller,
+    upstream_token: std.sys.Token,
+    now_ns: u64,
+) -> DialStep needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.os.Libc, egress.wgtunnel.WgNative, egress.tor.TorNative, egress.async_dial.AsyncNative } {
+    if (try deps.check_guard_port(port)) is .Err(gerr) {
+        observe_guard_rejection(deps, pol, now_ns, std.sys.Clock.now())
+        return .Failed { err: .Guard { err: gerr } }
+    }
+    if (try deps.check_guard_host(host)) is .Err(gerr) {
+        observe_guard_rejection(deps, pol, now_ns, std.sys.Clock.now())
+        return .Failed { err: .Guard { err: gerr } }
+    }
+    let max_attempts: u64 = deps.dial_attempts()
+    let avoid: Set<str> = Set.new<str>()
+    drive_attempts(
+        deps,
+        pol,
+        host,
+        port,
+        mut poller,
+        upstream_token,
+        now_ns,
+        0u64,
+        max_attempts,
+        mut avoid,
+        now_ns,
+    )
+}
+
+/// Advances an in-flight `UpstreamDial` upon receiving an epoll event on its upstream socket.
+pub fn UpstreamDial.step(
+    move d: UpstreamDial,
+    deps: ProxyDeps,
+    mut poller: std.sys.Poller,
+    now_ns: u64,
+) -> DialStep needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.os.Libc, egress.wgtunnel.WgNative, egress.tor.TorNative, egress.async_dial.AsyncNative } {
+    let UpstreamDial {
+        fd_raw,
+        registered,
+        interest,
+        upstream_token,
+        pol,
+        host,
+        port,
+        started_ns,
+        attempt_started_ns,
+        attempt_deadline_ns,
+        attempt,
+        max_attempts,
+        avoid_entries,
+        pick_meta,
+        reservation,
+        sub,
+    } = move d
+
+    match sub {
+        .TcpConnect { auth } => {
+            let fin_res: Result<(), std.sys.IoError> = raw_connect_finish(fd_raw)
+            if fin_res is .Err(ioe) {
+                raw_deregister_and_close(mut poller, fd_raw, registered)
+                let derr: DialError = classify_io_dial_error(ioe)
+                deps.pool.rollback_pick(reservation)
+                deps.pool.note_dial_failure(pick_meta.slot_id, pick_meta.entry_id, false)
+                deps.pool.flush_tor_rotations()
+                if should_retry_attempt(deps, pol, pick_meta, host, false, attempt, max_attempts) {
+                    if is_entry_dial_error(pick_meta, false) {
+                        let _ = avoid_entries.insert(pick_meta.entry_id.clone())
+                    }
+                    return drive_attempts(
+                        deps,
+                        pol,
+                        host,
+                        port,
+                        mut poller,
+                        upstream_token,
+                        started_ns,
+                        attempt,
+                        max_attempts,
+                        mut avoid_entries,
+                        now_ns,
+                    )
+                }
+                observe_dial_failure(deps, pol, pick_meta, derr, started_ns, now_ns)
+                return .Failed { err: .Dial { err: derr } }
+            }
+
+            let m_res: Result<egress.socksdial.SocksDialMachine, egress.socksdial.SocksDialError> = try {
+                egress.socksdial.SocksDialMachine.start(host, port, auth)?
+            }
+            let machine: egress.socksdial.SocksDialMachine = match m_res {
+                .Ok(m) => m,
+                .Err(sde) => {
+                    raw_deregister_and_close(mut poller, fd_raw, registered)
+                    let (derr, proved_alive): (DialError, bool) = classify_socks_dial_error(sde)
+                    deps.pool.rollback_pick(reservation)
+                    deps.pool.note_dial_failure(pick_meta.slot_id, pick_meta.entry_id, proved_alive)
+                    deps.pool.flush_tor_rotations()
+                    if should_retry_attempt(deps, pol, pick_meta, host, proved_alive, attempt, max_attempts) {
+                        if is_entry_dial_error(pick_meta, proved_alive) {
+                            let _ = avoid_entries.insert(pick_meta.entry_id.clone())
+                        }
+                        return drive_attempts(
+                            deps,
+                            pol,
+                            host,
+                            port,
+                            mut poller,
+                            upstream_token,
+                            started_ns,
+                            attempt,
+                            max_attempts,
+                            mut avoid_entries,
+                            now_ns,
+                        )
+                    }
+                    observe_dial_failure(deps, pol, pick_meta, derr, started_ns, now_ns)
+                    return .Failed { err: .Dial { err: derr } }
+                }
+            }
+
+            let drv: Result<bool, egress.socksdial.SocksDialError> = raw_socks_drive(mut machine, fd_raw)
+            match drv {
+                .Ok(true) => {
+                    let trail: std.bytes.Bytes = machine.take_trailing()
+                    finish_dial_success(
+                        deps,
+                        pol,
+                        mut poller,
+                        fd_raw,
+                        registered,
+                        interest,
+                        pick_meta,
+                        reservation,
+                        move trail,
+                        started_ns,
+                        attempt_started_ns,
+                        0u64,
+                        now_ns,
+                    )
+                }
+                .Ok(false) => {
+                    let want: std.sys.Interest = machine.interest()
+                    let next_interest: std.sys.Interest = interest
+                    if want != next_interest {
+                        if (try std.sys.Poll.modify(mut poller, fd_raw, upstream_token, want)).is_ok() {
+                            next_interest = want
+                        }
+                    }
+                    .Pending {
+                        dial: UpstreamDial {
+                            fd_raw,
+                            registered,
+                            interest: next_interest,
+                            upstream_token,
+                            pol,
+                            host,
+                            port,
+                            started_ns,
+                            attempt_started_ns,
+                            attempt_deadline_ns,
+                            attempt,
+                            max_attempts,
+                            avoid_entries,
+                            pick_meta,
+                            reservation,
+                            sub: .SocksHandshake { machine: move machine, entry_rtt_ns: 0u64 },
+                        },
+                    }
+                }
+                .Err(sde) => {
+                    raw_deregister_and_close(mut poller, fd_raw, registered)
+                    let (derr, proved_alive): (DialError, bool) = classify_socks_dial_error(sde)
+                    deps.pool.rollback_pick(reservation)
+                    deps.pool.note_dial_failure(pick_meta.slot_id, pick_meta.entry_id, proved_alive)
+                    deps.pool.flush_tor_rotations()
+                    if should_retry_attempt(deps, pol, pick_meta, host, proved_alive, attempt, max_attempts) {
+                        if is_entry_dial_error(pick_meta, proved_alive) {
+                            let _ = avoid_entries.insert(pick_meta.entry_id.clone())
+                        }
+                        return drive_attempts(
+                            deps,
+                            pol,
+                            host,
+                            port,
+                            mut poller,
+                            upstream_token,
+                            started_ns,
+                            attempt,
+                            max_attempts,
+                            mut avoid_entries,
+                            now_ns,
+                        )
+                    }
+                    observe_dial_failure(deps, pol, pick_meta, derr, started_ns, now_ns)
+                    .Failed { err: .Dial { err: derr } }
+                }
+            }
+        }
+        .SocksHandshake { machine, entry_rtt_ns } => {
+            let drv: Result<bool, egress.socksdial.SocksDialError> = raw_socks_drive(mut machine, fd_raw)
+            match drv {
+                .Ok(true) => {
+                    let trail: std.bytes.Bytes = machine.take_trailing()
+                    finish_dial_success(
+                        deps,
+                        pol,
+                        mut poller,
+                        fd_raw,
+                        registered,
+                        interest,
+                        pick_meta,
+                        reservation,
+                        move trail,
+                        started_ns,
+                        attempt_started_ns,
+                        entry_rtt_ns,
+                        now_ns,
+                    )
+                }
+                .Ok(false) => {
+                    let want: std.sys.Interest = machine.interest()
+                    let next_interest: std.sys.Interest = interest
+                    if want != next_interest {
+                        if (try std.sys.Poll.modify(mut poller, fd_raw, upstream_token, want)).is_ok() {
+                            next_interest = want
+                        }
+                    }
+                    .Pending {
+                        dial: UpstreamDial {
+                            fd_raw,
+                            registered,
+                            interest: next_interest,
+                            upstream_token,
+                            pol,
+                            host,
+                            port,
+                            started_ns,
+                            attempt_started_ns,
+                            attempt_deadline_ns,
+                            attempt,
+                            max_attempts,
+                            avoid_entries,
+                            pick_meta,
+                            reservation,
+                            sub: .SocksHandshake { machine: move machine, entry_rtt_ns },
+                        },
+                    }
+                }
+                .Err(sde) => {
+                    raw_deregister_and_close(mut poller, fd_raw, registered)
+                    let (derr, proved_alive): (DialError, bool) = classify_socks_dial_error(sde)
+                    if proved_alive && (pick_meta.kind is .RelaySocks) && entry_rtt_ns > 0u64 {
+                        deps.pool.record_entry_latency_for(
+                            pick_meta.entry_id,
+                            pick_meta.country,
+                            pick_meta.city,
+                            entry_rtt_ns,
+                        )
+                    }
+                    deps.pool.rollback_pick(reservation)
+                    deps.pool.note_dial_failure(pick_meta.slot_id, pick_meta.entry_id, proved_alive)
+                    deps.pool.flush_tor_rotations()
+                    deps.pool.flush_closed_tunnels()
+                    if should_retry_attempt(deps, pol, pick_meta, host, proved_alive, attempt, max_attempts) {
+                        if is_entry_dial_error(pick_meta, proved_alive) {
+                            let _ = avoid_entries.insert(pick_meta.entry_id.clone())
+                        }
+                        return drive_attempts(
+                            deps,
+                            pol,
+                            host,
+                            port,
+                            mut poller,
+                            upstream_token,
+                            started_ns,
+                            attempt,
+                            max_attempts,
+                            mut avoid_entries,
+                            now_ns,
+                        )
+                    }
+                    observe_dial_failure(deps, pol, pick_meta, derr, started_ns, now_ns)
+                    .Failed { err: .Dial { err: derr } }
+                }
+            }
+        }
+        .AsyncRelayConnect { job } => {
+            if !job.is_ready() {
+                return .Pending {
+                    dial: UpstreamDial {
+                        fd_raw,
+                        registered,
+                        interest,
+                        upstream_token,
+                        pol,
+                        host,
+                        port,
+                        started_ns,
+                        attempt_started_ns,
+                        attempt_deadline_ns,
+                        attempt,
+                        max_attempts,
+                        avoid_entries,
+                        pick_meta,
+                        reservation,
+                        sub: .AsyncRelayConnect { job: move job },
+                    },
+                }
+            }
+            if registered && fd_raw >= 0i32 {
+                let _ = try std.sys.Poll.deregister(mut poller, fd_raw)
+            }
+            let outcome: egress.async_dial.AsyncDialOutcome = job.take()
+            if outcome.fd < 0i32 {
+                let derr: DialError = classify_wg_async_error(outcome.fd, outcome.err_msg)
+                deps.pool.rollback_pick(reservation)
+                deps.pool.note_dial_failure(pick_meta.slot_id, pick_meta.entry_id, false)
+                deps.pool.flush_tor_rotations()
+                deps.pool.flush_closed_tunnels()
+                if should_retry_attempt(deps, pol, pick_meta, host, false, attempt, max_attempts) {
+                    if is_entry_dial_error(pick_meta, false) {
+                        let _ = avoid_entries.insert(pick_meta.entry_id.clone())
+                    }
+                    return drive_attempts(
+                        deps,
+                        pol,
+                        host,
+                        port,
+                        mut poller,
+                        upstream_token,
+                        started_ns,
+                        attempt,
+                        max_attempts,
+                        mut avoid_entries,
+                        now_ns,
+                    )
+                }
+                observe_dial_failure(deps, pol, pick_meta, derr, started_ns, now_ns)
+                return .Failed { err: .Dial { err: derr } }
+            }
+
+            let stream_fd: i32 = outcome.fd
+            let entry_rtt_ns: u64 = outcome.rtt_ns
+            if now_ns >= attempt_deadline_ns {
+                raw_close(stream_fd)
+                let derr: DialError = .Timeout { msg: "relay socks5 dial timed out" }
+                deps.pool.rollback_pick(reservation)
+                deps.pool.note_dial_failure(pick_meta.slot_id, pick_meta.entry_id, false)
+                deps.pool.flush_tor_rotations()
+                deps.pool.flush_closed_tunnels()
+                if should_retry_attempt(deps, pol, pick_meta, host, false, attempt, max_attempts) {
+                    if is_entry_dial_error(pick_meta, false) {
+                        let _ = avoid_entries.insert(pick_meta.entry_id.clone())
+                    }
+                    return drive_attempts(
+                        deps,
+                        pol,
+                        host,
+                        port,
+                        mut poller,
+                        upstream_token,
+                        started_ns,
+                        attempt,
+                        max_attempts,
+                        mut avoid_entries,
+                        now_ns,
+                    )
+                }
+                observe_dial_failure(deps, pol, pick_meta, derr, started_ns, now_ns)
+                return .Failed { err: .Dial { err: derr } }
+            }
+
+            let m_res: Result<egress.socksdial.SocksDialMachine, egress.socksdial.SocksDialError> = try {
+                egress.socksdial.SocksDialMachine.start(host, port, .None)?
+            }
+            let machine: egress.socksdial.SocksDialMachine = match m_res {
+                .Ok(m) => m,
+                .Err(sde) => {
+                    raw_close(stream_fd)
+                    let (derr, proved_alive): (DialError, bool) = classify_socks_dial_error(sde)
+                    if proved_alive && (pick_meta.kind is .RelaySocks) && entry_rtt_ns > 0u64 {
+                        deps.pool.record_entry_latency_for(
+                            pick_meta.entry_id,
+                            pick_meta.country,
+                            pick_meta.city,
+                            entry_rtt_ns,
+                        )
+                    }
+                    deps.pool.rollback_pick(reservation)
+                    deps.pool.note_dial_failure(pick_meta.slot_id, pick_meta.entry_id, proved_alive)
+                    deps.pool.flush_tor_rotations()
+                    deps.pool.flush_closed_tunnels()
+                    if should_retry_attempt(deps, pol, pick_meta, host, proved_alive, attempt, max_attempts) {
+                        if is_entry_dial_error(pick_meta, proved_alive) {
+                            let _ = avoid_entries.insert(pick_meta.entry_id.clone())
+                        }
+                        return drive_attempts(
+                            deps,
+                            pol,
+                            host,
+                            port,
+                            mut poller,
+                            upstream_token,
+                            started_ns,
+                            attempt,
+                            max_attempts,
+                            mut avoid_entries,
+                            now_ns,
+                        )
+                    }
+                    observe_dial_failure(deps, pol, pick_meta, derr, started_ns, now_ns)
+                    return .Failed { err: .Dial { err: derr } }
+                }
+            }
+
+            let drv: Result<bool, egress.socksdial.SocksDialError> = raw_socks_drive(mut machine, stream_fd)
+            match drv {
+                .Ok(true) => {
+                    let trail: std.bytes.Bytes = machine.take_trailing()
+                    finish_dial_success(
+                        deps,
+                        pol,
+                        mut poller,
+                        stream_fd,
+                        false,
+                        std.sys.Interest.empty(),
+                        pick_meta,
+                        reservation,
+                        move trail,
+                        started_ns,
+                        attempt_started_ns,
+                        entry_rtt_ns,
+                        now_ns,
+                    )
+                }
+                .Ok(false) => {
+                    let want: std.sys.Interest = machine.interest()
+                    let reg_res: Result<(), std.sys.IoError> = try {
+                        std.sys.Poll.register(mut poller, stream_fd, upstream_token, want)?
+                    }
+                    if reg_res is .Err(ioe) {
+                        raw_close(stream_fd)
+                        let derr: DialError = classify_io_dial_error(ioe)
+                        deps.pool.rollback_pick(reservation)
+                        deps.pool.note_dial_failure(pick_meta.slot_id, pick_meta.entry_id, false)
+                        deps.pool.flush_tor_rotations()
+                        deps.pool.flush_closed_tunnels()
+                        observe_dial_failure(deps, pol, pick_meta, derr, started_ns, now_ns)
+                        return .Failed { err: .Dial { err: derr } }
+                    }
+                    .Pending {
+                        dial: UpstreamDial {
+                            fd_raw: stream_fd,
+                            registered: true,
+                            interest: want,
+                            upstream_token,
+                            pol,
+                            host,
+                            port,
+                            started_ns,
+                            attempt_started_ns,
+                            attempt_deadline_ns,
+                            attempt,
+                            max_attempts,
+                            avoid_entries,
+                            pick_meta,
+                            reservation,
+                            sub: .SocksHandshake { machine: move machine, entry_rtt_ns },
+                        },
+                    }
+                }
+                .Err(sde) => {
+                    raw_close(stream_fd)
+                    let (derr, proved_alive): (DialError, bool) = classify_socks_dial_error(sde)
+                    if proved_alive && (pick_meta.kind is .RelaySocks) && entry_rtt_ns > 0u64 {
+                        deps.pool.record_entry_latency_for(
+                            pick_meta.entry_id,
+                            pick_meta.country,
+                            pick_meta.city,
+                            entry_rtt_ns,
+                        )
+                    }
+                    deps.pool.rollback_pick(reservation)
+                    deps.pool.note_dial_failure(pick_meta.slot_id, pick_meta.entry_id, proved_alive)
+                    deps.pool.flush_tor_rotations()
+                    deps.pool.flush_closed_tunnels()
+                    if should_retry_attempt(deps, pol, pick_meta, host, proved_alive, attempt, max_attempts) {
+                        if is_entry_dial_error(pick_meta, proved_alive) {
+                            let _ = avoid_entries.insert(pick_meta.entry_id.clone())
+                        }
+                        return drive_attempts(
+                            deps,
+                            pol,
+                            host,
+                            port,
+                            mut poller,
+                            upstream_token,
+                            started_ns,
+                            attempt,
+                            max_attempts,
+                            mut avoid_entries,
+                            now_ns,
+                        )
+                    }
+                    observe_dial_failure(deps, pol, pick_meta, derr, started_ns, now_ns)
+                    .Failed { err: .Dial { err: derr } }
+                }
+            }
+        }
+        .AsyncWgConnect { job } => {
+            if !job.is_ready() {
+                return .Pending {
+                    dial: UpstreamDial {
+                        fd_raw,
+                        registered,
+                        interest,
+                        upstream_token,
+                        pol,
+                        host,
+                        port,
+                        started_ns,
+                        attempt_started_ns,
+                        attempt_deadline_ns,
+                        attempt,
+                        max_attempts,
+                        avoid_entries,
+                        pick_meta,
+                        reservation,
+                        sub: .AsyncWgConnect { job: move job },
+                    },
+                }
+            }
+            if registered && fd_raw >= 0i32 {
+                let _ = try std.sys.Poll.deregister(mut poller, fd_raw)
+            }
+            let outcome: egress.async_dial.AsyncDialOutcome = job.take()
+            if outcome.fd < 0i32 {
+                let derr: DialError = classify_wg_async_error(outcome.fd, outcome.err_msg)
+                deps.pool.rollback_pick(reservation)
+                deps.pool.note_dial_failure(pick_meta.slot_id, pick_meta.entry_id, false)
+                deps.pool.flush_tor_rotations()
+                deps.pool.flush_closed_tunnels()
+                if should_retry_attempt(deps, pol, pick_meta, host, false, attempt, max_attempts) {
+                    return drive_attempts(
+                        deps,
+                        pol,
+                        host,
+                        port,
+                        mut poller,
+                        upstream_token,
+                        started_ns,
+                        attempt,
+                        max_attempts,
+                        mut avoid_entries,
+                        now_ns,
+                    )
+                }
+                observe_dial_failure(deps, pol, pick_meta, derr, started_ns, now_ns)
+                return .Failed { err: .Dial { err: derr } }
+            }
+            finish_dial_success(
+                deps,
+                pol,
+                mut poller,
+                outcome.fd,
+                false,
+                std.sys.Interest.empty(),
+                pick_meta,
+                reservation,
+                std.bytes.Bytes.new(),
+                started_ns,
+                attempt_started_ns,
+                0u64,
+                now_ns,
+            )
+        }
+        .AsyncTorConnect { job } => {
+            if !job.is_ready() {
+                return .Pending {
+                    dial: UpstreamDial {
+                        fd_raw,
+                        registered,
+                        interest,
+                        upstream_token,
+                        pol,
+                        host,
+                        port,
+                        started_ns,
+                        attempt_started_ns,
+                        attempt_deadline_ns,
+                        attempt,
+                        max_attempts,
+                        avoid_entries,
+                        pick_meta,
+                        reservation,
+                        sub: .AsyncTorConnect { job: move job },
+                    },
+                }
+            }
+            if registered && fd_raw >= 0i32 {
+                let _ = try std.sys.Poll.deregister(mut poller, fd_raw)
+            }
+            let outcome: egress.async_dial.AsyncDialOutcome = job.take()
+            if outcome.fd < 0i32 {
+                let derr: DialError = classify_tor_async_error(outcome.fd, outcome.err_msg)
+                deps.pool.rollback_pick(reservation)
+                deps.pool.note_dial_failure(pick_meta.slot_id, pick_meta.entry_id, false)
+                deps.pool.flush_tor_rotations()
+                deps.pool.flush_closed_tunnels()
+                if should_retry_attempt(deps, pol, pick_meta, host, false, attempt, max_attempts) {
+                    return drive_attempts(
+                        deps,
+                        pol,
+                        host,
+                        port,
+                        mut poller,
+                        upstream_token,
+                        started_ns,
+                        attempt,
+                        max_attempts,
+                        mut avoid_entries,
+                        now_ns,
+                    )
+                }
+                observe_dial_failure(deps, pol, pick_meta, derr, started_ns, now_ns)
+                return .Failed { err: .Dial { err: derr } }
+            }
+            finish_dial_success(
+                deps,
+                pol,
+                mut poller,
+                outcome.fd,
+                false,
+                std.sys.Interest.empty(),
+                pick_meta,
+                reservation,
+                std.bytes.Bytes.new(),
+                started_ns,
+                attempt_started_ns,
+                0u64,
+                now_ns,
+            )
+        }
+    }
+}
+
+/// Handles per-attempt dial timeout expiration: cancels/closes current fd, attributes entry vs
+/// exit fault (`ConnectTimeout` proves proxy/entry alive), rolls back reservation, and retries or fails.
+pub fn UpstreamDial.on_timeout(
+    move d: UpstreamDial,
+    deps: ProxyDeps,
+    mut poller: std.sys.Poller,
+    now_ns: u64,
+) -> DialStep needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.os.Libc, egress.wgtunnel.WgNative, egress.tor.TorNative, egress.async_dial.AsyncNative } {
+    let UpstreamDial {
+        fd_raw,
+        registered,
+        upstream_token,
+        pol,
+        host,
+        port,
+        started_ns,
+        attempt,
+        max_attempts,
+        avoid_entries,
+        pick_meta,
+        reservation,
+        sub,
+        ..
+    } = move d
+
+    let (derr, proved_alive): (DialError, bool) = match sub {
+        .TcpConnect { .. } => {
+            raw_deregister_and_close(mut poller, fd_raw, registered)
+            (.Timeout { msg: "upstream dial timed out" }, false)
+        }
+        .SocksHandshake { machine, entry_rtt_ns } => {
+            raw_deregister_and_close(mut poller, fd_raw, registered)
+            let sde: egress.socksdial.SocksDialError = machine.timeout_error()
+            let (de, alive): (DialError, bool) = classify_socks_dial_error(sde)
+            if alive && (pick_meta.kind is .RelaySocks) && entry_rtt_ns > 0u64 {
+                deps.pool.record_entry_latency_for(
+                    pick_meta.entry_id,
+                    pick_meta.country,
+                    pick_meta.city,
+                    entry_rtt_ns,
+                )
+            }
+            (move de, alive)
+        }
+        .AsyncRelayConnect { job } => {
+            cancel_async_job(mut poller, fd_raw, registered, mut job)
+            (.Timeout { msg: "upstream dial timed out" }, false)
+        }
+        .AsyncWgConnect { job } => {
+            cancel_async_job(mut poller, fd_raw, registered, mut job)
+            (.Timeout { msg: "upstream dial timed out" }, false)
+        }
+        .AsyncTorConnect { job } => {
+            cancel_async_job(mut poller, fd_raw, registered, mut job)
+            (.Timeout { msg: "upstream dial timed out" }, false)
+        }
+    }
+
+    deps.pool.rollback_pick(reservation)
+    deps.pool.note_dial_failure(pick_meta.slot_id, pick_meta.entry_id, proved_alive)
+    deps.pool.flush_tor_rotations()
+    deps.pool.flush_closed_tunnels()
+    if should_retry_attempt(deps, pol, pick_meta, host, proved_alive, attempt, max_attempts) {
+        if is_entry_dial_error(pick_meta, proved_alive) {
+            let _ = avoid_entries.insert(pick_meta.entry_id.clone())
+        }
+        return drive_attempts(
+            deps,
+            pol,
+            host,
+            port,
+            mut poller,
+            upstream_token,
+            started_ns,
+            attempt,
+            max_attempts,
+            mut avoid_entries,
+            now_ns,
+        )
+    }
+    observe_dial_failure(deps, pol, pick_meta, derr, started_ns, now_ns)
+    .Failed { err: .Dial { err: derr } }
+}
+
+/// Cancels an in-flight `UpstreamDial` (e.g. client closed early or server shutdown) without
+/// penalizing the slot/entry or inflating timeout metrics.
+pub fn UpstreamDial.abort(
+    move d: UpstreamDial,
+    deps: ProxyDeps,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Poll, std.sys.Net, egress.async_dial.AsyncNative, egress.tor.TorNative } {
+    let UpstreamDial {
+        fd_raw,
+        registered,
+        reservation,
+        sub,
+        ..
+    } = move d
+    match sub {
+        .TcpConnect { .. } | .SocksHandshake { .. } => {
+            raw_deregister_and_close(mut poller, fd_raw, registered)
+        }
+        .AsyncRelayConnect { job } => {
+            cancel_async_job(mut poller, fd_raw, registered, mut job)
+        }
+        .AsyncWgConnect { job } => {
+            cancel_async_job(mut poller, fd_raw, registered, mut job)
+        }
+        .AsyncTorConnect { job } => {
+            cancel_async_job(mut poller, fd_raw, registered, mut job)
+        }
+    }
+    deps.pool.rollback_pick(reservation)
+    deps.pool.flush_tor_rotations()
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Fast-Path Full-Duplex Bidirectional TCP Relay
+// ---------------------------------------------------------------------------
+
+/// Bidirectional full-duplex relay state for one proxied TCP tunnel.
+///
+/// Memory footprint when idle (W8 512–2048 tunnels): `c2u_tx` and `u2c_tx` hold `Bytes.new()`
+/// (0 heap bytes!), and active transfers stream directly through the reactor's single reusable
+/// 64 KiB `scratch` buffer, allocating residual storage ONLY when the peer socket returns
+/// `WouldBlock` and releasing it immediately once drained.
+pub struct RelayState {
+    pub c2u_tx: std.bytes.Bytes,
+    pub c2u_off: u64,
+    pub u2c_tx: std.bytes.Bytes,
+    pub u2c_off: u64,
+    pub client_eof: bool,
+    pub upstream_eof: bool,
+    pub upstream_write_closed: bool,
+    pub client_write_closed: bool,
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+    pub last_activity_ns: u64,
+    pub last_timer_arm_ns: u64,
+}
+
+/// Initializes a `RelayState` with optional initial pipelined bytes in either direction.
+pub fn RelayState.init(
+    move c2u_initial: std.bytes.Bytes,
+    move u2c_initial: std.bytes.Bytes,
+    now_ns: u64,
+) -> RelayState {
+    let c2u: std.bytes.Bytes = if c2u_initial.is_empty() { std.bytes.Bytes.new() } else { move c2u_initial }
+    let u2c: std.bytes.Bytes = if u2c_initial.is_empty() { std.bytes.Bytes.new() } else { move u2c_initial }
+    RelayState {
+        c2u_tx: move c2u,
+        c2u_off: 0,
+        u2c_tx: move u2c,
+        u2c_off: 0,
+        client_eof: false,
+        upstream_eof: false,
+        upstream_write_closed: false,
+        client_write_closed: false,
+        bytes_sent: 0,
+        bytes_received: 0,
+        last_activity_ns: now_ns,
+        last_timer_arm_ns: 0,
+    }
+}
+
+/// Outcome of driving an edge-triggered (`EPOLLET`) connection/relay turn.
+@derive(Copy, Eq, Show)
+pub enum RelayStep {
+    /// Connection finished (both write halves closed or terminal error) — close and free slot.
+    Done,
+    /// Socket drained until `WouldBlock` — wait for the next kernel edge event.
+    Waiting,
+    /// Hit per-turn fair pump cap (`MAX_RELAY_PUMP_ROUNDS`) while still making progress —
+    /// re-drive on the next reactor tick so no edge is ever lost.
+    Reschedule,
+}
+
+/// Pumps one half-duplex direction (`src_fd_raw` -> `dst_fd_raw`) using reactor-owned `scratch`.
+/// Propagates clean TCP half-close via `raw_shutdown_write(dst_fd_raw)` once `src` hits EOF and `tx` drains.
+/// Returns `(progress, hit_round_cap)`: in `EPOLLET` mode, never stops early on `n < RELAY_CHUNK_SIZE`,
+/// draining strictly until `WouldBlock`, `EOF`, error, or `MAX_RELAY_PUMP_ROUNDS`.
+priv fn pump_one_direction_raw(
+    src_fd_raw: i32,
+    dst_fd_raw: i32,
+    mut tx: std.bytes.Bytes,
+    mut tx_off: u64,
+    mut src_eof: bool,
+    mut dst_write_closed: bool,
+    mut transferred: u64,
+    mut scratch: std.bytes.Bytes,
+) -> (bool, bool) needs { std.sys.Net, std.os.Libc } {
+    let progress: bool = false
+    let hit_cap: bool = false
+
+    // Phase 1: drain any pending backpressure buffer into dst_fd_raw.
+    if tx_off < tx.len() {
+        while tx_off < tx.len() {
+            let wres: Result<u64, std.sys.IoError> = raw_send_from_fast(dst_fd_raw, tx, tx_off)
+            match wres {
+                .Ok(0u64) => {
+                    tx = std.bytes.Bytes.new()
+                    tx_off = 0
+                    dst_write_closed = true
+                    src_eof = true
+                    return (true, false)
+                }
+                .Ok(w) => {
+                    tx_off += w
+                    transferred += w
+                    progress = true
+                }
+                .Err(e) if e.kind is .WouldBlock => return (progress, false),
+                .Err(_) => {
+                    tx = std.bytes.Bytes.new()
+                    tx_off = 0
+                    dst_write_closed = true
+                    src_eof = true
+                    return (true, false)
+                }
+            }
+        }
+        // Release residual buffer completely so idle connections hold 0 heap bytes.
+        tx = std.bytes.Bytes.new()
+        tx_off = 0
+    }
+
+    // Phase 2: fast-path zero-alloc read -> direct send via reactor-shared 64 KiB scratch.
+    if tx.is_empty() && !src_eof && !dst_write_closed {
+        let stopped: bool = false
+        for _ in 0..MAX_RELAY_PUMP_ROUNDS {
+            scratch.clear()
+            let rres: Result<u64, std.sys.IoError> = raw_recv_upto(src_fd_raw, mut scratch, RELAY_CHUNK_SIZE)
+            match rres {
+                .Ok(0u64) => {
+                    src_eof = true
+                    stopped = true
+                    break
+                }
+                .Ok(n) => {
+                    progress = true
+                    let sent: u64 = 0
+                    let blocked: bool = false
+                    while sent < n {
+                        let wres: Result<u64, std.sys.IoError> = raw_send_from_fast(dst_fd_raw, scratch, sent)
+                        match wres {
+                            .Ok(0u64) => {
+                                dst_write_closed = true
+                                src_eof = true
+                                return (true, false)
+                            }
+                            .Ok(w) => {
+                                sent += w
+                                transferred += w
+                            }
+                            .Err(e) if e.kind is .WouldBlock => {
+                                let rem: u64 = n - sent
+                                let pending: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rem)
+                                pending.push_bytes(scratch.view_of()[sent..n])
+                                tx = move pending
+                                tx_off = 0
+                                blocked = true
+                                break
+                            }
+                            .Err(_) => {
+                                dst_write_closed = true
+                                src_eof = true
+                                return (true, false)
+                            }
+                        }
+                    }
+                    if blocked {
+                        stopped = true
+                        break
+                    }
+                }
+                .Err(e) if e.kind is .WouldBlock => {
+                    stopped = true
+                    break
+                }
+                .Err(_) => {
+                    src_eof = true
+                    stopped = true
+                    break
+                }
+            }
+        }
+        if !stopped && tx.is_empty() && !src_eof && !dst_write_closed {
+            hit_cap = true
+        }
+    }
+
+    // Phase 3: clean half-close propagation once source hit EOF and pending writes drained.
+    if src_eof && tx.is_empty() && !dst_write_closed {
+        raw_shutdown_write_fast(dst_fd_raw)
+        dst_write_closed = true
+        progress = true
+    }
+
+    (progress, hit_cap)
+}
+
+/// Edge-triggered (`EPOLLET`) bidirectional relay driver: performs ZERO `epoll_ctl` syscalls!
+/// Callers MUST arm `raw_arm_edge_rw` on both `client_fd_raw` and `upstream_fd_raw` once BEFORE
+/// the first call, and re-drive on the next reactor tick whenever `RelayStep.Reschedule` is returned.
+pub fn RelayState.drive_edge_raw(
+    mut r: RelayState,
+    client_fd_raw: i32,
+    upstream_fd_raw: i32,
+    mut scratch: std.bytes.Bytes,
+    now_ns: u64,
+) -> RelayStep needs { std.sys.Net, std.os.Libc } {
+    let (p1, cap1): (bool, bool) = pump_one_direction_raw(
+        client_fd_raw,
+        upstream_fd_raw,
+        mut r.c2u_tx,
+        mut r.c2u_off,
+        mut r.client_eof,
+        mut r.upstream_write_closed,
+        mut r.bytes_sent,
+        mut scratch,
+    )
+    let (p2, cap2): (bool, bool) = pump_one_direction_raw(
+        upstream_fd_raw,
+        client_fd_raw,
+        mut r.u2c_tx,
+        mut r.u2c_off,
+        mut r.upstream_eof,
+        mut r.client_write_closed,
+        mut r.bytes_received,
+        mut scratch,
+    )
+    if p1 || p2 {
+        r.last_activity_ns = now_ns
+    }
+
+    if r.client_write_closed && r.upstream_write_closed {
+        return .Done
+    }
+    if cap1 || cap2 {
+        return .Reschedule
+    }
+    .Waiting
+}
+
+/// Drives both directions of `r` (non-blocking, level-triggered), updates epoll interests ONLY when changed,
+/// and returns `true` when the relay has completely finished (both write halves closed).
+pub fn RelayState.drive(
+    mut r: RelayState,
+    client_fd: std.os.Fd,
+    upstream_fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    client_token: std.sys.Token,
+    upstream_token: std.sys.Token,
+    mut client_registered: bool,
+    mut client_interest: std.sys.Interest,
+    mut upstream_registered: bool,
+    mut upstream_interest: std.sys.Interest,
+    mut scratch: std.bytes.Bytes,
+    now_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let craw: i32 = client_fd.borrow().raw_fd()
+    let uraw: i32 = upstream_fd.borrow().raw_fd()
+    let (p1, _): (bool, bool) = pump_one_direction_raw(
+        craw,
+        uraw,
+        mut r.c2u_tx,
+        mut r.c2u_off,
+        mut r.client_eof,
+        mut r.upstream_write_closed,
+        mut r.bytes_sent,
+        mut scratch,
+    )
+    let (p2, _): (bool, bool) = pump_one_direction_raw(
+        uraw,
+        craw,
+        mut r.u2c_tx,
+        mut r.u2c_off,
+        mut r.upstream_eof,
+        mut r.client_write_closed,
+        mut r.bytes_received,
+        mut scratch,
+    )
+    if p1 || p2 {
+        r.last_activity_ns = now_ns
+    }
+
+    if r.client_write_closed && r.upstream_write_closed {
+        return true
+    }
+
+    let c_want_r: bool = !r.client_eof && r.c2u_tx.is_empty() && !r.upstream_write_closed
+    let c_want_w: bool = r.u2c_off < r.u2c_tx.len() && !r.client_write_closed
+    let u_want_r: bool = !r.upstream_eof && r.u2c_tx.is_empty() && !r.client_write_closed
+    let u_want_w: bool = r.c2u_off < r.c2u_tx.len() && !r.upstream_write_closed
+
+    sync_fd_interest(mut poller, client_fd, client_token, mut client_registered, mut client_interest, c_want_r, c_want_w)
+    sync_fd_interest(mut poller, upstream_fd, upstream_token, mut upstream_registered, mut upstream_interest, u_want_r, u_want_w)
+    false
+}
+
+/// Drives both directions of `r` on raw socket descriptors (zero-move slab path),
+/// updates epoll interests ONLY when changed, and returns `true` when finished.
+pub fn RelayState.drive_raw(
+    mut r: RelayState,
+    client_fd_raw: i32,
+    upstream_fd_raw: i32,
+    mut poller: std.sys.Poller,
+    client_token: std.sys.Token,
+    upstream_token: std.sys.Token,
+    mut client_registered: bool,
+    mut client_interest: std.sys.Interest,
+    mut upstream_registered: bool,
+    mut upstream_interest: std.sys.Interest,
+    mut scratch: std.bytes.Bytes,
+    now_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let cfd: std.os.Fd = std.os.from_raw(client_fd_raw)
+    let ufd: std.os.Fd = std.os.from_raw(upstream_fd_raw)
+    let done: bool = r.drive(
+        cfd,
+        ufd,
+        mut poller,
+        client_token,
+        upstream_token,
+        mut client_registered,
+        mut client_interest,
+        mut upstream_registered,
+        mut upstream_interest,
+        mut scratch,
+        now_ns,
+    )
+    let _ = std.os.into_raw(move cfd)
+    let _ = std.os.into_raw(move ufd)
+    done
+}
+
+/// Arms or throttled-refreshes the idle timeout deadline in `timers` for connection `slot`.
+pub fn RelayState.sync_idle_timer(
+    mut r: RelayState,
+    mut timers: std.sys.TimerHeap,
+    slot: u64,
+    idle_timeout_ns: u64,
+    now_ns: u64,
+) {
+    if idle_timeout_ns == 0u64 { return }
+    let gran: u64 = if idle_timeout_ns < IDLE_TIMER_REARM_GRANULARITY_NS * 2u64 {
+        idle_timeout_ns / 4u64
+    } else {
+        IDLE_TIMER_REARM_GRANULARITY_NS
+    }
+    if r.last_timer_arm_ns == 0u64 || now_ns.saturating_sub(r.last_timer_arm_ns) >= gran {
+        timers.set(slot, .Some(r.last_activity_ns.saturating_add(idle_timeout_ns)))
+        r.last_timer_arm_ns = now_ns
+    }
+}
+
+/// Reports whether `r` has been idle for at least `idle_timeout_ns`; if not yet expired
+/// (because activity occurred after the timer was armed), re-arms the timer to the true deadline.
+pub fn RelayState.check_idle_expired(
+    mut r: RelayState,
+    mut timers: std.sys.TimerHeap,
+    slot: u64,
+    idle_timeout_ns: u64,
+    now_ns: u64,
+) -> bool {
+    if idle_timeout_ns == 0u64 { return false }
+    let true_due: u64 = r.last_activity_ns.saturating_add(idle_timeout_ns)
+    if now_ns >= true_due {
+        return true
+    }
+    timers.set(slot, .Some(true_due))
+    r.last_timer_arm_ns = now_ns
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "UpstreamError maps to exact Rust SOCKS5 reply codes and HTTP statuses" {
+    let g: UpstreamError = .Guard { err: egress.netguard.GuardError { msg: "denied" } }
+    assert g.socks5_reply_code() == 0x02u8
+    assert g.http_status() == (403u16, "destination blocked by netguard")
+
+    assert UpstreamError.Pool { err: .NoCandidate }.socks5_reply_code() == 0x02u8
+    assert UpstreamError.Pool { err: .NoCandidate }.http_status().0 == 409u16
+    assert UpstreamError.Pool { err: .BatchFull }.http_status().0 == 409u16
+    assert UpstreamError.Pool { err: .Busy }.socks5_reply_code() == 0x01u8
+    assert UpstreamError.Pool { err: .Busy }.http_status().0 == 503u16
+    assert UpstreamError.Pool { err: .Exhausted }.http_status().0 == 502u16
+    assert UpstreamError.Pool { err: .Policy { msg: "bad" } }.socks5_reply_code() == 0x02u8
+    assert UpstreamError.Pool { err: .Policy { msg: "bad" } }.http_status().0 == 400u16
+
+    assert UpstreamError.Dial { err: .PermissionDenied { msg: "p" } }.socks5_reply_code() == 0x02u8
+    assert UpstreamError.Dial { err: .PermissionDenied { msg: "p" } }.http_status().0 == 502u16
+    assert UpstreamError.Dial { err: .Refused { msg: "r" } }.socks5_reply_code() == 0x05u8
+    assert UpstreamError.Dial { err: .DestinationRefused { msg: "r" } }.socks5_reply_code() == 0x05u8
+    assert UpstreamError.Dial { err: .Timeout { msg: "t" } }.socks5_reply_code() == 0x06u8
+    assert UpstreamError.Dial { err: .Timeout { msg: "t" } }.http_status().0 == 504u16
+    assert UpstreamError.Dial { err: .HostUnreachable { msg: "h" } }.socks5_reply_code() == 0x04u8
+    assert UpstreamError.Dial { err: .NetworkUnreachable { msg: "n" } }.socks5_reply_code() == 0x03u8
+    assert UpstreamError.Dial { err: .Other { msg: "o" } }.socks5_reply_code() == 0x01u8
+    assert UpstreamError.Dial { err: .Other { msg: "o" } }.http_status().0 == 502u16
+
+    // Commit fae78b5 & 17bafda: classify_socks_dial_error preserves destination error kinds & proved_proxy_alive.
+    let (e_to, a_to): (DialError, bool) = classify_socks_dial_error(.Timeout)
+    assert e_to is .Timeout { .. } && !a_to
+    let (e_ct, a_ct): (DialError, bool) = classify_socks_dial_error(.ConnectTimeout)
+    assert e_ct is .Timeout { .. } && a_ct
+    assert UpstreamError.Dial { err: e_ct.clone() }.http_status().0 == 504u16
+    assert UpstreamError.Dial { err: e_ct }.socks5_reply_code() == 0x06u8
+    let (e_pr, a_pr): (DialError, bool) = classify_socks_dial_error(.ProxyReply { code: 0x01u8, msg: "general failure" })
+    assert e_pr is .Other { .. } && a_pr
+    let (e_02, a_02): (DialError, bool) = classify_socks_dial_error(.DestinationRefused { code: 0x02u8, msg: "not allowed" })
+    assert e_02 is .PermissionDenied { .. } && a_02
+    assert UpstreamError.Dial { err: e_02.clone() }.socks5_reply_code() == 0x02u8
+    assert UpstreamError.Dial { err: e_02 }.http_status().0 == 502u16
+    let (e_03, a_03): (DialError, bool) = classify_socks_dial_error(.DestinationRefused { code: 0x03u8, msg: "net" })
+    assert e_03 is .NetworkUnreachable { .. } && a_03
+    let (e_04, a_04): (DialError, bool) = classify_socks_dial_error(.DestinationRefused { code: 0x04u8, msg: "host" })
+    assert e_04 is .HostUnreachable { .. } && a_04
+    let (e_05, a_05): (DialError, bool) = classify_socks_dial_error(.DestinationRefused { code: 0x05u8, msg: "refused" })
+    assert e_05 is .Refused { .. } && a_05
+    let (e_06, a_06): (DialError, bool) = classify_socks_dial_error(.DestinationRefused { code: 0x06u8, msg: "ttl" })
+    assert e_06 is .Timeout { .. } && a_06
+    assert UpstreamError.Dial { err: e_06 }.http_status().0 == 504u16
+    let (e_px, a_px): (DialError, bool) = classify_socks_dial_error(.Proxy { msg: "broken" })
+    assert e_px is .Other { .. } && !a_px
+}
+
+test "ProxyDeps auth, ACL, and policy enforcement match Rust" {
+    provide { egress.native.CoreNative } {
+        let specs: Vec<egress.pool.SlotSpec> = []
+        let entries: Vec<egress.pool.EntrySpec> = []
+        let guard: egress.netguard.Guard = egress.netguard.Guard.default_guard()
+        let allow: egress.netguard.IpAllowlist = egress.netguard.IpAllowlist.new(["127.0.0.1/32", "::1/128"])?
+        let pool: egress.pool.Pool = egress.pool.Pool.new_with_specs(specs, entries, egress.pool.PoolOptions.default())
+        let test_pw: str = "unit-fixture-01"
+        let deps: ProxyDeps = ProxyDeps.new(
+            move pool,
+            move guard,
+            move allow,
+            ProxyConfig {
+                password: test_pw.clone(),
+                require_auth: true,
+                require_policy: true,
+            },
+        )
+        defer ProxyDeps.release(move deps)
+
+        assert deps.must_auth()
+        assert deps.password_ok(test_pw)
+        assert !deps.password_ok("wrong")
+        assert deps.check_client_ip(.V4(std.sys.Ipv4Addr.LOCALHOST))
+        assert !deps.check_client_ip(.V4(std.sys.Ipv4Addr.from_octets([10u8, 0u8, 0u8, 1u8])))
+
+        assert (try deps.parse_policy("")) is .Err(.Required)
+        assert (try deps.parse_policy("sess=job1")) is .Ok(_)
+        let ok_pol: egress.policy.Policy = deps.parse_policy("cc=de;sess=job1")?
+        assert requested_country(ok_pol) == "de"
+        let any_pol: egress.policy.Policy = deps.parse_policy("sess=job2")?
+        assert requested_country(any_pol) == "any"
+
+        // must_auth must exclude require_policy (matches Rust src/proxy/socks5.rs:132).
+        let pool2: egress.pool.Pool = egress.pool.Pool.new_with_specs([], [], egress.pool.PoolOptions.default())
+        let deps_pol_only: ProxyDeps = ProxyDeps.new(
+            move pool2,
+            egress.netguard.Guard.default_guard(),
+            egress.netguard.IpAllowlist.new([])?,
+            ProxyConfig {
+                password: "",
+                require_auth: false,
+                require_policy: true,
+            },
+        )
+        defer ProxyDeps.release(move deps_pol_only)
+        assert !deps_pol_only.must_auth()
+        assert deps_pol_only.require_policy()
+    }
+}
+
+test "UpstreamDial.start records upstream_failure metrics on netguard rejection" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc, egress.native.CoreNative, egress.wgtunnel.WgNative, egress.tor.TorNative, egress.async_dial.AsyncNative } {
+            let pool: egress.pool.Pool = egress.pool.Pool.new_with_specs([], [], egress.pool.PoolOptions.default())
+            let deps: ProxyDeps = ProxyDeps.new(
+                move pool,
+                egress.netguard.Guard.default_guard(),
+                egress.netguard.IpAllowlist.new([])?,
+                ProxyConfig {},
+            )
+            defer ProxyDeps.release(move deps)
+
+            let poller: std.sys.Poller = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poller) }
+
+            let pol: egress.policy.Policy = egress.policy.Policy.parse("cc=de")?
+            let now_ns: u64 = std.sys.Clock.now()
+            let step1: DialStep = UpstreamDial.start(deps, pol, "127.0.0.1", 80u16, mut poller, token_upstream(0u64), now_ns)
+            assert step1 is .Failed { err: .Guard { .. } }
+            let step2: DialStep = UpstreamDial.start(deps, pol, "example.com", 0u16, mut poller, token_upstream(1u64), now_ns)
+            assert step2 is .Failed { err: .Guard { .. } }
+
+            let text: str = deps.pool.render_metrics()
+            assert text.contains("global_egress_request_results_total{result=\"upstream_failure\",country=\"none\",entry=\"none\"} 2\n")
+            assert text.contains("global_egress_requested_country_total{country=\"de\"} 2\n")
+            assert text.contains("global_egress_request_duration_seconds_count{result=\"upstream_failure\",entry=\"none\"} 2\n")
+        }
+    }
+}
+
+test "ShutdownHandle wakes registered Poller Waker immediately" {
+    provide { std.sys.Host } {
+        let poller: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+
+        let w: std.sys.Waker = poller.waker(SHUTDOWN_WAKE_TOKEN)?
+        let (handle, token): (ShutdownHandle, ShutdownToken) = shutdown_pair()
+        defer ShutdownToken.release(move token)
+
+        token.register_waker(move w)
+        assert !token.is_shutdown()
+
+        ShutdownHandle.trigger(move handle)
+        assert token.is_shutdown()
+
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4)
+        let n: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(500_000_000u64))?
+        assert n >= 1u64
+        assert events[0].token == SHUTDOWN_WAKE_TOKEN
+    }
+}
+
+priv fn run_echo_and_halfclose_server(lraw: i32) -> bool needs { std.sys.Net } {
+    let lfd: std.os.Fd = std.os.from_raw(lraw)
+    let acc: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(lfd)
+    let _ = std.os.into_raw(move lfd)
+    let .Ok(cfd) = acc else { return false }
+    defer std.sys.Net.close_quiet(move cfd)
+
+    let all: std.bytes.Bytes = std.bytes.Bytes.with_capacity(262_144)
+    loop {
+        let n: u64 = std.sys.Net.recv_upto(cfd, mut all, 32_768) ?? 0u64
+        if n == 0u64 { break }
+    }
+    if (try std.sys.Net.send(cfd, all.view_of())).is_err() { return false }
+    let _ = try std.sys.Net.shutdown_write(cfd)
+    true
+}
+
+priv fn run_relay_client_halfclose(proxy_addr: std.sys.SocketAddr, payload_len: u64) -> u64 needs { std.sys.Net } {
+    let cfd_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(proxy_addr, .None)
+    let .Ok(cfd) = cfd_res else { return 0u64 }
+    defer std.sys.Net.close_quiet(move cfd)
+
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload_len)
+    for i in 0..payload_len {
+        payload.push_byte(((i * 31u64 + 7u64) & 0xffu64).to_u8())
+    }
+    if (try std.sys.Net.send(cfd, payload.view_of())).is_err() { return 0u64 }
+    let _ = try std.sys.Net.shutdown_write(cfd)
+
+    let echoed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload_len)
+    loop {
+        let n: u64 = std.sys.Net.recv_upto(cfd, mut echoed, 32_768) ?? 0u64
+        if n == 0u64 { break }
+    }
+    if echoed.view_of() != payload.view_of() { return 0u64 }
+    echoed.len()
+}
+
+priv fn drive_loopback_relay(
+    front_listener: std.os.Fd,
+    up_addr: std.sys.SocketAddr,
+) -> (u64, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let cfd: std.os.Fd = std.sys.Net.accept_nonblocking(front_listener)?
+    defer std.sys.Net.close_quiet(move cfd)
+    let ufd: std.os.Fd = std.sys.Net.connect(up_addr, .None)?
+    defer std.sys.Net.close_quiet(move ufd)
+    std.sys.Net.set_nonblocking(ufd, true)?
+
+    let poller: std.sys.Poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+
+    let c_reg: bool = false
+    let c_int: std.sys.Interest = std.sys.Interest.empty()
+    let u_reg: bool = false
+    let u_int: std.sys.Interest = std.sys.Interest.empty()
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RELAY_CHUNK_SIZE)
+    let relay: RelayState = RelayState.init(std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.sys.Clock.now())
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8)
+
+    let done: bool = relay.drive(
+        cfd,
+        ufd,
+        mut poller,
+        token_client(0u64),
+        token_upstream(0u64),
+        mut c_reg,
+        mut c_int,
+        mut u_reg,
+        mut u_int,
+        mut scratch,
+        std.sys.Clock.now(),
+    )
+    while !done {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(2_000_000_000u64))?
+        done = relay.drive(
+            cfd,
+            ufd,
+            mut poller,
+            token_client(0u64),
+            token_upstream(0u64),
+            mut c_reg,
+            mut c_int,
+            mut u_reg,
+            mut u_int,
+            mut scratch,
+            std.sys.Clock.now(),
+        )
+    }
+    (relay.bytes_sent, relay.bytes_received)
+}
+
+priv fn drive_loopback_relay_edge(
+    front_listener: std.os.Fd,
+    up_addr: std.sys.SocketAddr,
+) -> (u64, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let cfd_raw: i32 = raw_accept_nonblocking(front_listener)
+    assert cfd_raw >= 0
+    defer raw_close(cfd_raw)
+    let ufd: std.os.Fd = std.sys.Net.connect(up_addr, .None)?
+    let _ = try std.sys.Net.set_nonblocking(ufd, true)
+    let ufd_raw: i32 = std.os.into_raw(move ufd)
+    defer raw_close(ufd_raw)
+
+    let poller: std.sys.Poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+
+    let c_reg: bool = false
+    let c_int: std.sys.Interest = std.sys.Interest.empty()
+    let u_reg: bool = false
+    let u_int: std.sys.Interest = std.sys.Interest.empty()
+    assert raw_arm_edge_rw(mut poller, cfd_raw, token_client(0u64), mut c_reg, mut c_int)
+    assert raw_arm_edge_rw(mut poller, ufd_raw, token_upstream(0u64), mut u_reg, mut u_int)
+
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RELAY_CHUNK_SIZE)
+    let relay: RelayState = RelayState.init(std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.sys.Clock.now())
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8)
+
+    loop {
+        let step: RelayStep = relay.drive_edge_raw(cfd_raw, ufd_raw, mut scratch, std.sys.Clock.now())
+        match step {
+            .Done => break,
+            .Reschedule => continue,
+            .Waiting => {
+                let _ = std.sys.Poll.wait(mut poller, mut events, .Some(2_000_000_000u64))?
+            }
+        }
+    }
+    let _ = try std.sys.Poll.deregister(mut poller, cfd_raw)
+    let _ = try std.sys.Poll.deregister(mut poller, ufd_raw)
+    (relay.bytes_sent, relay.bytes_received)
+}
+
+test "RelayState transfers 128 KiB and propagates clean TCP half-close on loopback (level & EPOLLET)" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            provide { std.tasks.PoolTasks } {
+                let lo: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16)
+                let up_listener: std.os.Fd = std.sys.Net.listen(lo, std.sys.ListenOptions { backlog: 16 })?
+                defer std.sys.Net.close_quiet(move up_listener)
+                let up_port: u16 = std.sys.Net.local_port(up_listener)?
+                let up_addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, up_port)
+
+                let front_listener: std.os.Fd = std.sys.Net.listen(lo, std.sys.ListenOptions { backlog: 16 })?
+                defer std.sys.Net.close_quiet(move front_listener)
+                let front_port: u16 = std.sys.Net.local_port(front_listener)?
+                let front_addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, front_port)
+
+                let up_raw: i32 = up_listener.borrow().raw_fd()
+                let total_bytes: u64 = 131_072u64
+
+                let (srv_ok, cli_bytes, relay_res): (bool, u64, Result<(u64, u64), std.sys.IoError>) = scope {
+                    let srv = fork { run_echo_and_halfclose_server(up_raw) }
+                    let cli = fork { run_relay_client_halfclose(front_addr, total_bytes) }
+
+                    let res: Result<(u64, u64), std.sys.IoError> = try drive_loopback_relay(front_listener, up_addr)
+                    let ok: bool = std.tasks.Task.join_ok(move srv)
+                    let cb: u64 = std.tasks.Task.join_ok(move cli)
+                    (ok, cb, res)
+                }
+
+                let (relay_sent, relay_recv): (u64, u64) = relay_res?
+                assert srv_ok
+                assert cli_bytes == total_bytes
+                assert relay_sent == total_bytes
+                assert relay_recv == total_bytes
+
+                // Also verify edge-triggered (EPOLLET) drive_edge_raw path with 256 KiB payload.
+                let edge_bytes: u64 = 262_144u64
+                let (srv2_ok, cli2_bytes, edge_res): (bool, u64, Result<(u64, u64), std.sys.IoError>) = scope {
+                    let srv = fork { run_echo_and_halfclose_server(up_raw) }
+                    let cli = fork { run_relay_client_halfclose(front_addr, edge_bytes) }
+
+                    let res: Result<(u64, u64), std.sys.IoError> = try drive_loopback_relay_edge(front_listener, up_addr)
+                    let ok: bool = std.tasks.Task.join_ok(move srv)
+                    let cb: u64 = std.tasks.Task.join_ok(move cli)
+                    (ok, cb, res)
+                }
+                let (edge_sent, edge_recv): (u64, u64) = edge_res?
+                assert srv2_ok
+                assert cli2_bytes == edge_bytes
+                assert edge_sent == edge_bytes
+                assert edge_recv == edge_bytes
+            }
+        }
+    }
+}

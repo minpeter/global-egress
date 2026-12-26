@@ -1,0 +1,233 @@
+/// Coarse geographic prior for entry-to-exit routing before real latency samples exist.
+/// Exact port of Rust `src/georoute.rs` (`egress.georoute`).
+///
+/// Exports:
+/// - `Region` enum (`Unknown`, `Africa`, `EastAsia`, `Europe`, `MiddleEast`,
+///   `NorthAmerica`, `Oceania`, `SouthAmerica`, `SouthAsia`) with `.as_str()` and `std.Show`
+/// - `UNKNOWN_COST: u32 = 4`
+/// - `region_of(country: str) -> Region` (60 country codes across 8 regions + `Unknown`)
+/// - `cost_regions(a: Region, b: Region) -> u32`
+/// - `cost(entry_country: str, exit_country: str) -> u32`
+namespace egress.georoute
+
+/// Coarse geographic bucket.
+@derive(Copy, Eq, Ord, Hash)
+pub enum Region {
+    Unknown,
+    Africa,
+    EastAsia,
+    Europe,
+    MiddleEast,
+    NorthAmerica,
+    Oceania,
+    SouthAmerica,
+    SouthAsia,
+}
+
+/// Hop prior returned whenever either endpoint maps to `Region.Unknown`.
+pub const UNKNOWN_COST: u32 = 4
+
+/// Returns the canonical string slug matching the control API.
+pub fn Region.as_str(r: Region) -> str {
+    match r {
+        .Unknown => "",
+        .EastAsia => "east-asia",
+        .SouthAsia => "south-asia",
+        .Oceania => "oceania",
+        .Europe => "europe",
+        .MiddleEast => "middle-east",
+        .Africa => "africa",
+        .NorthAmerica => "north-america",
+        .SouthAmerica => "south-america",
+    }
+}
+
+impl std.Show for Region {
+    fn show(x: Self, mut s: str) {
+        s.push(x.as_str())
+    }
+}
+
+@inline
+priv fn region_idx(r: Region) -> u64 {
+    match r {
+        .Unknown => 0,
+        .Africa => 1,
+        .EastAsia => 2,
+        .Europe => 3,
+        .MiddleEast => 4,
+        .NorthAmerica => 5,
+        .Oceania => 6,
+        .SouthAmerica => 7,
+        .SouthAsia => 8,
+    }
+}
+
+/// Symmetric 9x9 hop-cost matrix indexed by `region_idx(a) * 9 + region_idx(b)`.
+/// Row/col order: Unknown(0), Africa(1), EastAsia(2), Europe(3), MiddleEast(4),
+/// NorthAmerica(5), Oceania(6), SouthAmerica(7), SouthAsia(8).
+priv const COST_MATRIX: [u32; 81] = [
+    // Unk Af  EA  EU  ME  NA  OC  SA  SAs
+    4,  4,  4,  4,  4,  4,  4,  4,  4, // Unknown
+    4,  0,  6,  2,  2,  5,  7,  5,  5, // Africa
+    4,  6,  0,  5,  4,  3,  2,  6,  1, // EastAsia
+    4,  2,  5,  0,  1,  3,  6,  5,  4, // Europe
+    4,  2,  4,  1,  0,  4,  6,  6,  3, // MiddleEast
+    4,  5,  3,  3,  4,  0,  4,  2,  4, // NorthAmerica
+    4,  7,  2,  6,  6,  4,  0,  6,  2, // Oceania
+    4,  5,  6,  5,  6,  2,  6,  0,  7, // SouthAmerica
+    4,  5,  1,  4,  3,  4,  2,  7,  0, // SouthAsia
+]
+
+@inline
+priv fn region_from_code2(c0: u8, c1: u8) -> Region {
+    let key: u16 = (std.text.ascii_lower(c0).to_u16() << 8u16) | std.text.ascii_lower(c1).to_u16()
+    match key {
+        // EastAsia: jp, hk, tw, kr
+        0x6a70u16 | 0x686bu16 | 0x7477u16 | 0x6b72u16 => .EastAsia,
+        // SouthAsia: sg, my, th, id, ph, vn, in
+        0x7367u16 | 0x6d79u16 | 0x7468u16 | 0x6964u16 | 0x7068u16 | 0x766eu16 | 0x696eu16 => .SouthAsia,
+        // Oceania: au, nz
+        0x6175u16 | 0x6e7au16 => .Oceania,
+        // Europe: al, at, be, bg, ch, cy, cz, de, dk, ee, es, fi,
+        //         fr, gb, gr, hr, hu, ie, it, lt, lu, lv, md, nl,
+        //         no, pl, pt, ro, rs, se, si, sk, ua
+        0x616cu16 | 0x6174u16 | 0x6265u16 | 0x6267u16 | 0x6368u16 | 0x6379u16
+        | 0x637au16 | 0x6465u16 | 0x646bu16 | 0x6565u16 | 0x6573u16 | 0x6669u16
+        | 0x6672u16 | 0x6762u16 | 0x6772u16 | 0x6872u16 | 0x6875u16 | 0x6965u16
+        | 0x6974u16 | 0x6c74u16 | 0x6c75u16 | 0x6c76u16 | 0x6d64u16 | 0x6e6cu16
+        | 0x6e6fu16 | 0x706cu16 | 0x7074u16 | 0x726fu16 | 0x7273u16 | 0x7365u16
+        | 0x7369u16 | 0x736bu16 | 0x7561u16 => .Europe,
+        // MiddleEast: il, tr, ae
+        0x696cu16 | 0x7472u16 | 0x6165u16 => .MiddleEast,
+        // Africa: za, ng, ke
+        0x7a61u16 | 0x6e67u16 | 0x6b65u16 => .Africa,
+        // NorthAmerica: us, ca, mx
+        0x7573u16 | 0x6361u16 | 0x6d78u16 => .NorthAmerica,
+        // SouthAmerica: ar, br, cl, co, pe
+        0x6172u16 | 0x6272u16 | 0x636cu16 | 0x636fu16 | 0x7065u16 => .SouthAmerica,
+        _ => .Unknown,
+    }
+}
+
+/// Maps a two-letter country code to its coarse `Region` (zero-allocation).
+pub fn region_of(country: str) -> Region {
+    let trimmed: view str = country.trim_view()
+    if trimmed.len() != 2 {
+        return .Unknown
+    }
+    let bs: [u8] = trimmed
+    region_from_code2(bs[0], bs[1])
+}
+
+/// Returns the unitless hop prior between two `Region` values. Lower is better.
+@inline
+pub fn cost_regions(a: Region, b: Region) -> u32 {
+    COST_MATRIX[region_idx(a) * 9 + region_idx(b)]
+}
+
+/// Returns a unitless hop prior from `entry_country` to `exit_country`. Lower is better.
+@inline
+pub fn cost(entry_country: str, exit_country: str) -> u32 {
+    cost_regions(region_of(entry_country), region_of(exit_country))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "orders regional priors sanely" {
+    assert cost("jp", "kr") == 0
+    assert cost("jp", "sg") < cost("jp", "de")
+    assert cost("nl", "de") < cost("nl", "jp")
+    assert cost("xx", "jp") == UNKNOWN_COST
+    assert cost("br", "jp") == 6
+    assert cost("jp", "br") == 6
+    assert region_of("  JP ") == .EastAsia
+    assert Region.EastAsia.as_str() == "east-asia"
+    assert Region.Unknown.as_str() == ""
+}
+
+test "cost is symmetric for every region pair and matches Rust matrix" {
+    let reps: [(Region, str); 9] = [
+        (.Unknown, "xx"),
+        (.Africa, "za"),
+        (.EastAsia, "jp"),
+        (.Europe, "de"),
+        (.MiddleEast, "ae"),
+        (.NorthAmerica, "us"),
+        (.Oceania, "au"),
+        (.SouthAmerica, "br"),
+        (.SouthAsia, "sg"),
+    ]
+    for i in 0..9 {
+        let (r, cc) = reps[i]
+        assert region_of(cc) == r
+    }
+    for i in 0..9 {
+        let (ra, ca) = reps[i]
+        for j in 0..9 {
+            let (rb, cb) = reps[j]
+            assert cost(ca, cb) == cost(cb, ca)
+            if ra == .Unknown || rb == .Unknown {
+                assert cost(ca, cb) == UNKNOWN_COST
+            } else if ra == rb {
+                assert cost(ca, cb) == 0
+            } else {
+                assert cost(ca, cb) > 0
+            }
+        }
+    }
+    // Spot-check all distinct cross-region pairs from src/georoute.rs.
+    assert cost("jp", "sg") == 1
+    assert cost("jp", "au") == 2
+    assert cost("jp", "us") == 3
+    assert cost("jp", "ae") == 4
+    assert cost("jp", "de") == 5
+    assert cost("jp", "br") == 6
+    assert cost("jp", "za") == 6
+    assert cost("sg", "au") == 2
+    assert cost("sg", "ae") == 3
+    assert cost("sg", "de") == 4
+    assert cost("sg", "us") == 4
+    assert cost("sg", "za") == 5
+    assert cost("sg", "br") == 7
+    assert cost("au", "us") == 4
+    assert cost("au", "de") == 6
+    assert cost("au", "ae") == 6
+    assert cost("au", "br") == 6
+    assert cost("au", "za") == 7
+    assert cost("de", "ae") == 1
+    assert cost("de", "za") == 2
+    assert cost("de", "us") == 3
+    assert cost("de", "br") == 5
+    assert cost("ae", "za") == 2
+    assert cost("ae", "us") == 4
+    assert cost("ae", "br") == 6
+    assert cost("za", "us") == 5
+    assert cost("za", "br") == 5
+    assert cost("us", "br") == 2
+}
+
+test "all 60 country codes map to their expected regions" {
+    let ea: [str; 4] = ["jp", "hk", "tw", "kr"]
+    for c in ea { assert region_of(c) == .EastAsia }
+    let sa: [str; 7] = ["sg", "my", "th", "id", "ph", "vn", "in"]
+    for c in sa { assert region_of(c) == .SouthAsia }
+    let oc: [str; 2] = ["au", "nz"]
+    for c in oc { assert region_of(c) == .Oceania }
+    let eu: [str; 33] = [
+        "al", "at", "be", "bg", "ch", "cy", "cz", "de", "dk", "ee", "es", "fi",
+        "fr", "gb", "gr", "hr", "hu", "ie", "it", "lt", "lu", "lv", "md", "nl",
+        "no", "pl", "pt", "ro", "rs", "se", "si", "sk", "ua",
+    ]
+    for c in eu { assert region_of(c) == .Europe }
+    let me: [str; 3] = ["il", "tr", "ae"]
+    for c in me { assert region_of(c) == .MiddleEast }
+    let af: [str; 3] = ["za", "ng", "ke"]
+    for c in af { assert region_of(c) == .Africa }
+    let na: [str; 3] = ["us", "ca", "mx"]
+    for c in na { assert region_of(c) == .NorthAmerica }
+    let sam: [str; 5] = ["ar", "br", "cl", "co", "pe"]
+    for c in sam { assert region_of(c) == .SouthAmerica }
+}

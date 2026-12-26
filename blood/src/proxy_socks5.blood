@@ -1,0 +1,2008 @@
+/// RFC 1928 / RFC 1929 SOCKS5 proxy server with multi-reactor `SO_REUSEPORT` +
+/// `std.sys.Poll` (`epoll`) event loops and zero-buffer idle tunnel relays.
+///
+/// Exact semantic port of Rust `src/proxy/socks5.rs` (`egress.proxy_socks5`).
+namespace egress.proxy_socks5
+
+// ---------------------------------------------------------------------------
+// Protocol Constants
+// ---------------------------------------------------------------------------
+
+pub const VER_SOCKS5: u8 = 0x05u8
+pub const VER_USERPASS: u8 = 0x01u8
+
+pub const METHOD_NO_AUTH: u8 = 0x00u8
+pub const METHOD_USERPASS: u8 = 0x02u8
+pub const METHOD_NO_ACCEPTABLE: u8 = 0xffu8
+
+pub const CMD_CONNECT: u8 = 0x01u8
+
+pub const ATYP_IPV4: u8 = 0x01u8
+pub const ATYP_DOMAIN: u8 = 0x03u8
+pub const ATYP_IPV6: u8 = 0x04u8
+
+pub const REP_SUCCEEDED: u8 = 0x00u8
+pub const REP_GENERAL_FAILURE: u8 = 0x01u8
+pub const REP_NOT_ALLOWED: u8 = 0x02u8
+pub const REP_NET_UNREACHABLE: u8 = 0x03u8
+pub const REP_HOST_UNREACHABLE: u8 = 0x04u8
+pub const REP_CONN_REFUSED: u8 = 0x05u8
+pub const REP_TTL_EXPIRED: u8 = 0x06u8
+pub const REP_CMD_NOT_SUPPORTED: u8 = 0x07u8
+pub const REP_ADDR_NOT_SUPPORTED: u8 = 0x08u8
+
+/// Per-stage SOCKS5 handshake timeout (15 seconds, matches Rust `src/proxy/socks5.rs`).
+pub const HANDSHAKE_TIMEOUT_NS: u64 = 15_000_000_000u64
+
+/// Maximum bytes accepted into a handshake read buffer before rejecting.
+priv const MAX_HANDSHAKE_BUF: u64 = 2048u64
+
+/// Maximum accept calls drained per listener readiness event.
+priv const MAX_ACCEPTS_PER_TICK: u64 = 128u64
+
+// ---------------------------------------------------------------------------
+// Pure Wire Frame Parsers & Builders (also exported for Suite C M4 microbench)
+// ---------------------------------------------------------------------------
+
+/// Protocol-level SOCKS5 frame parse failure.
+@derive(Eq, Show)
+pub enum Socks5FrameError {
+    BadVersion { got: u8 },
+    BadAuthVersion { got: u8 },
+    InvalidUtf8,
+    InvalidHost,
+}
+
+/// Incremental result of parsing a client SOCKS5 method greeting (`[VER, NMETHODS, METHODS...]`).
+@derive(Copy, Eq, Show)
+pub enum GreetingStep {
+    NeedMore,
+    Complete { has_no_auth: bool, has_userpass: bool, consumed: u64 },
+}
+
+/// Parses an RFC 1928 client method greeting from `buf` without heap allocations.
+pub fn parse_client_greeting(buf: [u8]) -> GreetingStep fails { Socks5FrameError } {
+    if buf.len() < 2 {
+        return .NeedMore
+    }
+    if buf[0] != VER_SOCKS5 {
+        fail .BadVersion { got: buf[0] }
+    }
+    let nmethods: u64 = buf[1].to_u64()
+    let total: u64 = 2u64 + nmethods
+    if buf.len() < total {
+        return .NeedMore
+    }
+    let has_no_auth: bool = false
+    let has_userpass: bool = false
+    for i in 2..total {
+        let m: u8 = buf[i]
+        if m == METHOD_NO_AUTH {
+            has_no_auth = true
+        } else if m == METHOD_USERPASS {
+            has_userpass = true
+        }
+    }
+    .Complete {
+        has_no_auth,
+        has_userpass,
+        consumed: total,
+    }
+}
+
+/// Selects the RFC 1928 authentication method matching Rust `src/proxy/socks5.rs`:
+/// always prefers RFC 1929 `0x02` when offered (even if `!must_auth`) so clients can
+/// pass routing policy directives in the username.
+@inline
+pub fn select_auth_method(has_no_auth: bool, has_userpass: bool, must_auth: bool) -> u8 {
+    if has_userpass {
+        METHOD_USERPASS
+    } else if !must_auth && has_no_auth {
+        METHOD_NO_AUTH
+    } else {
+        METHOD_NO_ACCEPTABLE
+    }
+}
+
+/// Incremental result of parsing an RFC 1929 username/password frame.
+@derive(Eq, Show)
+pub enum UserPassStep {
+    NeedMore,
+    Complete { username: str, password: str, consumed: u64 },
+}
+
+/// Parses an RFC 1929 subnegotiation frame `[0x01, ULEN, UNAME, PLEN, PASSWD]`.
+pub fn parse_rfc1929_auth(buf: [u8]) -> UserPassStep fails { Socks5FrameError } {
+    if buf.len() < 2 {
+        return .NeedMore
+    }
+    if buf[0] != VER_USERPASS {
+        fail .BadAuthVersion { got: buf[0] }
+    }
+    let ulen: u64 = buf[1].to_u64()
+    if buf.len() < 3u64 + ulen {
+        return .NeedMore
+    }
+    let plen: u64 = buf[2u64 + ulen].to_u64()
+    let total: u64 = 3u64 + ulen + plen
+    if buf.len() < total {
+        return .NeedMore
+    }
+    let username: str = try {
+        std.text.from_utf8_slice(buf[2..2 + ulen])?
+    } catch {
+        _ => fail .InvalidUtf8,
+    }
+    let password: str = try {
+        std.text.from_utf8_slice(buf[3 + ulen..total])?
+    } catch {
+        _ => fail .InvalidUtf8,
+    }
+    .Complete {
+        username: move username,
+        password: move password,
+        consumed: total,
+    }
+}
+
+/// Incremental result of parsing an RFC 1928 `CONNECT` request frame.
+@derive(Eq, Show)
+pub enum ConnectReqStep {
+    NeedMore,
+    UnsupportedCmd,
+    UnsupportedAtyp,
+    Complete { cmd: u8, host: str, port: u16, consumed: u64 },
+}
+
+/// Parses an RFC 1928 request frame `[VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT]`.
+pub fn parse_connect_request(buf: [u8]) -> ConnectReqStep fails { Socks5FrameError } {
+    if buf.len() < 4 {
+        return .NeedMore
+    }
+    if buf[0] != VER_SOCKS5 {
+        fail .BadVersion { got: buf[0] }
+    }
+    let cmd: u8 = buf[1]
+    if cmd != CMD_CONNECT {
+        return .UnsupportedCmd
+    }
+    let atyp: u8 = buf[3]
+    if atyp == ATYP_IPV4 {
+        if buf.len() < 10 {
+            return .NeedMore
+        }
+        let ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([buf[4], buf[5], buf[6], buf[7]])
+        let port: u16 = ((buf[8].to_u16() << 8u16) | buf[9].to_u16())
+        return .Complete {
+            cmd,
+            host: ip.text(),
+            port,
+            consumed: 10u64,
+        }
+    }
+    if atyp == ATYP_DOMAIN {
+        if buf.len() < 5 {
+            return .NeedMore
+        }
+        let dlen: u64 = buf[4].to_u64()
+        let total: u64 = 5u64 + dlen + 2u64
+        if buf.len() < total {
+            return .NeedMore
+        }
+        if dlen == 0 {
+            fail .InvalidHost
+        }
+        let host: str = try {
+            std.text.from_utf8_slice(buf[5..5 + dlen])?
+        } catch {
+            _ => fail .InvalidUtf8,
+        }
+        let port: u16 = ((buf[5 + dlen].to_u16() << 8u16) | buf[6 + dlen].to_u16())
+        return .Complete {
+            cmd,
+            host: move host,
+            port,
+            consumed: total,
+        }
+    }
+    if atyp == ATYP_IPV6 {
+        if buf.len() < 22 {
+            return .NeedMore
+        }
+        let ip6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets([
+            buf[4], buf[5], buf[6], buf[7],
+            buf[8], buf[9], buf[10], buf[11],
+            buf[12], buf[13], buf[14], buf[15],
+            buf[16], buf[17], buf[18], buf[19],
+        ])
+        let port: u16 = ((buf[20].to_u16() << 8u16) | buf[21].to_u16())
+        return .Complete {
+            cmd,
+            host: ip6.text(),
+            port,
+            consumed: 22u64,
+        }
+    }
+    .UnsupportedAtyp
+}
+
+/// Zero-allocation fast-path validation & byte-length decoding of a complete SOCKS5 request
+/// frame for M4 microbenchmarks (returns `(port, addr_len, frame_len)` without allocating `str`).
+pub fn parse_connect_request_fast(buf: [u8]) -> (u16, u64, u64) fails { Socks5FrameError } {
+    if buf.len() < 4 {
+        fail .InvalidHost
+    }
+    if buf[0] != VER_SOCKS5 {
+        fail .BadVersion { got: buf[0] }
+    }
+    if buf[1] != CMD_CONNECT {
+        fail .InvalidHost
+    }
+    let atyp: u8 = buf[3]
+    if atyp == ATYP_IPV4 {
+        if buf.len() < 10 { fail .InvalidHost }
+        let port: u16 = ((buf[8].to_u16() << 8u16) | buf[9].to_u16())
+        return (port, 4u64, 10u64)
+    }
+    if atyp == ATYP_DOMAIN {
+        if buf.len() < 5 { fail .InvalidHost }
+        let dlen: u64 = buf[4].to_u64()
+        let total: u64 = 5u64 + dlen + 2u64
+        if dlen == 0 || buf.len() < total { fail .InvalidHost }
+        let port: u16 = ((buf[5 + dlen].to_u16() << 8u16) | buf[6 + dlen].to_u16())
+        return (port, dlen, total)
+    }
+    if atyp == ATYP_IPV6 {
+        if buf.len() < 22 { fail .InvalidHost }
+        let port: u16 = ((buf[20].to_u16() << 8u16) | buf[21].to_u16())
+        return (port, 16u64, 22u64)
+    }
+    fail .InvalidHost
+}
+
+/// Appends an RFC 1928 reply frame into `out` (`10` bytes for IPv4/unspecified, `22` for IPv6).
+pub fn build_reply_into(
+    mut out: std.bytes.Bytes,
+    rep: u8,
+    bind: Option<std.sys.SocketAddr>,
+) {
+    out.push_byte(VER_SOCKS5)
+    out.push_byte(rep)
+    out.push_byte(0x00u8)
+    match bind {
+        .Some(.V4 { ip, port }) => {
+            out.push_byte(ATYP_IPV4)
+            let octs: [u8; 4] = ip.octets()
+            for i in 0..4 {
+                out.push_byte(octs[i])
+            }
+            out.push_u16_be(port)
+        }
+        .Some(.V6 { ip, port }) => {
+            out.push_byte(ATYP_IPV6)
+            let octs: [u8; 16] = ip.octets()
+            for i in 0..16 {
+                out.push_byte(octs[i])
+            }
+            out.push_u16_be(port)
+        }
+        .None => {
+            out.push_byte(ATYP_IPV4)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_u16_be(0u16)
+        }
+    }
+}
+
+/// Allocates and returns an RFC 1928 reply frame.
+pub fn build_reply(rep: u8, bind: Option<std.sys.SocketAddr>) -> std.bytes.Bytes {
+    let cap: u64 = match bind {
+        .Some(.V6 { .. }) => 22u64,
+        _ => 10u64,
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    build_reply_into(mut out, rep, bind)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Non-Blocking Multi-Reactor SOCKS5 Connection State Machine
+// ---------------------------------------------------------------------------
+
+priv enum Socks5Phase {
+    ReadGreeting {
+        rx: std.bytes.Bytes,
+    },
+    WriteMethod {
+        tx: std.bytes.Bytes,
+        off: u64,
+        rx: std.bytes.Bytes,
+        next_auth: bool,
+        close_after: bool,
+    },
+    ReadAuth {
+        rx: std.bytes.Bytes,
+    },
+    WriteAuthReply {
+        tx: std.bytes.Bytes,
+        off: u64,
+        rx: std.bytes.Bytes,
+        username: str,
+        close_after: bool,
+    },
+    ReadConnect {
+        rx: std.bytes.Bytes,
+        username: str,
+    },
+    Dialing {
+        dial: egress.proxy_core.UpstreamDial,
+        pipelined: std.bytes.Bytes,
+    },
+    WriteConnectReply {
+        tx: std.bytes.Bytes,
+        off: u64,
+        upstream_fd: i32,
+        upstream_reg: bool,
+        upstream_int: std.sys.Interest,
+        meta: egress.pool.PickMeta,
+        lease: egress.pool.LeaseHandle,
+        c2u_pipelined: std.bytes.Bytes,
+        u2c_trailing: std.bytes.Bytes,
+    },
+    WriteErrorClose {
+        tx: std.bytes.Bytes,
+        off: u64,
+    },
+    Relay {
+        upstream_fd: i32,
+        upstream_reg: bool,
+        upstream_int: std.sys.Interest,
+        meta: egress.pool.PickMeta,
+        lease: egress.pool.LeaseHandle,
+        relay: egress.proxy_core.RelayState,
+    },
+    Closed,
+}
+
+priv struct Socks5Conn {
+    client_fd: i32,
+    client_reg: bool,
+    client_int: std.sys.Interest,
+    resched_tick: u64,
+    phase: Socks5Phase,
+}
+
+/// Drops the consumed prefix of `rx`, returning a compact buffer (or empty `Bytes.new()`).
+priv fn slice_tail_bytes(rx: std.bytes.Bytes, consumed: u64) -> std.bytes.Bytes {
+    let total: u64 = rx.len()
+    if consumed >= total {
+        return std.bytes.Bytes.new()
+    }
+    let rem: u64 = total - consumed
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rem)
+    out.push_bytes(rx.view_of()[consumed..total])
+    out
+}
+
+/// Attempts to flush `tx[off..]` on `fd_raw`. Returns `1` if drained, `0` on `WouldBlock`, `-1` on error.
+priv fn try_flush_small(fd_raw: i32, tx: std.bytes.Bytes, mut off: u64) -> i32 needs { std.sys.Net, std.os.Libc } {
+    while off < tx.len() {
+        let wres: Result<u64, std.sys.IoError> = egress.proxy_core.raw_send_from_fast(fd_raw, tx, off)
+        match wres {
+            .Ok(0u64) => return -1i32,
+            .Ok(n) => off += n,
+            .Err(e) if e.kind is .WouldBlock => return 0i32,
+            .Err(_) => return -1i32,
+        }
+    }
+    1i32
+}
+
+/// Reads available non-blocking bytes into `rx` up to `MAX_HANDSHAKE_BUF`.
+/// Returns `1` if new bytes arrived, `0` on `WouldBlock`, `-1` on EOF/error/overflow.
+priv fn try_read_handshake(fd_raw: i32, mut rx: std.bytes.Bytes) -> i32 needs { std.sys.Net, std.os.Libc } {
+    if rx.len() >= MAX_HANDSHAKE_BUF {
+        return -1i32
+    }
+    let cap_left: u64 = MAX_HANDSHAKE_BUF - rx.len()
+    let chunk: u64 = if cap_left > 512u64 { 512u64 } else { cap_left }
+    let rres: Result<u64, std.sys.IoError> = egress.proxy_core.raw_recv_upto(fd_raw, mut rx, chunk)
+    match rres {
+        .Ok(0u64) => -1i32,
+        .Ok(_) => 1i32,
+        .Err(e) if e.kind is .WouldBlock => 0i32,
+        .Err(_) => -1i32,
+    }
+}
+
+/// Cleanly tears down a SOCKS5 connection slot, releasing all sockets, poll regs, timers, and pool leases.
+priv fn close_socks5_slot(
+    mut slots: Vec<Option<Socks5Conn>>,
+    mut free_slots: Vec<u64>,
+    slot: u64,
+    deps: egress.proxy_core.ProxyDeps,
+    mut poller: std.sys.Poller,
+    mut timers: std.sys.TimerHeap,
+) needs { std.sys.Poll, std.sys.Net, egress.async_dial.AsyncNative, egress.tor.TorNative } {
+    timers.set(slot, .None)
+    let taken: Option<Socks5Conn> = std.mem.replace<Option<Socks5Conn>>(mut slots[slot], .None)
+    let .Some(conn) = taken else { return }
+    egress.proxy_core.raw_deregister_and_close(mut poller, conn.client_fd, conn.client_reg)
+    match conn.phase {
+        .Dialing { dial, .. } => {
+            dial.abort(deps, mut poller)
+        }
+        .WriteConnectReply { upstream_fd, upstream_reg, lease, .. } => {
+            egress.proxy_core.raw_deregister_and_close(mut poller, upstream_fd, upstream_reg)
+            deps.pool.release_lease(lease)
+        }
+        .Relay { upstream_fd, upstream_reg, meta, lease, relay } => {
+            egress.proxy_core.raw_deregister_and_close(mut poller, upstream_fd, upstream_reg)
+            if relay.bytes_sent > 0 || relay.bytes_received > 0 {
+                deps.pool.record_traffic(meta, relay.bytes_sent, relay.bytes_received)
+            }
+            deps.pool.release_lease(lease)
+        }
+        _ => (),
+    }
+    free_slots.push(slot)
+}
+
+/// Helper: starts writing an error reply and closing afterwards.
+priv fn transition_error_reply(mut conn: Socks5Conn, rep: u8) {
+    let tx: std.bytes.Bytes = build_reply(rep, .None)
+    conn.phase = .WriteErrorClose { tx: move tx, off: 0 }
+}
+
+/// Helper: completes an upstream dial into `WriteConnectReply` or `WriteErrorClose`.
+priv fn apply_dial_step(
+    mut conn: Socks5Conn,
+    move step: egress.proxy_core.DialStep,
+    move pipelined: std.bytes.Bytes,
+    mut timers: std.sys.TimerHeap,
+    slot: u64,
+) {
+    match step {
+        .Pending { dial } => {
+            timers.set(slot, .Some(dial.deadline_ns()))
+            conn.phase = .Dialing {
+                dial: move dial,
+                pipelined: move pipelined,
+            }
+        }
+        .Ready { out } => {
+            let tx: std.bytes.Bytes = build_reply(REP_SUCCEEDED, out.local_addr)
+            conn.phase = .WriteConnectReply {
+                tx: move tx,
+                off: 0,
+                upstream_fd: out.fd_raw,
+                upstream_reg: out.registered,
+                upstream_int: out.interest,
+                meta: out.meta,
+                lease: out.lease,
+                c2u_pipelined: move pipelined,
+                u2c_trailing: out.trailing,
+            }
+        }
+        .Failed { err } => {
+            transition_error_reply(mut conn, err.socks5_reply_code())
+        }
+    }
+}
+
+/// Drives a SOCKS5 connection forward through all ready non-blocking transitions.
+/// Returns `RelayStep.Done` when finished, `.Waiting` when parked on epoll, or `.Reschedule`
+/// when an `EPOLLET` relay hit its per-turn fair pump budget.
+priv fn drive_socks5_conn(
+    mut conn: Socks5Conn,
+    slot: u64,
+    from_upstream: bool,
+    deps: egress.proxy_core.ProxyDeps,
+    mut poller: std.sys.Poller,
+    mut timers: std.sys.TimerHeap,
+    mut scratch: std.bytes.Bytes,
+    now_ns: u64,
+) -> egress.proxy_core.RelayStep needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.os.Libc, egress.native.CoreNative, egress.wgtunnel.WgNative, egress.tor.TorNative, egress.async_dial.AsyncNative } {
+    let ctok: std.sys.Token = egress.proxy_core.token_client(slot)
+    let utok: std.sys.Token = egress.proxy_core.token_upstream(slot)
+    let idle_ns: u64 = deps.relay_idle_timeout_ns()
+
+    loop {
+        let phase: Socks5Phase = std.mem.replace<Socks5Phase>(mut conn.phase, .Closed)
+        match move phase {
+            .Closed => return .Done,
+
+            .ReadGreeting { rx } => {
+                let parsed_res: Result<GreetingStep, Socks5FrameError> = try parse_client_greeting(rx.view_of())
+                match parsed_res {
+                    .Err(_) => return .Done,
+                    .Ok(.NeedMore) => {
+                        let rr: i32 = try_read_handshake(conn.client_fd, mut rx)
+                        if rr < 0 { return .Done }
+                        if rr == 0 {
+                            conn.phase = .ReadGreeting { rx: move rx }
+                            egress.proxy_core.raw_sync_fd_interest(
+                                mut poller,
+                                conn.client_fd,
+                                ctok,
+                                mut conn.client_reg,
+                                mut conn.client_int,
+                                true,
+                                false,
+                            )
+                            return .Waiting
+                        }
+                        conn.phase = .ReadGreeting { rx: move rx }
+                        continue
+                    }
+                    .Ok(.Complete { has_no_auth, has_userpass, consumed }) => {
+                        let method: u8 = select_auth_method(has_no_auth, has_userpass, deps.must_auth())
+                        let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2)
+                        tx.push_byte(VER_SOCKS5)
+                        tx.push_byte(method)
+                        let rem: std.bytes.Bytes = slice_tail_bytes(rx, consumed)
+                        timers.set(slot, .Some(now_ns.saturating_add(HANDSHAKE_TIMEOUT_NS)))
+                        conn.phase = .WriteMethod {
+                            tx: move tx,
+                            off: 0,
+                            rx: move rem,
+                            next_auth: method == METHOD_USERPASS,
+                            close_after: method == METHOD_NO_ACCEPTABLE,
+                        }
+                        continue
+                    }
+                }
+            }
+
+            .WriteMethod { tx, off, rx, next_auth, close_after } => {
+                let st: i32 = try_flush_small(conn.client_fd, tx, mut off)
+                if st < 0 { return .Done }
+                if st == 0 {
+                    conn.phase = .WriteMethod { tx: move tx, off, rx: move rx, next_auth, close_after }
+                    egress.proxy_core.raw_sync_fd_interest(
+                        mut poller,
+                        conn.client_fd,
+                        ctok,
+                        mut conn.client_reg,
+                        mut conn.client_int,
+                        false,
+                        true,
+                    )
+                    return .Waiting
+                }
+                if close_after {
+                    return .Done
+                }
+                timers.set(slot, .Some(now_ns.saturating_add(HANDSHAKE_TIMEOUT_NS)))
+                if next_auth {
+                    conn.phase = .ReadAuth { rx: move rx }
+                } else {
+                    // Match Rust src/proxy/socks5.rs:64-97: defer policy parsing until after
+                    // reading CONNECT so missing/invalid policies reply with SOCKS5 0x02.
+                    conn.phase = .ReadConnect { rx: move rx, username: "" }
+                }
+                continue
+            }
+
+            .ReadAuth { rx } => {
+                let parsed_res: Result<UserPassStep, Socks5FrameError> = try parse_rfc1929_auth(rx.view_of())
+                match parsed_res {
+                    .Err(.BadAuthVersion { .. }) => {
+                        let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2)
+                        tx.push_byte(VER_USERPASS)
+                        tx.push_byte(0x01u8)
+                        conn.phase = .WriteErrorClose { tx: move tx, off: 0 }
+                        continue
+                    }
+                    .Err(_) => return .Done,
+                    .Ok(.NeedMore) => {
+                        let rr: i32 = try_read_handshake(conn.client_fd, mut rx)
+                        if rr < 0 { return .Done }
+                        if rr == 0 {
+                            conn.phase = .ReadAuth { rx: move rx }
+                            egress.proxy_core.raw_sync_fd_interest(
+                                mut poller,
+                                conn.client_fd,
+                                ctok,
+                                mut conn.client_reg,
+                                mut conn.client_int,
+                                true,
+                                false,
+                            )
+                            return .Waiting
+                        }
+                        conn.phase = .ReadAuth { rx: move rx }
+                        continue
+                    }
+                    .Ok(.Complete { username, password, consumed }) => {
+                        let rem: std.bytes.Bytes = slice_tail_bytes(rx, consumed)
+                        let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2)
+                        tx.push_byte(VER_USERPASS)
+                        // Match Rust src/proxy/socks5.rs:172-177: RFC 1929 checks ONLY password;
+                        // policy parsing happens after CONNECT and replies with SOCKS5 0x02.
+                        if deps.password_ok(password) {
+                            tx.push_byte(0x00u8)
+                            timers.set(slot, .Some(now_ns.saturating_add(HANDSHAKE_TIMEOUT_NS)))
+                            conn.phase = .WriteAuthReply {
+                                tx: move tx,
+                                off: 0,
+                                rx: move rem,
+                                username: move username,
+                                close_after: false,
+                            }
+                        } else {
+                            tx.push_byte(0x01u8)
+                            conn.phase = .WriteErrorClose { tx: move tx, off: 0 }
+                        }
+                        continue
+                    }
+                }
+            }
+
+            .WriteAuthReply { tx, off, rx, username, close_after } => {
+                let st: i32 = try_flush_small(conn.client_fd, tx, mut off)
+                if st < 0 { return .Done }
+                if st == 0 {
+                    conn.phase = .WriteAuthReply { tx: move tx, off, rx: move rx, username: move username, close_after }
+                    egress.proxy_core.raw_sync_fd_interest(
+                        mut poller,
+                        conn.client_fd,
+                        ctok,
+                        mut conn.client_reg,
+                        mut conn.client_int,
+                        false,
+                        true,
+                    )
+                    return .Waiting
+                }
+                if close_after { return .Done }
+                timers.set(slot, .Some(now_ns.saturating_add(HANDSHAKE_TIMEOUT_NS)))
+                conn.phase = .ReadConnect { rx: move rx, username: move username }
+                continue
+            }
+
+            .ReadConnect { rx, username } => {
+                let parsed_res: Result<ConnectReqStep, Socks5FrameError> = try parse_connect_request(rx.view_of())
+                match parsed_res {
+                    .Err(_) => return .Done,
+                    .Ok(.NeedMore) => {
+                        let rr: i32 = try_read_handshake(conn.client_fd, mut rx)
+                        if rr < 0 { return .Done }
+                        if rr == 0 {
+                            conn.phase = .ReadConnect { rx: move rx, username: move username }
+                            egress.proxy_core.raw_sync_fd_interest(
+                                mut poller,
+                                conn.client_fd,
+                                ctok,
+                                mut conn.client_reg,
+                                mut conn.client_int,
+                                true,
+                                false,
+                            )
+                            return .Waiting
+                        }
+                        conn.phase = .ReadConnect { rx: move rx, username: move username }
+                        continue
+                    }
+                    .Ok(.UnsupportedCmd) => {
+                        transition_error_reply(mut conn, REP_CMD_NOT_SUPPORTED)
+                        continue
+                    }
+                    .Ok(.UnsupportedAtyp) => {
+                        transition_error_reply(mut conn, REP_ADDR_NOT_SUPPORTED)
+                        continue
+                    }
+                    .Ok(.Complete { host, port, consumed, .. }) => {
+                        let pol_res: Result<egress.policy.Policy, egress.proxy_core.ParsePolicyError> = try {
+                            deps.parse_policy(username)?
+                        }
+                        let pol: egress.policy.Policy = match pol_res {
+                            .Ok(p) => p,
+                            .Err(_) => {
+                                transition_error_reply(mut conn, REP_NOT_ALLOWED)
+                                continue
+                            }
+                        }
+                        let pipelined: std.bytes.Bytes = slice_tail_bytes(rx, consumed)
+                        let has_pipelined: bool = pipelined.len() > 0u64
+                        let step: egress.proxy_core.DialStep = egress.proxy_core.UpstreamDial.start(
+                            deps,
+                            pol,
+                            host,
+                            port,
+                            mut poller,
+                            utok,
+                            now_ns,
+                        )
+                        apply_dial_step(mut conn, move step, move pipelined, mut timers, slot)
+                        if conn.phase is .Dialing { .. } {
+                            // Keep client_fd watched for Readable when no pipelined bytes
+                            // are already buffered so peer FIN/RST cancels in-flight dials
+                            // immediately (commit 2bdd329) while pipelined+half-closed
+                            // clients still complete cleanly.
+                            egress.proxy_core.raw_sync_fd_interest(
+                                mut poller,
+                                conn.client_fd,
+                                ctok,
+                                mut conn.client_reg,
+                                mut conn.client_int,
+                                !has_pipelined,
+                                false,
+                            )
+                            return .Waiting
+                        }
+                        continue
+                    }
+                }
+            }
+
+            .Dialing { dial, pipelined } => {
+                if !from_upstream {
+                    let pk: i32 = egress.native.peek_eof(conn.client_fd)
+                    if pk == 1i32 {
+                        dial.abort(deps, mut poller)
+                        conn.phase = .Closed
+                        return .Done
+                    }
+                    if pk == 2i32 {
+                        // Pipelined bytes waiting in kernel buffer: disarm Readable so epoll
+                        // does not busy-loop while leaving those bytes untouched for Relay.
+                        egress.proxy_core.raw_sync_fd_interest(
+                            mut poller,
+                            conn.client_fd,
+                            ctok,
+                            mut conn.client_reg,
+                            mut conn.client_int,
+                            false,
+                            false,
+                        )
+                    }
+                    conn.phase = .Dialing { dial: move dial, pipelined: move pipelined }
+                    return .Waiting
+                }
+                let step: egress.proxy_core.DialStep = dial.step(deps, mut poller, now_ns)
+                apply_dial_step(mut conn, move step, move pipelined, mut timers, slot)
+                if conn.phase is .Dialing { .. } {
+                    return .Waiting
+                }
+                continue
+            }
+
+            .WriteConnectReply {
+                tx,
+                off,
+                upstream_fd,
+                upstream_reg,
+                upstream_int,
+                meta,
+                lease,
+                c2u_pipelined,
+                u2c_trailing,
+            } => {
+                let st: i32 = try_flush_small(conn.client_fd, tx, mut off)
+                if st < 0 {
+                    // Put phase back so close_socks5_slot cleans up upstream_fd + lease.
+                    conn.phase = .WriteConnectReply {
+                        tx: move tx,
+                        off,
+                        upstream_fd,
+                        upstream_reg,
+                        upstream_int,
+                        meta,
+                        lease,
+                        c2u_pipelined: move c2u_pipelined,
+                        u2c_trailing: move u2c_trailing,
+                    }
+                    return .Done
+                }
+                if st == 0 {
+                    egress.proxy_core.raw_sync_fd_interest(
+                        mut poller,
+                        conn.client_fd,
+                        ctok,
+                        mut conn.client_reg,
+                        mut conn.client_int,
+                        false,
+                        true,
+                    )
+                    egress.proxy_core.raw_sync_fd_interest(
+                        mut poller,
+                        upstream_fd,
+                        utok,
+                        mut upstream_reg,
+                        mut upstream_int,
+                        false,
+                        false,
+                    )
+                    conn.phase = .WriteConnectReply {
+                        tx: move tx,
+                        off,
+                        upstream_fd,
+                        upstream_reg,
+                        upstream_int,
+                        meta,
+                        lease,
+                        c2u_pipelined: move c2u_pipelined,
+                        u2c_trailing: move u2c_trailing,
+                    }
+                    return .Waiting
+                }
+                // Arm edge-triggered EPOLLET (Readable | Writable | Edge) ONCE on both sockets
+                // BEFORE entering .Relay so steady-state relaying does ZERO epoll_ctl syscalls.
+                let c_armed: bool = egress.proxy_core.raw_arm_edge_rw(
+                    mut poller,
+                    conn.client_fd,
+                    ctok,
+                    mut conn.client_reg,
+                    mut conn.client_int,
+                )
+                let u_armed: bool = egress.proxy_core.raw_arm_edge_rw(
+                    mut poller,
+                    upstream_fd,
+                    utok,
+                    mut upstream_reg,
+                    mut upstream_int,
+                )
+                if !c_armed || !u_armed {
+                    conn.phase = .WriteConnectReply {
+                        tx: move tx,
+                        off,
+                        upstream_fd,
+                        upstream_reg,
+                        upstream_int,
+                        meta,
+                        lease,
+                        c2u_pipelined: move c2u_pipelined,
+                        u2c_trailing: move u2c_trailing,
+                    }
+                    return .Done
+                }
+                let relay: egress.proxy_core.RelayState = egress.proxy_core.RelayState.init(
+                    move c2u_pipelined,
+                    move u2c_trailing,
+                    now_ns,
+                )
+                relay.sync_idle_timer(mut timers, slot, idle_ns, now_ns)
+                conn.phase = .Relay {
+                    upstream_fd,
+                    upstream_reg,
+                    upstream_int,
+                    meta,
+                    lease,
+                    relay: move relay,
+                }
+                continue
+            }
+
+            .WriteErrorClose { tx, off } => {
+                let st: i32 = try_flush_small(conn.client_fd, tx, mut off)
+                if st != 0 { return .Done }
+                conn.phase = .WriteErrorClose { tx: move tx, off }
+                egress.proxy_core.raw_sync_fd_interest(
+                    mut poller,
+                    conn.client_fd,
+                    ctok,
+                    mut conn.client_reg,
+                    mut conn.client_int,
+                    false,
+                    true,
+                )
+                return .Waiting
+            }
+
+            .Relay { upstream_fd, upstream_reg, upstream_int, meta, lease, relay } => {
+                let step: egress.proxy_core.RelayStep = relay.drive_edge_raw(
+                    conn.client_fd,
+                    upstream_fd,
+                    mut scratch,
+                    now_ns,
+                )
+                if !(step is .Done) {
+                    relay.sync_idle_timer(mut timers, slot, idle_ns, now_ns)
+                }
+                conn.phase = .Relay {
+                    upstream_fd,
+                    upstream_reg,
+                    upstream_int,
+                    meta,
+                    lease,
+                    relay: move relay,
+                }
+                return step
+            }
+        }
+    }
+}
+
+/// Handles a fired `TimerHeap` deadline for SOCKS5 connection `slot`.
+/// Returns `RelayStep.Done` if the connection timed out and should be closed & freed.
+priv fn handle_socks5_timeout(
+    mut conn: Socks5Conn,
+    slot: u64,
+    deps: egress.proxy_core.ProxyDeps,
+    mut poller: std.sys.Poller,
+    mut timers: std.sys.TimerHeap,
+    mut scratch: std.bytes.Bytes,
+    now_ns: u64,
+) -> egress.proxy_core.RelayStep needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.os.Libc, egress.native.CoreNative, egress.wgtunnel.WgNative, egress.tor.TorNative, egress.async_dial.AsyncNative } {
+    let phase: Socks5Phase = std.mem.replace<Socks5Phase>(mut conn.phase, .Closed)
+    match phase {
+        .Dialing { dial, pipelined } => {
+            let step: egress.proxy_core.DialStep = dial.on_timeout(deps, mut poller, now_ns)
+            apply_dial_step(mut conn, move step, move pipelined, mut timers, slot)
+            if conn.phase is .Dialing { .. } {
+                return .Waiting
+            }
+            drive_socks5_conn(mut conn, slot, false, deps, mut poller, mut timers, mut scratch, now_ns)
+        }
+        .Relay { upstream_fd, upstream_reg, upstream_int, meta, lease, relay } => {
+            let expired: bool = relay.check_idle_expired(mut timers, slot, deps.relay_idle_timeout_ns(), now_ns)
+            conn.phase = .Relay {
+                upstream_fd,
+                upstream_reg,
+                upstream_int,
+                meta,
+                lease,
+                relay: move relay,
+            }
+            if expired { .Done } else { .Waiting }
+        }
+        other => {
+            // Handshake / write timeout -> put phase back for cleanup and close.
+            conn.phase = move other
+            .Done
+        }
+    }
+}
+
+/// Single-thread epoll reactor loop for one non-blocking SOCKS5 listening socket.
+pub fn serve_socks5_single(
+    move listener_fd: std.os.Fd,
+    move deps: egress.proxy_core.ProxyDeps,
+    move shutdown: egress.proxy_core.ShutdownToken,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.os.Libc, egress.native.CoreNative, egress.wgtunnel.WgNative, egress.tor.TorNative, egress.async_dial.AsyncNative } {
+    defer egress.proxy_core.ProxyDeps.release(move deps)
+    defer egress.proxy_core.ShutdownToken.release(move shutdown)
+    defer std.sys.Net.close_quiet(move listener_fd)
+
+    let _ = try std.sys.Net.set_nonblocking(listener_fd, true)
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let .Ok(poller) = poller_res else { return }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+
+    if (try poller.waker(egress.proxy_core.SHUTDOWN_WAKE_TOKEN)) is .Ok(w) {
+        shutdown.register_waker(move w)
+    }
+    let reg_res: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            listener_fd.borrow(),
+            egress.proxy_core.LISTENER_TOKEN,
+            std.sys.Interest.of(.Readable),
+        )?
+    }
+    if reg_res is .Err(_) { return }
+
+    let slots: Vec<Option<Socks5Conn>> = Vec.with_capacity<Option<Socks5Conn>>(128)
+    let free_slots: Vec<u64> = Vec.with_capacity<u64>(128)
+    let timers: std.sys.TimerHeap = std.sys.TimerHeap.new()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(256)
+    let reschedule: Vec<u64> = Vec.with_capacity<u64>(64)
+    let next_reschedule: Vec<u64> = Vec.with_capacity<u64>(64)
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(egress.proxy_core.RELAY_CHUNK_SIZE)
+    let tick: u64 = 0u64
+
+    while !shutdown.is_shutdown() {
+        tick += 1u64
+        // Fast non-blocking poll first: avoids Poll.Live.wait's enter_blocking/exit_blocking
+        // P-token handoff whenever epoll already has queued events or rescheduled relays exist.
+        events.clear()
+        let n_events: u64 = match (try std.sys.Poll.wait(mut poller, mut events, .Some(0u64))) {
+            .Ok(cnt) => cnt,
+            .Err(e) => {
+                if shutdown.is_shutdown() { break }
+                if !e.is_interrupted() { continue }
+                0u64
+            }
+        }
+        if n_events == 0u64 && reschedule.is_empty() {
+            let skip_blocking: bool = false
+            let wait_bound: Option<u64> = .None
+            if timers.next() is .Some(due) {
+                let now_pre: u64 = std.sys.Clock.now()
+                if due <= now_pre {
+                    skip_blocking = true
+                } else {
+                    wait_bound = .Some(due - now_pre)
+                }
+            }
+            if !skip_blocking {
+                events.clear()
+                match (try std.sys.Poll.wait(mut poller, mut events, wait_bound)) {
+                    .Ok(cnt) => n_events = cnt,
+                    .Err(_) => {
+                        if shutdown.is_shutdown() { break }
+                        continue
+                    }
+                }
+            }
+        }
+        let now_ns: u64 = std.sys.Clock.now()
+
+        for i in 0..n_events {
+            let ev: std.sys.PollEvent = events[i]
+            if ev.token == egress.proxy_core.SHUTDOWN_WAKE_TOKEN {
+                if shutdown.is_shutdown() { break }
+                continue
+            }
+
+            if ev.token == egress.proxy_core.LISTENER_TOKEN {
+                for _ in 0..MAX_ACCEPTS_PER_TICK {
+                    let cfd_raw: i32 = egress.proxy_core.raw_accept_nonblocking(listener_fd)
+                    if cfd_raw < 0 { break }
+                    if !deps.check_client_raw(cfd_raw) {
+                        egress.proxy_core.raw_close(cfd_raw)
+                        continue
+                    }
+                    let slot: u64 = if !free_slots.is_empty() {
+                        free_slots.pop() ?? slots.len()
+                    } else {
+                        let idx: u64 = slots.len()
+                        slots.push(.None)
+                        idx
+                    }
+                    timers.set(slot, .Some(now_ns.saturating_add(HANDSHAKE_TIMEOUT_NS)))
+                    let conn: Socks5Conn = Socks5Conn {
+                        client_fd: cfd_raw,
+                        client_reg: false,
+                        client_int: std.sys.Interest.empty(),
+                        resched_tick: 0u64,
+                        phase: .ReadGreeting { rx: std.bytes.Bytes.with_capacity(64) },
+                    }
+                    let step: egress.proxy_core.RelayStep = drive_socks5_conn(
+                        mut conn,
+                        slot,
+                        false,
+                        deps,
+                        mut poller,
+                        mut timers,
+                        mut scratch,
+                        now_ns,
+                    )
+                    if step is .Reschedule {
+                        if conn.resched_tick != tick {
+                            conn.resched_tick = tick
+                            next_reschedule.push(slot)
+                        }
+                    }
+                    slots[slot] = .Some(move conn)
+                    if step is .Done {
+                        close_socks5_slot(mut slots, mut free_slots, slot, deps, mut poller, mut timers)
+                    }
+                }
+                continue
+            }
+
+            let slot: u64 = egress.proxy_core.token_slot(ev.token)
+            let from_up: bool = egress.proxy_core.token_is_upstream(ev.token)
+            if slot >= slots.len() { continue }
+            let taken: Option<Socks5Conn> = std.mem.replace<Option<Socks5Conn>>(mut slots[slot], .None)
+            let .Some(conn) = taken else { continue }
+            let step: egress.proxy_core.RelayStep = drive_socks5_conn(mut conn, slot, from_up, deps, mut poller, mut timers, mut scratch, now_ns)
+            if step is .Reschedule {
+                if conn.resched_tick != tick {
+                    conn.resched_tick = tick
+                    next_reschedule.push(slot)
+                }
+            }
+            slots[slot] = .Some(move conn)
+            if step is .Done {
+                close_socks5_slot(mut slots, mut free_slots, slot, deps, mut poller, mut timers)
+            }
+        }
+
+        // Re-drive any EPOLLET relays that hit the per-turn fair pump budget on the previous tick.
+        if !reschedule.is_empty() {
+            for ridx in 0..reschedule.len() {
+                let slot: u64 = reschedule[ridx]
+                if slot >= slots.len() { continue }
+                let taken: Option<Socks5Conn> = std.mem.replace<Option<Socks5Conn>>(mut slots[slot], .None)
+                let .Some(conn) = taken else { continue }
+                if conn.resched_tick == tick {
+                    slots[slot] = .Some(move conn)
+                    continue
+                }
+                let step: egress.proxy_core.RelayStep = drive_socks5_conn(mut conn, slot, false, deps, mut poller, mut timers, mut scratch, now_ns)
+                if step is .Reschedule {
+                    conn.resched_tick = tick
+                    next_reschedule.push(slot)
+                }
+                slots[slot] = .Some(move conn)
+                if step is .Done {
+                    close_socks5_slot(mut slots, mut free_slots, slot, deps, mut poller, mut timers)
+                }
+            }
+            reschedule.clear()
+        }
+
+        // Drain all expired connection timers (after socket events so fresh activity updates deadlines).
+        while timers.pop_due(now_ns) is .Some(slot) {
+            if slot >= slots.len() { continue }
+            let taken: Option<Socks5Conn> = std.mem.replace<Option<Socks5Conn>>(mut slots[slot], .None)
+            let .Some(conn) = taken else { continue }
+            let step: egress.proxy_core.RelayStep = handle_socks5_timeout(mut conn, slot, deps, mut poller, mut timers, mut scratch, now_ns)
+            if step is .Reschedule {
+                if conn.resched_tick != tick {
+                    conn.resched_tick = tick
+                    next_reschedule.push(slot)
+                }
+            }
+            slots[slot] = .Some(move conn)
+            if step is .Done {
+                close_socks5_slot(mut slots, mut free_slots, slot, deps, mut poller, mut timers)
+            }
+        }
+
+        if !next_reschedule.is_empty() {
+            let tmp: Vec<u64> = move reschedule
+            reschedule = move next_reschedule
+            next_reschedule = move tmp
+        }
+    }
+
+    // Graceful teardown: deregister listener and release every active connection cleanly.
+    let _ = try std.sys.Poll.deregister_fd(mut poller, listener_fd.borrow())
+    for s in 0..slots.len() {
+        if slots[s] is .Some(_) {
+            close_socks5_slot(mut slots, mut free_slots, s, deps, mut poller, mut timers)
+        }
+    }
+}
+
+/// Worker entrypoint pulling a single `ReactorJob` from `jobs` and running `serve_socks5_single`.
+priv fn serve_socks5_worker(
+    jobs: std.sync.Channel<egress.proxy_core.ReactorJob>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.os.Libc, egress.native.CoreNative, egress.wgtunnel.WgNative, egress.tor.TorNative, egress.async_dial.AsyncNative } {
+    let rec: Result<egress.proxy_core.ReactorJob, std.sync.ChannelClosed> = try jobs.recv()
+    match rec {
+        .Ok(job) => {
+            let (lfd, deps, shutdown): (
+                std.os.Fd,
+                egress.proxy_core.ProxyDeps,
+                egress.proxy_core.ShutdownToken,
+            ) = egress.proxy_core.ReactorJob.into_parts(move job)
+            serve_socks5_single(move lfd, move deps, move shutdown)
+        }
+        .Err(_) => (),
+    }
+}
+
+/// Runs `listeners.fds.len()` `SO_REUSEPORT` SOCKS5 epoll reactors in parallel until `shutdown` triggers.
+pub fn serve_socks5_listeners(
+    move listeners: egress.proxy_core.BoundListeners,
+    move deps: egress.proxy_core.ProxyDeps,
+    move shutdown: egress.proxy_core.ShutdownToken,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.os.Libc, std.tasks.Tasks, egress.native.CoreNative, egress.wgtunnel.WgNative, egress.tor.TorNative, egress.async_dial.AsyncNative } {
+    let fds: Vec<std.os.Fd> = egress.proxy_core.BoundListeners.into_fds(move listeners)
+    let n: u64 = fds.len_linear()
+    if n == 0u64 {
+        fds.drain_with { move f => std.sys.Net.close_quiet(move f) }
+        egress.proxy_core.ProxyDeps.release(move deps)
+        egress.proxy_core.ShutdownToken.release(move shutdown)
+        return
+    }
+    if n == 1u64 {
+        let fd0: std.os.Fd = try {
+            fds.pop_linear()?
+        } catch {
+            _ => {
+                fds.drain_with { move f => std.sys.Net.close_quiet(move f) }
+                egress.proxy_core.ProxyDeps.release(move deps)
+                egress.proxy_core.ShutdownToken.release(move shutdown)
+                return
+            }
+        }
+        fds.drain_with { move f => std.sys.Net.close_quiet(move f) }
+        serve_socks5_single(move fd0, move deps, move shutdown)
+        return
+    }
+
+    let jobs: std.sync.Channel<egress.proxy_core.ReactorJob> =
+        std.sync.Channel.unbounded<egress.proxy_core.ReactorJob>()
+    defer std.sync.Channel.close_drain<egress.proxy_core.ReactorJob>(move jobs) { move j =>
+        egress.proxy_core.ReactorJob.release(move j)
+    }
+
+    let extra: u64 = n - 1u64
+    let queued: u64 = 0u64
+    for _ in 0..extra {
+        let fdi: std.os.Fd = try {
+            fds.pop_linear()?
+        } catch {
+            _ => break,
+        }
+        let job: egress.proxy_core.ReactorJob = egress.proxy_core.ReactorJob.new(
+            move fdi,
+            deps.share(),
+            shutdown.share(),
+        )
+        match jobs.try_send(move job) {
+            .Ok(_) => queued += 1u64,
+            .Err(.Closed { item: j2 }) => egress.proxy_core.ReactorJob.release(move j2),
+            .Err(.Full { item: j2 }) => egress.proxy_core.ReactorJob.release(move j2),
+        }
+    }
+
+    let fd0_opt: Option<std.os.Fd> = try {
+        .Some(fds.pop_linear()?)
+    } catch {
+        _ => .None,
+    }
+    fds.drain_with { move f => std.sys.Net.close_quiet(move f) }
+
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..queued {
+            let t = fork { serve_socks5_worker(jobs) }
+            workers.push_linear(move t)
+        }
+        match fd0_opt {
+            .Some(fd0) => serve_socks5_single(move fd0, move deps, move shutdown),
+            .None => {
+                egress.proxy_core.ProxyDeps.release(move deps)
+                egress.proxy_core.ShutdownToken.release(move shutdown)
+            }
+        }
+        workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// Runs `serve_socks5_listeners` by receiving a `ListenersJob` from `jobs` (ready for `fork { ... }` callers).
+pub fn serve_socks5_listeners_job(
+    jobs: std.sync.Channel<egress.proxy_core.ListenersJob>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.os.Libc, std.tasks.Tasks, egress.native.CoreNative, egress.wgtunnel.WgNative, egress.tor.TorNative, egress.async_dial.AsyncNative } {
+    let rec: Result<egress.proxy_core.ListenersJob, std.sync.ChannelClosed> = try jobs.recv()
+    match rec {
+        .Ok(job) => {
+            let (listeners, deps, shutdown): (
+                egress.proxy_core.BoundListeners,
+                egress.proxy_core.ProxyDeps,
+                egress.proxy_core.ShutdownToken,
+            ) = egress.proxy_core.ListenersJob.into_parts(move job)
+            serve_socks5_listeners(move listeners, move deps, move shutdown)
+        }
+        .Err(_) => (),
+    }
+}
+
+/// Binds `reactors` (`0` = auto `clamp(Tasks.width(), 1, 8)`) `SO_REUSEPORT` SOCKS5 listeners on `addr`
+/// and serves until `shutdown` triggers.
+pub fn serve_socks5(
+    addr: std.sys.SocketAddr,
+    move deps: egress.proxy_core.ProxyDeps,
+    move shutdown: egress.proxy_core.ShutdownToken,
+    reactors: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.os.Libc, std.tasks.Tasks, egress.native.CoreNative, egress.wgtunnel.WgNative, egress.tor.TorNative, egress.async_dial.AsyncNative } fails { std.sys.IoError } {
+    errdefer {
+        egress.proxy_core.ProxyDeps.release(move deps)
+        egress.proxy_core.ShutdownToken.release(move shutdown)
+    }
+    let n: u64 = egress.proxy_core.default_reactor_count(reactors)
+    let bound: egress.proxy_core.BoundListeners = egress.proxy_core.bind_reuseport_listeners(addr, n, 4096u32)?
+    serve_socks5_listeners(move bound, move deps, move shutdown)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "M4 SOCKS5 greeting, RFC 1929 auth, connect request, and reply wire vectors" {
+    // Method greeting: [05, 02, 00, 02]
+    let g: GreetingStep = parse_client_greeting([0x05u8, 0x02u8, 0x00u8, 0x02u8])?
+    assert g == .Complete { has_no_auth: true, has_userpass: true, consumed: 4 }
+    // Always prefers 0x02 when offered even if must_auth == false
+    assert select_auth_method(true, true, false) == METHOD_USERPASS
+    assert select_auth_method(true, false, false) == METHOD_NO_AUTH
+    assert select_auth_method(true, false, true) == METHOD_NO_ACCEPTABLE
+
+    // RFC 1929 auth
+    let a_bytes: std.bytes.Bytes = egress.socksdial.build_userpass_auth(egress.socksdial.SocksAuth {
+        username: "cc=de;sess=job-1",
+        password: "proxy-secret",
+    })?
+    let a: UserPassStep = parse_rfc1929_auth(a_bytes.view_of())?
+    assert a == .Complete {
+        username: "cc=de;sess=job-1",
+        password: "proxy-secret",
+        consumed: a_bytes.len(),
+    }
+
+    // M4 connect_ipv4
+    let v4_hex: Vec<u8> = egress.util.hex_decode("050100015db8d82201bb")?
+    let r4: ConnectReqStep = parse_connect_request(v4_hex.view_of())?
+    assert r4 == .Complete { cmd: 0x01u8, host: "93.184.216.34", port: 443u16, consumed: 10 }
+    assert parse_connect_request_fast(v4_hex.view_of())? == (443u16, 4u64, 10u64)
+
+    // M4 connect_domain
+    let dom_hex: Vec<u8> = egress.util.hex_decode("050100030b6578616d706c652e636f6d01bb")?
+    let rd: ConnectReqStep = parse_connect_request(dom_hex.view_of())?
+    assert rd == .Complete { cmd: 0x01u8, host: "example.com", port: 443u16, consumed: 18 }
+    assert parse_connect_request_fast(dom_hex.view_of())? == (443u16, 11u64, 18u64)
+
+    // M4 connect_ipv6
+    let v6_hex: Vec<u8> = egress.util.hex_decode("050100042606470047000000000000000000111101bb")?
+    let r6: ConnectReqStep = parse_connect_request(v6_hex.view_of())?
+    assert r6 == .Complete { cmd: 0x01u8, host: "2606:4700:4700::1111", port: 443u16, consumed: 22 }
+    assert parse_connect_request_fast(v6_hex.view_of())? == (443u16, 16u64, 22u64)
+
+    // Unsupported CMD (UDP ASSOCIATE 0x03) -> 0x07, unsupported ATYP (0x09) -> 0x08
+    assert parse_connect_request([0x05u8, 0x03u8, 0x00u8, 0x01u8])? == .UnsupportedCmd
+    assert parse_connect_request([0x05u8, 0x01u8, 0x00u8, 0x09u8])? == .UnsupportedAtyp
+
+    // Reply encoding (IPv4 + None)
+    let rep_none: std.bytes.Bytes = build_reply(REP_NOT_ALLOWED, .None)
+    assert rep_none.view_of() == [0x05u8, 0x02u8, 0x00u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let rep_v4: std.bytes.Bytes = build_reply(
+        REP_SUCCEEDED,
+        .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 443u16)),
+    )
+    assert rep_v4.view_of() == [0x05u8, 0x00u8, 0x00u8, 0x01u8, 127u8, 0u8, 0u8, 1u8, 0x01u8, 0xbbu8]
+}
+
+/// Minimal loopback mock upstream SOCKS5 server that accepts 1 connection, negotiates no-auth,
+/// replies 0x00 to any CONNECT, and echoes all payload until client EOF (then half-closes).
+priv fn run_mock_upstream_socks5_echo(lraw: i32) -> bool needs { std.sys.Net } {
+    let lfd: std.os.Fd = std.os.from_raw(lraw)
+    let acc: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(lfd)
+    let _ = std.os.into_raw(move lfd)
+    let .Ok(cfd) = acc else { return false }
+    defer std.sys.Net.close_quiet(move cfd)
+
+    // Greeting [5, 1, 0]
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    while buf.len() < 3 {
+        let n: u64 = std.sys.Net.recv_upto(cfd, mut buf, 3 - buf.len()) ?? 0u64
+        if n == 0 { return false }
+    }
+    if (try std.sys.Net.send(cfd, [5u8, 0u8])).is_err() { return false }
+
+    // Connect request (read until complete)
+    buf.clear()
+    loop {
+        if (try parse_connect_request(buf.view_of())) is .Ok(.Complete { consumed, .. }) {
+            let reply: std.bytes.Bytes = build_reply(
+                REP_SUCCEEDED,
+                .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 443u16)),
+            )
+            if (try std.sys.Net.send(cfd, reply.view_of())).is_err() { return false }
+            if buf.len() > consumed {
+                if (try std.sys.Net.send(cfd, buf.view_of()[consumed..buf.len()])).is_err() { return false }
+            }
+            break
+        }
+        let n: u64 = std.sys.Net.recv_upto(cfd, mut buf, 256) ?? 0u64
+        if n == 0 { return false }
+    }
+
+    // Echo payload until EOF, then half-close
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        chunk.clear()
+        let n: u64 = std.sys.Net.recv_upto(cfd, mut chunk, 4096) ?? 0u64
+        if n == 0 { break }
+        if (try std.sys.Net.send(cfd, chunk.view_of())).is_err() { return false }
+    }
+    let _ = try std.sys.Net.shutdown_write(cfd)
+    true
+}
+
+priv fn run_socks5_echo_once(proxy_addr: std.sys.SocketAddr) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    try {
+        let (cfd, trail): (std.os.Fd, std.bytes.Bytes) = egress.socksdial.dial_socks5(
+            proxy_addr,
+            "target.bench.invalid",
+            443u16,
+            .Some(egress.socksdial.SocksAuth { username: "cc=de", password: "ignored" }),
+            2_000_000_000u64,
+        )?
+        defer std.sys.Net.close_quiet(move cfd)
+        let _ = try std.sys.Net.set_nonblocking(cfd, false)
+        let msg: [u8] = b"hello-global-egress-socks5"
+        if (try std.sys.Net.send(cfd, msg)).is_err() {
+            return false
+        }
+        let _ = try std.sys.Net.shutdown_write(cfd)
+        loop {
+            let n: u64 = std.sys.Net.recv_upto(cfd, mut trail, 256) ?? 0u64
+            if n == 0 { break }
+        }
+        trail.view_of() == msg
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn run_socks5_reject_probe(proxy_addr: std.sys.SocketAddr) -> u8 needs { std.sys.Net } {
+    try {
+        let rfd: std.os.Fd = std.sys.Net.connect(proxy_addr, .None)?
+        defer std.sys.Net.close_quiet(move rfd)
+        let _ = try std.sys.Net.send(rfd, [5u8, 1u8, 0u8])
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+        while tmp.len() < 2 {
+            let n: u64 = std.sys.Net.recv_upto(rfd, mut tmp, 2 - tmp.len()) ?? 0u64
+            if n == 0 { break }
+        }
+        let _ = try std.sys.Net.send(rfd, [5u8, 1u8, 0u8, 1u8, 127u8, 0u8, 0u8, 1u8, 0u8, 80u8])
+        tmp.clear()
+        while tmp.len() < 10 {
+            let n: u64 = std.sys.Net.recv_upto(rfd, mut tmp, 10 - tmp.len()) ?? 0u64
+            if n == 0 { break }
+        }
+        if tmp.len() >= 2 { tmp.view_of()[1] } else { 0u8 }
+    } catch {
+        _ => 0u8,
+    }
+}
+
+priv fn run_socks5_e2e_client(proxy_addr: std.sys.SocketAddr) -> (bool, u8) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    let reject_code: u8 = run_socks5_reject_probe(proxy_addr)
+    let echo_ok: bool = run_socks5_echo_once(proxy_addr)
+    (echo_ok, reject_code)
+}
+
+/// Probes RFC 1929 auth reply status and subsequent CONNECT reply code (when auth succeeds).
+priv fn run_socks5_auth_then_connect(
+    proxy_addr: std.sys.SocketAddr,
+    username: str,
+    password: str,
+) -> (u8, u8) needs { std.sys.Net } {
+    try {
+        let rfd: std.os.Fd = std.sys.Net.connect(proxy_addr, .None)?
+        defer std.sys.Net.close_quiet(move rfd)
+        // Offer user/pass auth (0x02)
+        std.sys.Net.send(rfd, [5u8, 1u8, 2u8])?
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+        while tmp.len() < 2 {
+            let n: u64 = std.sys.Net.recv_upto(rfd, mut tmp, 2 - tmp.len()) ?? 0u64
+            if n == 0 { break }
+        }
+        if tmp.len() < 2 || tmp.view_of()[1] != 2u8 {
+            return (0xffu8, 0xffu8)
+        }
+        // Send RFC 1929 frame manually (supports empty username/password)
+        let auth_tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3 + username.len() + password.len())
+        auth_tx.push_byte(0x01u8)
+        auth_tx.push_byte(username.len().to_u8())
+        auth_tx.push_str(username)
+        auth_tx.push_byte(password.len().to_u8())
+        auth_tx.push_str(password)
+        std.sys.Net.send(rfd, auth_tx.view_of())?
+        tmp.clear()
+        while tmp.len() < 2 {
+            let n: u64 = std.sys.Net.recv_upto(rfd, mut tmp, 2 - tmp.len()) ?? 0u64
+            if n == 0 { break }
+        }
+        if tmp.len() < 2 { return (0xffu8, 0xffu8) }
+        let auth_status: u8 = tmp.view_of()[1]
+        if auth_status != 0x00u8 {
+            return (auth_status, 0xffu8)
+        }
+        // Send CONNECT to example.com:443
+        let conn_req: std.bytes.Bytes = egress.socksdial.build_connect("example.com", 443u16)?
+        std.sys.Net.send(rfd, conn_req.view_of())?
+        tmp.clear()
+        while tmp.len() < 10 {
+            let n: u64 = std.sys.Net.recv_upto(rfd, mut tmp, 10 - tmp.len()) ?? 0u64
+            if n == 0 { break }
+        }
+        let rep_code: u8 = if tmp.len() >= 2 { tmp.view_of()[1] } else { 0xffu8 }
+        (auth_status, rep_code)
+    } catch {
+        _ => (0xffu8, 0xffu8),
+    }
+}
+
+/// Probes no-auth greeting + CONNECT under `require_policy=true, must_auth=false` (must reply 0x00 then 0x02).
+priv fn run_socks5_noauth_policy_probe(proxy_addr: std.sys.SocketAddr) -> (u8, u8) needs { std.sys.Net } {
+    try {
+        let rfd: std.os.Fd = std.sys.Net.connect(proxy_addr, .None)?
+        defer std.sys.Net.close_quiet(move rfd)
+        std.sys.Net.send(rfd, [5u8, 1u8, 0u8])?
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+        while tmp.len() < 2 {
+            let n: u64 = std.sys.Net.recv_upto(rfd, mut tmp, 2 - tmp.len()) ?? 0u64
+            if n == 0 { break }
+        }
+        if tmp.len() < 2 { return (0xffu8, 0xffu8) }
+        let chosen: u8 = tmp.view_of()[1]
+        if chosen != 0x00u8 {
+            return (chosen, 0xffu8)
+        }
+        let conn_req: std.bytes.Bytes = egress.socksdial.build_connect("example.com", 443u16)?
+        std.sys.Net.send(rfd, conn_req.view_of())?
+        tmp.clear()
+        while tmp.len() < 10 {
+            let n: u64 = std.sys.Net.recv_upto(rfd, mut tmp, 10 - tmp.len()) ?? 0u64
+            if n == 0 { break }
+        }
+        let rep_code: u8 = if tmp.len() >= 2 { tmp.view_of()[1] } else { 0xffu8 }
+        (chosen, rep_code)
+    } catch {
+        _ => (0xffu8, 0xffu8),
+    }
+}
+
+test "SOCKS5 epoll reactor serves DirectSocks echo, half-close, netguard 0x02, and graceful shutdown" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc, egress.native.CoreNative, egress.wgtunnel.WgNative, egress.tor.TorNative, egress.async_dial.AsyncNative } {
+            provide { std.tasks.PoolTasks } {
+            let lo: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16)
+            let up_listener: std.os.Fd = std.sys.Net.listen(lo, std.sys.ListenOptions { backlog: 16 })?
+            defer std.sys.Net.close_quiet(move up_listener)
+            let up_port: u16 = std.sys.Net.local_port(up_listener)?
+            let up_raw: i32 = up_listener.borrow().raw_fd()
+
+            let scfg: egress.config.Socks5ProviderConfig = egress.config.Socks5ProviderConfig {
+                url: "socks5://127.0.0.1:$up_port",
+                scheme: "socks5",
+                host: "127.0.0.1",
+                port: up_port,
+                host_port: "127.0.0.1:$up_port",
+                username: "",
+                password: "",
+                country: "de",
+                city: "de-fra",
+                sessions: 0,
+            }
+            let specs: Vec<egress.pool.SlotSpec> = egress.pool.specs_from_direct_socks("mock", scfg)
+            let entries: Vec<egress.pool.EntrySpec> = []
+            let guard: egress.netguard.Guard = egress.netguard.Guard.default_guard()
+            let allow: egress.netguard.IpAllowlist = egress.netguard.IpAllowlist.new(["127.0.0.1/32"])?
+            let bound: egress.proxy_core.BoundListeners = egress.proxy_core.bind_reuseport_listeners(lo, 2u64, 64u32)?
+            let proxy_addr: std.sys.SocketAddr = bound.addr
+            let pool: egress.pool.Pool = egress.pool.Pool.new_with_specs(specs, entries, egress.pool.PoolOptions.default())
+            let pool_metrics: egress.pool.Pool = pool.share()
+            defer egress.pool.Pool.release(move pool_metrics)
+            let deps: egress.proxy_core.ProxyDeps = egress.proxy_core.ProxyDeps.new(
+                move pool,
+                move guard,
+                move allow,
+                egress.proxy_core.ProxyConfig {},
+            )
+            let (sh_handle, sh_tok): (egress.proxy_core.ShutdownHandle, egress.proxy_core.ShutdownToken) = egress.proxy_core.shutdown_pair()
+
+            let srv_ch: std.sync.Channel<egress.proxy_core.ListenersJob> =
+                std.sync.Channel.unbounded<egress.proxy_core.ListenersJob>()
+            defer std.sync.Channel.close_drain<egress.proxy_core.ListenersJob>(move srv_ch) { move j =>
+                egress.proxy_core.ListenersJob.release(move j)
+            }
+            let ljob: egress.proxy_core.ListenersJob = egress.proxy_core.ListenersJob.new(
+                move bound,
+                move deps,
+                move sh_tok,
+            )
+            match srv_ch.try_send(move ljob) {
+                .Ok(_) => (),
+                .Err(.Closed { item: j2 }) => egress.proxy_core.ListenersJob.release(move j2),
+                .Err(.Full { item: j2 }) => egress.proxy_core.ListenersJob.release(move j2),
+            }
+
+            let (up_ok, echo_ok, rej_code): (bool, bool, u8) = scope {
+                let up = fork { run_mock_upstream_socks5_echo(up_raw) }
+                let srv = fork { serve_socks5_listeners_job(srv_ch) }
+
+                let (eok, rcode): (bool, u8) = run_socks5_e2e_client(proxy_addr)
+                egress.proxy_core.ShutdownHandle.trigger(move sh_handle)
+
+                std.tasks.Task.join_ok(move srv)
+                let uok: bool = std.tasks.Task.join_ok(move up)
+                (uok, eok, rcode)
+            }
+            assert up_ok
+            assert echo_ok
+            assert rej_code == REP_NOT_ALLOWED
+            let mtext: str = pool_metrics.render_metrics()
+            assert mtext.contains("global_egress_request_results_total{result=\"upstream_failure\",country=\"none\",entry=\"none\"} 1\n")
+            }
+        }
+    }
+}
+
+test "SOCKS5 RFC 1929 checks password only and rejects bad/missing policy at CONNECT with 0x02" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc, egress.native.CoreNative, egress.wgtunnel.WgNative, egress.tor.TorNative, egress.async_dial.AsyncNative } {
+            provide { std.tasks.PoolTasks } {
+                let lo: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16)
+                let guard: egress.netguard.Guard = egress.netguard.Guard.default_guard()
+                let allow: egress.netguard.IpAllowlist = egress.netguard.IpAllowlist.new(["127.0.0.1/32"])?
+                let bound: egress.proxy_core.BoundListeners = egress.proxy_core.bind_reuseport_listeners(lo, 1u64, 32u32)?
+                let proxy_addr: std.sys.SocketAddr = bound.addr
+                let pool: egress.pool.Pool = egress.pool.Pool.new_with_specs([], [], egress.pool.PoolOptions.default())
+                let deps: egress.proxy_core.ProxyDeps = egress.proxy_core.ProxyDeps.new(
+                    move pool,
+                    move guard,
+                    move allow,
+                    egress.proxy_core.ProxyConfig {
+                        password: "",
+                        require_auth: false,
+                        require_policy: true,
+                    },
+                )
+                let (sh_handle, sh_tok): (egress.proxy_core.ShutdownHandle, egress.proxy_core.ShutdownToken) = egress.proxy_core.shutdown_pair()
+                let srv_ch: std.sync.Channel<egress.proxy_core.ListenersJob> =
+                    std.sync.Channel.unbounded<egress.proxy_core.ListenersJob>()
+                defer std.sync.Channel.close_drain<egress.proxy_core.ListenersJob>(move srv_ch) { move j =>
+                    egress.proxy_core.ListenersJob.release(move j)
+                }
+                let ljob: egress.proxy_core.ListenersJob = egress.proxy_core.ListenersJob.new(
+                    move bound,
+                    move deps,
+                    move sh_tok,
+                )
+                match srv_ch.try_send(move ljob) {
+                    .Ok(_) => (),
+                    .Err(.Closed { item: j2 }) => egress.proxy_core.ListenersJob.release(move j2),
+                    .Err(.Full { item: j2 }) => egress.proxy_core.ListenersJob.release(move j2),
+                }
+
+                let (noauth_res, empty_user_res, bad_pol_res): ((u8, u8), (u8, u8), (u8, u8)) = scope {
+                    let srv = fork { serve_socks5_listeners_job(srv_ch) }
+                    // 1. No-auth greeting accepted (0x00) when require_policy=true & must_auth=false; CONNECT rejected 0x02.
+                    let r1: (u8, u8) = run_socks5_noauth_policy_probe(proxy_addr)
+                    // 2. RFC 1929 empty username accepted at auth (0x00), then CONNECT rejected 0x02 (policy required).
+                    let r2: (u8, u8) = run_socks5_auth_then_connect(proxy_addr, "", "ignored")
+                    // 3. RFC 1929 invalid policy syntax accepted at auth (0x00), then CONNECT rejected 0x02.
+                    let r3: (u8, u8) = run_socks5_auth_then_connect(proxy_addr, "boguskey=1", "ignored")
+                    egress.proxy_core.ShutdownHandle.trigger(move sh_handle)
+                    std.tasks.Task.join_ok(move srv)
+                    (r1, r2, r3)
+                }
+                assert noauth_res == (METHOD_NO_AUTH, REP_NOT_ALLOWED)
+                assert empty_user_res == (0x00u8, REP_NOT_ALLOWED)
+                assert bad_pol_res == (0x00u8, REP_NOT_ALLOWED)
+            }
+        }
+    }
+}
+
+/// Loopback mock upstream SOCKS5 server that completes greeting + CONNECT read, then hangs
+/// without replying until the proxy aborts and closes the upstream socket (returns `true` on EOF).
+priv fn run_mock_upstream_socks5_hang_until_eof(lraw: i32) -> bool needs { std.sys.Net } {
+    let lfd: std.os.Fd = std.os.from_raw(lraw)
+    let acc: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(lfd)
+    let _ = std.os.into_raw(move lfd)
+    let .Ok(cfd) = acc else { return false }
+    defer std.sys.Net.close_quiet(move cfd)
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    while buf.len() < 3 {
+        let n: u64 = std.sys.Net.recv_upto(cfd, mut buf, 3 - buf.len()) ?? 0u64
+        if n == 0u64 { return true }
+    }
+    if (try std.sys.Net.send(cfd, [5u8, 0u8])).is_err() { return true }
+
+    buf.clear()
+    loop {
+        if (try parse_connect_request(buf.view_of())) is .Ok(.Complete { .. }) {
+            break
+        }
+        let n: u64 = std.sys.Net.recv_upto(cfd, mut buf, 256) ?? 0u64
+        if n == 0u64 { return true }
+    }
+
+    // Hold upstream SOCKS5 CONNECT open until proxy closes it on client disconnect.
+    let sink: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    loop {
+        sink.clear()
+        let n: u64 = std.sys.Net.recv_upto(cfd, mut sink, 64) ?? 0u64
+        if n == 0u64 { return true }
+    }
+}
+
+/// Loopback mock upstream SOCKS5 server that delays 60 ms before replying `REP_SUCCEEDED`,
+/// then echoes all payload until EOF (tests pipelined bytes arriving mid-dial).
+priv fn run_mock_upstream_socks5_delayed_echo(lraw: i32) -> bool needs { std.sys.Net, egress.native.CoreNative } {
+    let lfd: std.os.Fd = std.os.from_raw(lraw)
+    let acc: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(lfd)
+    let _ = std.os.into_raw(move lfd)
+    let .Ok(cfd) = acc else { return false }
+    defer std.sys.Net.close_quiet(move cfd)
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    while buf.len() < 3 {
+        let n: u64 = std.sys.Net.recv_upto(cfd, mut buf, 3 - buf.len()) ?? 0u64
+        if n == 0u64 { return false }
+    }
+    if (try std.sys.Net.send(cfd, [5u8, 0u8])).is_err() { return false }
+
+    buf.clear()
+    let trail_start: u64 = 0u64
+    loop {
+        if (try parse_connect_request(buf.view_of())) is .Ok(.Complete { consumed, .. }) {
+            trail_start = consumed
+            break
+        }
+        let n: u64 = std.sys.Net.recv_upto(cfd, mut buf, 256) ?? 0u64
+        if n == 0u64 { return false }
+    }
+
+    egress.native.sleep_ms(60i64)
+    let reply: std.bytes.Bytes = build_reply(
+        REP_SUCCEEDED,
+        .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 443u16)),
+    )
+    if (try std.sys.Net.send(cfd, reply.view_of())).is_err() { return false }
+    if buf.len() > trail_start {
+        if (try std.sys.Net.send(cfd, buf.view_of()[trail_start..buf.len()])).is_err() { return false }
+    }
+
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+    loop {
+        chunk.clear()
+        let n: u64 = std.sys.Net.recv_upto(cfd, mut chunk, 1024) ?? 0u64
+        if n == 0u64 { break }
+        if (try std.sys.Net.send(cfd, chunk.view_of())).is_err() { return false }
+    }
+    let _ = try std.sys.Net.shutdown_write(cfd)
+    true
+}
+
+priv fn run_socks5_pipelined_mid_dial_client(proxy_addr: std.sys.SocketAddr) -> bool needs { std.sys.Net, egress.native.CoreNative } {
+    try {
+        let cfd: std.os.Fd = std.sys.Net.connect(proxy_addr, .None)?
+        defer std.sys.Net.close_quiet(move cfd)
+        // Greeting (RFC 1929)
+        std.sys.Net.send(cfd, [5u8, 1u8, 2u8])?
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+        while tmp.len() < 2 {
+            let n: u64 = std.sys.Net.recv_upto(cfd, mut tmp, 2 - tmp.len()) ?? 0u64
+            if n == 0u64 { return false }
+        }
+        if tmp.view_of()[1] != 2u8 { return false }
+        // Auth: cc=de / secret
+        let auth: std.bytes.Bytes = egress.socksdial.build_userpass_auth(egress.socksdial.SocksAuth {
+            username: "cc=de",
+            password: "secret",
+        })?
+        std.sys.Net.send(cfd, auth.view_of())?
+        tmp.clear()
+        while tmp.len() < 2 {
+            let n: u64 = std.sys.Net.recv_upto(cfd, mut tmp, 2 - tmp.len()) ?? 0u64
+            if n == 0u64 { return false }
+        }
+        if tmp.view_of()[1] != 0u8 { return false }
+        // CONNECT
+        let req: std.bytes.Bytes = egress.socksdial.build_connect("target.bench.invalid", 443u16)?
+        std.sys.Net.send(cfd, req.view_of())?
+
+        // Wait until proxy is parked in .Dialing watching client_fd Readable,
+        // then pipeline application bytes while upstream dial is still in flight.
+        egress.native.sleep_ms(15i64)
+        let payload: [u8] = b"pipelined-socks5"
+        std.sys.Net.send(cfd, payload)?
+
+        let want: u64 = 10u64 + payload.len()
+        let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want)
+        while rx.len() < want {
+            let n: u64 = std.sys.Net.recv_upto(cfd, mut rx, want - rx.len()) ?? 0u64
+            if n == 0u64 { break }
+        }
+        let _ = try std.sys.Net.shutdown_write(cfd)
+        rx.len() == want
+            && rx.view_of()[0] == 5u8
+            && rx.view_of()[1] == 0u8
+            && rx.view_of()[10..want] == payload
+    } catch {
+        _ => false,
+    }
+}
+
+test "SOCKS5 cancels in-flight dial on client disconnect with 0 failures and 0 timeout metrics" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc, egress.native.CoreNative, egress.wgtunnel.WgNative, egress.tor.TorNative, egress.async_dial.AsyncNative } {
+            provide { std.tasks.PoolTasks } {
+                let lo: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16)
+                let up_listener: std.os.Fd = std.sys.Net.listen(lo, std.sys.ListenOptions { backlog: 16 })?
+                defer std.sys.Net.close_quiet(move up_listener)
+                let up_port: u16 = std.sys.Net.local_port(up_listener)?
+                let up_raw: i32 = up_listener.borrow().raw_fd()
+
+                let scfg: egress.config.Socks5ProviderConfig = egress.config.Socks5ProviderConfig {
+                    url: "socks5://127.0.0.1:$up_port",
+                    scheme: "socks5",
+                    host: "127.0.0.1",
+                    port: up_port,
+                    host_port: "127.0.0.1:$up_port",
+                    username: "",
+                    password: "",
+                    country: "de",
+                    city: "de-fra",
+                    sessions: 1,
+                }
+                let specs: Vec<egress.pool.SlotSpec> = egress.pool.specs_from_direct_socks("mock", scfg)
+                let entries: Vec<egress.pool.EntrySpec> = []
+                let guard: egress.netguard.Guard = egress.netguard.Guard.default_guard()
+                let allow: egress.netguard.IpAllowlist = egress.netguard.IpAllowlist.new(["127.0.0.1/32"])?
+                let bound: egress.proxy_core.BoundListeners = egress.proxy_core.bind_reuseport_listeners(lo, 1u64, 32u32)?
+                let proxy_addr: std.sys.SocketAddr = bound.addr
+                let pool: egress.pool.Pool = egress.pool.Pool.new_with_specs(specs, entries, egress.pool.PoolOptions.default())
+                let pool_obs: egress.pool.Pool = pool.share()
+                defer egress.pool.Pool.release(move pool_obs)
+                let deps: egress.proxy_core.ProxyDeps = egress.proxy_core.ProxyDeps.new(
+                    move pool,
+                    move guard,
+                    move allow,
+                    egress.proxy_core.ProxyConfig {
+                        password: "secret",
+                        require_auth: true,
+                        require_policy: true,
+                        dial_timeout_ns: 30_000_000_000u64,
+                        dial_attempts: 3u64,
+                    },
+                )
+                let (sh_handle, sh_tok): (egress.proxy_core.ShutdownHandle, egress.proxy_core.ShutdownToken) = egress.proxy_core.shutdown_pair()
+                let srv_ch: std.sync.Channel<egress.proxy_core.ListenersJob> =
+                    std.sync.Channel.unbounded<egress.proxy_core.ListenersJob>()
+                defer std.sync.Channel.close_drain<egress.proxy_core.ListenersJob>(move srv_ch) { move j =>
+                    egress.proxy_core.ListenersJob.release(move j)
+                }
+                let ljob: egress.proxy_core.ListenersJob = egress.proxy_core.ListenersJob.new(
+                    move bound,
+                    move deps,
+                    move sh_tok,
+                )
+                match srv_ch.try_send(move ljob) {
+                    .Ok(_) => (),
+                    .Err(.Closed { item: j2 }) => egress.proxy_core.ListenersJob.release(move j2),
+                    .Err(.Full { item: j2 }) => egress.proxy_core.ListenersJob.release(move j2),
+                }
+
+                let (up_ok, saw_lease, released_lease, elapsed_ns): (bool, bool, bool, u64) = scope {
+                    let up = fork { run_mock_upstream_socks5_hang_until_eof(up_raw) }
+                    let srv = fork { serve_socks5_listeners_job(srv_ch) }
+
+                    let saw: bool = false
+                    let rel: bool = false
+                    let t_cancel: u64 = 0u64
+                    let t_done: u64 = 0u64
+                    match (try std.sys.Net.connect(proxy_addr, .None)) {
+                        .Ok(cfd) => {
+                            let _ = try std.sys.Net.send(cfd, [5u8, 1u8, 2u8])
+                            let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+                            while tmp.len() < 2 {
+                                let n: u64 = std.sys.Net.recv_upto(cfd, mut tmp, 2 - tmp.len()) ?? 0u64
+                                if n == 0u64 { break }
+                            }
+                            if (try egress.socksdial.build_userpass_auth(egress.socksdial.SocksAuth {
+                                username: "cc=de",
+                                password: "secret",
+                            })) is .Ok(auth) {
+                                let _ = try std.sys.Net.send(cfd, auth.view_of())
+                            }
+                            tmp.clear()
+                            while tmp.len() < 2 {
+                                let n: u64 = std.sys.Net.recv_upto(cfd, mut tmp, 2 - tmp.len()) ?? 0u64
+                                if n == 0u64 { break }
+                            }
+                            if (try egress.socksdial.build_connect("target.bench.invalid", 443u16)) is .Ok(req) {
+                                let _ = try std.sys.Net.send(cfd, req.view_of())
+                            }
+                            for _ in 0..200u64 {
+                                if pool_obs.stats().active_leases == 1u64 {
+                                    saw = true
+                                    break
+                                }
+                                egress.native.sleep_ms(5i64)
+                            }
+                            egress.native.sleep_ms(20i64)
+                            t_cancel = std.sys.Clock.now()
+                            std.sys.Net.close_quiet(move cfd)
+                            for _ in 0..400u64 {
+                                if pool_obs.stats().active_leases == 0u64 {
+                                    rel = true
+                                    break
+                                }
+                                egress.native.sleep_ms(5i64)
+                            }
+                            t_done = std.sys.Clock.now()
+                        }
+                        .Err(_) => (),
+                    }
+
+                    egress.proxy_core.ShutdownHandle.trigger(move sh_handle)
+                    std.tasks.Task.join_ok(move srv)
+                    let uok: bool = std.tasks.Task.join_ok(move up)
+                    (uok, saw, rel, t_done.saturating_sub(t_cancel))
+                }
+
+                assert up_ok
+                assert saw_lease
+                assert released_lease
+                assert elapsed_ns < 5_000_000_000u64
+                let st: egress.pool.Stats = pool_obs.stats()
+                assert st.active_leases == 0u64
+                assert st.failures == 0u64
+                let mtext: str = pool_obs.render_metrics()
+                assert !mtext.contains("global_egress_request_timeouts_total{")
+                assert !mtext.contains("result=\"timeout\"")
+            }
+        }
+    }
+}
+
+test "SOCKS5 preserves pipelined bytes sent while upstream dial is in flight" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc, egress.native.CoreNative, egress.wgtunnel.WgNative, egress.tor.TorNative, egress.async_dial.AsyncNative } {
+            provide { std.tasks.PoolTasks } {
+                let lo: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16)
+                let up_listener: std.os.Fd = std.sys.Net.listen(lo, std.sys.ListenOptions { backlog: 16 })?
+                defer std.sys.Net.close_quiet(move up_listener)
+                let up_port: u16 = std.sys.Net.local_port(up_listener)?
+                let up_raw: i32 = up_listener.borrow().raw_fd()
+
+                let scfg: egress.config.Socks5ProviderConfig = egress.config.Socks5ProviderConfig {
+                    url: "socks5://127.0.0.1:$up_port",
+                    scheme: "socks5",
+                    host: "127.0.0.1",
+                    port: up_port,
+                    host_port: "127.0.0.1:$up_port",
+                    username: "",
+                    password: "",
+                    country: "de",
+                    city: "de-fra",
+                    sessions: 1,
+                }
+                let specs: Vec<egress.pool.SlotSpec> = egress.pool.specs_from_direct_socks("mock", scfg)
+                let entries: Vec<egress.pool.EntrySpec> = []
+                let guard: egress.netguard.Guard = egress.netguard.Guard.default_guard()
+                let allow: egress.netguard.IpAllowlist = egress.netguard.IpAllowlist.new(["127.0.0.1/32"])?
+                let bound: egress.proxy_core.BoundListeners = egress.proxy_core.bind_reuseport_listeners(lo, 1u64, 32u32)?
+                let proxy_addr: std.sys.SocketAddr = bound.addr
+                let pool: egress.pool.Pool = egress.pool.Pool.new_with_specs(specs, entries, egress.pool.PoolOptions.default())
+                let deps: egress.proxy_core.ProxyDeps = egress.proxy_core.ProxyDeps.new(
+                    move pool,
+                    move guard,
+                    move allow,
+                    egress.proxy_core.ProxyConfig {
+                        password: "secret",
+                        require_auth: true,
+                        require_policy: true,
+                    },
+                )
+                let (sh_handle, sh_tok): (egress.proxy_core.ShutdownHandle, egress.proxy_core.ShutdownToken) = egress.proxy_core.shutdown_pair()
+                let srv_ch: std.sync.Channel<egress.proxy_core.ListenersJob> =
+                    std.sync.Channel.unbounded<egress.proxy_core.ListenersJob>()
+                defer std.sync.Channel.close_drain<egress.proxy_core.ListenersJob>(move srv_ch) { move j =>
+                    egress.proxy_core.ListenersJob.release(move j)
+                }
+                let ljob: egress.proxy_core.ListenersJob = egress.proxy_core.ListenersJob.new(
+                    move bound,
+                    move deps,
+                    move sh_tok,
+                )
+                match srv_ch.try_send(move ljob) {
+                    .Ok(_) => (),
+                    .Err(.Closed { item: j2 }) => egress.proxy_core.ListenersJob.release(move j2),
+                    .Err(.Full { item: j2 }) => egress.proxy_core.ListenersJob.release(move j2),
+                }
+
+                let (up_ok, pipe_ok): (bool, bool) = scope {
+                    let up = fork { run_mock_upstream_socks5_delayed_echo(up_raw) }
+                    let srv = fork { serve_socks5_listeners_job(srv_ch) }
+
+                    let pok: bool = run_socks5_pipelined_mid_dial_client(proxy_addr)
+                    egress.proxy_core.ShutdownHandle.trigger(move sh_handle)
+                    std.tasks.Task.join_ok(move srv)
+                    let uok: bool = std.tasks.Task.join_ok(move up)
+                    (uok, pok)
+                }
+
+                assert up_ok
+                assert pipe_ok
+            }
+        }
+    }
+}

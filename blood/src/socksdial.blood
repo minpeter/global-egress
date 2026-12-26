@@ -1,0 +1,1351 @@
+/// Minimal async/non-blocking SOCKS5 client supporting no-auth (`0x00`) and RFC 1929
+/// username/password (`0x02`) authentication over TCP sockets (`egress.socksdial`).
+///
+/// Exact behavioral port of Rust `src/socksdial.rs`, providing:
+/// - `SocksAuth`, `SocksIoKind`, `SocksDialError` (`DestinationRefused` for REP `0x02..=0x06`,
+///   `ConnectTimeout`, `ProxyReply`, `Proxy`, `Timeout`), `proved_proxy_alive`, and `io_error_kind`
+/// - Pure frame encoders/decoders (`build_greeting*`, `build_userpass_auth*`, `build_connect*`,
+///   `parse_greeting_reply`, `parse_auth_reply`, `parse_connect_reply`)
+/// - Non-blocking `SocksDialMachine` state machine for epoll reactors (zero blocking, preserves
+///   any trailing payload bytes received alongside the SOCKS5 reply)
+/// - Polled `negotiate_nonblocking`, `negotiate_on_raw_fd`, and `dial_socks5` helpers with
+///   monotonic timeout enforcement and distinct `Timeout` vs `ConnectTimeout` classification
+namespace egress.socksdial
+
+pub const VERSION: u8 = 0x05u8
+pub const METHOD_NO_AUTH: u8 = 0x00u8
+pub const METHOD_USER_PASS: u8 = 0x02u8
+pub const METHOD_NO_ACCEPTABLE: u8 = 0xffu8
+pub const AUTH_VERSION: u8 = 0x01u8
+pub const AUTH_SUCCESS: u8 = 0x00u8
+pub const CMD_CONNECT: u8 = 0x01u8
+pub const ATYP_IPV4: u8 = 0x01u8
+pub const ATYP_DOMAIN: u8 = 0x03u8
+pub const ATYP_IPV6: u8 = 0x04u8
+pub const REPLY_SUCCESS: u8 = 0x00u8
+
+/// Maximum bytes read into the handshake receive buffer during SOCKS5 CONNECT reply.
+/// Largest valid SOCKS5 reply is 4 + 1 + 255 + 2 = 262 bytes; extra bytes are trailing payload.
+priv const MAX_HANDSHAKE_RX_CHUNK: u64 = 512u64
+
+/// Optional RFC 1929 credentials for an upstream SOCKS5 proxy.
+/// Intentionally omits `Show` so credentials are never printed in diagnostics.
+@derive(Eq)
+pub struct SocksAuth {
+    pub username: str,
+    pub password: str,
+}
+
+/// Coarse I/O error classification matching Rust `std::io::ErrorKind` variants returned
+/// by `SocksDialError::io_error_kind`.
+@derive(Copy, Eq, Show)
+pub enum SocksIoKind {
+    PermissionDenied,
+    NetworkUnreachable,
+    HostUnreachable,
+    ConnectionRefused,
+    TimedOut,
+    Other,
+}
+
+/// Errors produced while negotiating a SOCKS5 CONNECT handshake.
+@derive(Eq, Show)
+pub enum SocksDialError {
+    /// The SOCKS5 proxy answered cleanly (proving the path to the proxy is alive),
+    /// but refused the requested target destination (REP `0x02..=0x06`).
+    DestinationRefused { code: u8, msg: str },
+    /// Timed out waiting for the proxy's CONNECT reply after greeting (and
+    /// authentication, if any) already succeeded, proving the path to the proxy
+    /// is alive.
+    ConnectTimeout,
+    /// The SOCKS5 proxy responded cleanly to greeting/auth and returned a valid
+    /// RFC 1928 non-destination error reply (e.g. `0x01 general failure`,
+    /// `0x07 command not supported`, `0x08 address type not supported`), proving
+    /// the path to the proxy itself is alive.
+    ProxyReply { code: u8, msg: str },
+    /// Transport, protocol, or authentication error with the proxy itself.
+    Proxy { msg: str },
+    /// Timed out before the proxy completed greeting/authentication.
+    Timeout,
+}
+
+/// Reports whether the error was a destination refusal rather than an entry/proxy fault.
+@inline
+pub fn SocksDialError.is_destination_refused(e: SocksDialError) -> bool {
+    e is .DestinationRefused { .. }
+}
+
+/// Reports whether the SOCKS5 proxy responded cleanly to the initial handshake
+/// before failing to connect to the destination, proving the path to the proxy
+/// itself is alive.
+@inline
+pub fn SocksDialError.proved_proxy_alive(e: SocksDialError) -> bool {
+    e is .DestinationRefused { .. } | .ConnectTimeout | .ProxyReply { .. }
+}
+
+/// Maps the SOCKS5 error to the closest `SocksIoKind` (matching Rust
+/// `SocksDialError::io_error_kind`) so downstream HTTP/SOCKS5 listeners, metrics,
+/// and redacted logs preserve destination failure semantics instead of collapsing
+/// them into `Other`.
+pub fn SocksDialError.io_error_kind(e: SocksDialError) -> SocksIoKind {
+    match e {
+        .Timeout | .ConnectTimeout => .TimedOut,
+        .DestinationRefused { code, msg } => {
+            if code == 0x02u8 || (code == 0u8 && msg == "connection not allowed") {
+                .PermissionDenied
+            } else if code == 0x03u8 || (code == 0u8 && msg == "network unreachable") {
+                .NetworkUnreachable
+            } else if code == 0x04u8 || (code == 0u8 && msg == "host unreachable") {
+                .HostUnreachable
+            } else if code == 0x05u8 || (code == 0u8 && msg == "connection refused") {
+                .ConnectionRefused
+            } else if code == 0x06u8 || (code == 0u8 && msg == "TTL expired") {
+                .TimedOut
+            } else {
+                .Other
+            }
+        }
+        .ProxyReply { .. } | .Proxy { .. } => .Other,
+    }
+}
+
+/// Maps the SOCKS5 error's `io_error_kind()` to its RFC 1928 reply code
+/// (`0x02..=0x06`, or `0x01` for `Other`).
+pub fn SocksDialError.io_error_kind_code(e: SocksDialError) -> u8 {
+    match e.io_error_kind() {
+        .PermissionDenied => 0x02u8,
+        .NetworkUnreachable => 0x03u8,
+        .HostUnreachable => 0x04u8,
+        .ConnectionRefused => 0x05u8,
+        .TimedOut => 0x06u8,
+        .Other => 0x01u8,
+    }
+}
+
+/// Human-readable error message without leaking credentials.
+pub fn SocksDialError.message(e: SocksDialError) -> str {
+    match e {
+        .DestinationRefused { msg, .. } => "socksdial: destination refused: $msg",
+        .ConnectTimeout => "socksdial: destination connect timed out",
+        .ProxyReply { msg, .. } => "socksdial: $msg",
+        .Proxy { msg } => "socksdial: $msg",
+        .Timeout => "socksdial: negotiation timed out",
+    }
+}
+
+/// Maps an RFC 1928 reply code (`REP`) to its human-readable description.
+pub fn reply_message(code: u8) -> str {
+    match code {
+        0x01u8 => "general failure",
+        0x02u8 => "connection not allowed",
+        0x03u8 => "network unreachable",
+        0x04u8 => "host unreachable",
+        0x05u8 => "connection refused",
+        0x06u8 => "TTL expired",
+        0x07u8 => "command not supported",
+        0x08u8 => "address type not supported",
+        _ => "unknown error",
+    }
+}
+
+/// Reports whether an RFC 1928 reply code indicates destination refusal (`0x02..=0x06`).
+@inline
+pub fn is_destination_refused_code(code: u8) -> bool {
+    code >= 0x02u8 && code <= 0x06u8
+}
+
+/// Classifies a non-zero RFC 1928 reply code into `DestinationRefused` (`0x02..=0x06`)
+/// vs `ProxyReply` (`0x01`, `0x07`, `0x08`, etc.), both proving the proxy is alive.
+pub fn classify_reply_error(code: u8) -> SocksDialError {
+    let msg: str = reply_message(code)
+    if is_destination_refused_code(code) {
+        .DestinationRefused { code, msg }
+    } else {
+        .ProxyReply { code, msg }
+    }
+}
+
+/// Outcome of an incremental frame parse over a buffered prefix.
+@derive(Copy, Eq, Show)
+pub enum FrameStep {
+    NeedMore,
+    Complete { consumed: u64 },
+}
+
+/// Validates RFC 1929 credential lengths (`1..=255` bytes each).
+priv fn validate_auth(auth: SocksAuth) fails { SocksDialError } {
+    let ulen: u64 = auth.username.len()
+    let plen: u64 = auth.password.len()
+    if ulen == 0 || plen == 0 || ulen > 255 || plen > 255 {
+        fail .Proxy { msg: "username and password must be 1-255 bytes" }
+    }
+}
+
+/// Appends the 3-byte SOCKS5 client greeting into `out`.
+pub fn build_greeting_into(auth: Option<SocksAuth>, mut out: std.bytes.Bytes) fails { SocksDialError } {
+    match auth {
+        .Some(creds) => {
+            validate_auth(creds)?
+            out.push_byte(VERSION)
+            out.push_byte(1u8)
+            out.push_byte(METHOD_USER_PASS)
+        }
+        .None => {
+            out.push_byte(VERSION)
+            out.push_byte(1u8)
+            out.push_byte(METHOD_NO_AUTH)
+        }
+    }
+}
+
+/// Builds the 3-byte SOCKS5 client greeting.
+pub fn build_greeting(auth: Option<SocksAuth>) -> std.bytes.Bytes fails { SocksDialError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3)
+    build_greeting_into(auth, mut out)?
+    out
+}
+
+/// Appends an RFC 1929 username/password authentication frame into `out`.
+pub fn build_userpass_auth_into(auth: SocksAuth, mut out: std.bytes.Bytes) fails { SocksDialError } {
+    validate_auth(auth)?
+    let ub: [u8] = auth.username
+    let pb: [u8] = auth.password
+    out.push_byte(AUTH_VERSION)
+    out.push_byte(ub.len().to_u8())
+    out.push_bytes(ub)
+    out.push_byte(pb.len().to_u8())
+    out.push_bytes(pb)
+}
+
+/// Builds an RFC 1929 username/password authentication frame.
+pub fn build_userpass_auth(auth: SocksAuth) -> std.bytes.Bytes fails { SocksDialError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3 + auth.username.len() + auth.password.len())
+    build_userpass_auth_into(auth, mut out)?
+    out
+}
+
+/// Strips leading `[` and trailing `]` brackets from a host literal (matching Rust
+/// `host.trim_start_matches('[').trim_end_matches(']')`).
+priv fn strip_brackets(host: [u8]) -> [u8] {
+    let start: u64 = 0
+    let end: u64 = host.len()
+    while start < end && host[start] == '[' {
+        start += 1
+    }
+    while end > start && host[end - 1] == ']' {
+        end -= 1
+    }
+    host[start..end]
+}
+
+/// Appends a SOCKS5 `CONNECT` request frame for `(host, port)` into `out`.
+///
+/// IPv4 and IPv6 literals are encoded with `ATYP_IPV4` / `ATYP_IPV6`; hostnames are sent
+/// unresolved (`ATYP_DOMAIN`) so DNS resolution occurs at the exit proxy.
+pub fn build_connect_into(host: str, port: u16, mut out: std.bytes.Bytes) fails { SocksDialError } {
+    if port == 0u16 {
+        fail .Proxy { msg: "invalid port 0" }
+    }
+    let clean: [u8] = strip_brackets(host)
+    out.push_byte(VERSION)
+    out.push_byte(CMD_CONNECT)
+    out.push_byte(0x00u8)
+    let ip_res: Result<std.sys.IpAddr, std.Malformed> = try std.sys.IpAddr.parse_bytes(clean)
+    match ip_res {
+        .Ok(.V4(v4)) => {
+            out.push_byte(ATYP_IPV4)
+            let octs: [u8; 4] = v4.octets()
+            out.push_bytes(octs[0..4])
+        }
+        .Ok(.V6(v6)) => {
+            out.push_byte(ATYP_IPV6)
+            let octs: [u8; 16] = v6.octets()
+            out.push_bytes(octs[0..16])
+        }
+        .Err(_) => {
+            let n: u64 = clean.len()
+            if n == 0 || n > 255 {
+                fail .Proxy { msg: "invalid host name length for SOCKS5: $n" }
+            }
+            out.push_byte(ATYP_DOMAIN)
+            out.push_byte(n.to_u8())
+            out.push_bytes(clean)
+        }
+    }
+    out.push_u16_be(port)
+}
+
+/// Builds a SOCKS5 `CONNECT` request frame for `(host, port)`.
+pub fn build_connect(host: str, port: u16) -> std.bytes.Bytes fails { SocksDialError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(7 + host.len())
+    build_connect_into(host, port, mut out)?
+    out
+}
+
+/// Incrementally parses the 2-byte server method-selection reply.
+pub fn parse_greeting_reply(buf: [u8], has_auth: bool) -> FrameStep fails { SocksDialError } {
+    if buf.len() < 2 {
+        return .NeedMore
+    }
+    if buf[0] != VERSION {
+        let ver: u8 = buf[0]
+        fail .Proxy { msg: "proxy answered SOCKS version $ver" }
+    }
+    let method: u8 = buf[1]
+    if method == METHOD_USER_PASS && has_auth {
+        return .Complete { consumed: 2 }
+    }
+    if method == METHOD_NO_AUTH && !has_auth {
+        return .Complete { consumed: 2 }
+    }
+    if method == METHOD_NO_AUTH && has_auth {
+        fail .Proxy { msg: "proxy selected unauthenticated access" }
+    }
+    fail .Proxy { msg: "proxy selected unsupported authentication method $method" }
+}
+
+/// Incrementally parses the 2-byte RFC 1929 authentication reply.
+pub fn parse_auth_reply(buf: [u8]) -> FrameStep fails { SocksDialError } {
+    if buf.len() < 2 {
+        return .NeedMore
+    }
+    if buf[0] != AUTH_VERSION || buf[1] != AUTH_SUCCESS {
+        fail .Proxy { msg: "proxy rejected username/password" }
+    }
+    .Complete { consumed: 2 }
+}
+
+/// Incrementally parses a SOCKS5 `CONNECT` reply frame.
+pub fn parse_connect_reply(buf: [u8]) -> FrameStep fails { SocksDialError } {
+    let n: u64 = buf.len()
+    if n < 4 {
+        return .NeedMore
+    }
+    if buf[0] != VERSION {
+        let ver: u8 = buf[0]
+        fail .Proxy { msg: "bad reply version $ver" }
+    }
+    if buf[1] != REPLY_SUCCESS {
+        fail classify_reply_error(buf[1])
+    }
+    let atyp: u8 = buf[3]
+    if atyp == ATYP_IPV4 {
+        if n < 10 { return .NeedMore }
+        return .Complete { consumed: 10 }
+    }
+    if atyp == ATYP_IPV6 {
+        if n < 22 { return .NeedMore }
+        return .Complete { consumed: 22 }
+    }
+    if atyp == ATYP_DOMAIN {
+        if n < 5 { return .NeedMore }
+        let dlen: u64 = buf[4].to_u64()
+        let total: u64 = 5 + dlen + 2
+        if n < total { return .NeedMore }
+        return .Complete { consumed: total }
+    }
+    fail .Proxy { msg: "unknown address type $atyp in reply" }
+}
+
+// ---------------------------------------------------------------------------
+// Non-blocking SOCKS5 client handshake state machine (for epoll reactors)
+// ---------------------------------------------------------------------------
+
+/// Phase of a non-blocking upstream SOCKS5 client handshake.
+@derive(Copy, Eq, Show)
+pub enum DialPhase {
+    SendGreeting,
+    RecvGreeting,
+    SendAuth,
+    RecvAuth,
+    SendConnect,
+    RecvConnect,
+    Done,
+}
+
+/// Non-blocking SOCKS5 client handshake driver.
+///
+/// Designed for event-driven `std.sys.Poll` reactors: never blocks, handles partial writes
+/// and partial reads cleanly, and preserves any extra bytes read right after the SOCKS5 reply
+/// (`take_trailing`) so server-speaks-first protocols never lose data.
+pub struct SocksDialMachine {
+    pub phase: DialPhase,
+    pub host: str,
+    pub port: u16,
+    pub auth: Option<SocksAuth>,
+    pub tx: std.bytes.Bytes,
+    pub tx_off: u64,
+    pub rx: std.bytes.Bytes,
+    pub rx_off: u64,
+}
+
+priv fn clone_opt_auth(auth: Option<SocksAuth>) -> Option<SocksAuth> {
+    match auth {
+        .Some(a) => .Some(SocksAuth {
+            username: a.username.clone(),
+            password: a.password.clone(),
+        }),
+        .None => .None,
+    }
+}
+
+/// Initializes a `SocksDialMachine`, validating `port` and credentials upfront and queuing
+/// the initial SOCKS5 greeting.
+pub fn SocksDialMachine.start(
+    host: str,
+    port: u16,
+    auth: Option<SocksAuth>,
+) -> SocksDialMachine fails { SocksDialError } {
+    if port == 0u16 {
+        fail .Proxy { msg: "invalid port 0" }
+    }
+    // Validate host upfront before doing network I/O.
+    let clean: [u8] = strip_brackets(host)
+    let is_ip: bool = (try std.sys.IpAddr.parse_bytes(clean)).is_ok()
+    if !is_ip && (clean.len() == 0 || clean.len() > 255) {
+        let hlen: u64 = clean.len()
+        fail .Proxy { msg: "invalid host name length for SOCKS5: $hlen" }
+    }
+    let tx: std.bytes.Bytes = build_greeting(auth)?
+    SocksDialMachine {
+        phase: .SendGreeting,
+        host: host.clone(),
+        port,
+        auth: clone_opt_auth(auth),
+        tx: move tx,
+        tx_off: 0,
+        rx: std.bytes.Bytes.with_capacity(64),
+        rx_off: 0,
+    }
+}
+
+/// Reports whether the handshake currently has outbound bytes to send.
+@inline
+pub fn SocksDialMachine.want_write(m: SocksDialMachine) -> bool {
+    m.tx_off < m.tx.len()
+}
+
+/// Reports whether the handshake is currently waiting for reply bytes from the proxy.
+@inline
+pub fn SocksDialMachine.want_read(m: SocksDialMachine) -> bool {
+    m.phase is .RecvGreeting | .RecvAuth | .RecvConnect
+}
+
+/// Reports whether the handshake has completed successfully.
+@inline
+pub fn SocksDialMachine.is_done(m: SocksDialMachine) -> bool {
+    m.phase is .Done
+}
+
+/// Reports whether the proxy already answered greeting (and authentication, if any),
+/// proving the path to the proxy is alive so subsequent timeouts classify as
+/// `ConnectTimeout` rather than `Timeout`.
+@inline
+pub fn SocksDialMachine.proxy_proved_alive(m: SocksDialMachine) -> bool {
+    m.phase is .SendConnect | .RecvConnect | .Done
+}
+
+/// Returns the timeout error corresponding to the machine's current handshake phase:
+/// `ConnectTimeout` once greeting/auth succeeded, `Timeout` before then.
+@inline
+pub fn SocksDialMachine.timeout_error(m: SocksDialMachine) -> SocksDialError {
+    if m.proxy_proved_alive() {
+        .ConnectTimeout
+    } else {
+        .Timeout
+    }
+}
+
+/// Returns the `std.sys.Interest` required for the next poll wait.
+@inline
+pub fn SocksDialMachine.interest(m: SocksDialMachine) -> std.sys.Interest {
+    if m.tx_off < m.tx.len() {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+}
+
+/// Advances `m.rx_off` by `n` bytes, resetting the buffer when fully consumed.
+priv fn consume_rx(mut m: SocksDialMachine, n: u64) {
+    m.rx_off += n
+    if m.rx_off >= m.rx.len() {
+        m.rx.clear()
+        m.rx_off = 0
+    }
+}
+
+/// Extracts any trailing upstream payload bytes that arrived after the SOCKS5 reply.
+pub fn SocksDialMachine.take_trailing(mut m: SocksDialMachine) -> std.bytes.Bytes {
+    let total: u64 = m.rx.len()
+    if m.rx_off >= total {
+        m.rx.clear()
+        m.rx_off = 0
+        return std.bytes.Bytes.new()
+    }
+    if m.rx_off == 0 {
+        let out: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut m.rx, std.bytes.Bytes.new())
+        return out
+    }
+    let rem: u64 = total - m.rx_off
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rem)
+    out.push_bytes(m.rx.view_of()[m.rx_off..total])
+    m.rx.clear()
+    m.rx_off = 0
+    out
+}
+
+/// Attempts one non-blocking write step; returns `true` if `m.tx` is completely drained,
+/// `false` on `WouldBlock`.
+/// Uses direct POSIX `std.os.send` on Linux/macOS to avoid `Net.Live.send_from`'s per-`EAGAIN`
+/// `fcntl(F_GETFL)` probe when running inside `PoolTasks`.
+priv fn flush_tx(mut m: SocksDialMachine, fd: std.os.Fd) -> bool needs { std.sys.Net, std.os.Libc } fails { SocksDialError } {
+    if std.os.target() is .Linux | .MacOs {
+        while m.tx_off < m.tx.len() {
+            let res: Result<u64, std.os.Errno> = try {
+                let n: u64 = std.os.send(fd, m.tx.view_of()[m.tx_off..m.tx.len()])?
+                .Ok(n)
+            } catch {
+                e => .Err(e),
+            }
+            match res {
+                .Ok(0u64) => fail .Proxy { msg: "unexpected zero write during SOCKS5 handshake" },
+                .Ok(n) => m.tx_off += n,
+                .Err(e) if e.code == std.os.EAGAIN => return false,
+                .Err(e) => {
+                    let ioe: std.sys.IoError = std.sys.io_of(e.code, "")
+                    fail .Proxy { msg: "write failed during SOCKS5 handshake: ${ioe.kind}" }
+                }
+            }
+        }
+        m.tx.clear()
+        m.tx_off = 0
+        return true
+    }
+    while m.tx_off < m.tx.len() {
+        let res: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, m.tx, m.tx_off)
+        match res {
+            .Ok(0u64) => fail .Proxy { msg: "unexpected zero write during SOCKS5 handshake" },
+            .Ok(n) => m.tx_off += n,
+            .Err(e) if e.kind is .WouldBlock => return false,
+            .Err(e) => fail .Proxy { msg: "write failed during SOCKS5 handshake: ${e.kind}" },
+        }
+    }
+    m.tx.clear()
+    m.tx_off = 0
+    true
+}
+
+/// Attempts one non-blocking read step into `m.rx`; returns `true` if new bytes arrived,
+/// `false` on `WouldBlock`.
+/// Uses direct POSIX `Bytes.read_from_fd_upto` on Linux/macOS to avoid `Net.Live.recv_upto`'s
+/// per-`EAGAIN` `fcntl(F_GETFL)` probe when running inside `PoolTasks`.
+priv fn fill_rx(mut m: SocksDialMachine, fd: std.os.Fd, max_bytes: u64) -> bool needs { std.sys.Net, std.os.Libc } fails { SocksDialError } {
+    if std.os.target() is .Linux | .MacOs {
+        let res: Result<u64, std.os.Errno> = try {
+            let n: u64 = m.rx.read_from_fd_upto(fd, max_bytes)?
+            .Ok(n)
+        } catch {
+            e => .Err(e),
+        }
+        return match res {
+            .Ok(0u64) => fail .Proxy { msg: "unexpected EOF during SOCKS5 handshake" },
+            .Ok(_) => true,
+            .Err(e) if e.code == std.os.EAGAIN => false,
+            .Err(e) => {
+                let ioe: std.sys.IoError = std.sys.io_of(e.code, "")
+                fail .Proxy { msg: "read failed during SOCKS5 handshake: ${ioe.kind}" }
+            }
+        }
+    }
+    let res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut m.rx, max_bytes)
+    match res {
+        .Ok(0u64) => fail .Proxy { msg: "unexpected EOF during SOCKS5 handshake" },
+        .Ok(_) => true,
+        .Err(e) if e.kind is .WouldBlock => false,
+        .Err(e) => fail .Proxy { msg: "read failed during SOCKS5 handshake: ${e.kind}" },
+    }
+}
+
+/// Drives the non-blocking SOCKS5 client handshake as far as possible without blocking.
+///
+/// Returns `true` when the handshake has succeeded (`m.phase is .Done`), or `false` when
+/// the socket returned `WouldBlock` and the caller should wait for `m.interest()`.
+pub fn SocksDialMachine.drive(
+    mut m: SocksDialMachine,
+    fd: std.os.Fd,
+) -> bool needs { std.sys.Net, std.os.Libc } fails { SocksDialError } {
+    loop {
+        match m.phase {
+            .Done => return true,
+            .SendGreeting => {
+                if !flush_tx(mut m, fd)? { return false }
+                m.phase = .RecvGreeting
+            }
+            .RecvGreeting => {
+                let unread: [u8] = m.rx.view_of()[m.rx_off..m.rx.len()]
+                let step: FrameStep = parse_greeting_reply(unread, m.auth.is_some())?
+                match step {
+                    .NeedMore => {
+                        if !fill_rx(mut m, fd, 64u64)? { return false }
+                    }
+                    .Complete { consumed } => {
+                        consume_rx(mut m, consumed)
+                        m.tx.clear()
+                        m.tx_off = 0
+                        match m.auth {
+                            .Some(creds) => {
+                                build_userpass_auth_into(creds, mut m.tx)?
+                                m.phase = .SendAuth
+                            }
+                            .None => {
+                                build_connect_into(m.host, m.port, mut m.tx)?
+                                m.phase = .SendConnect
+                            }
+                        }
+                    }
+                }
+            }
+            .SendAuth => {
+                if !flush_tx(mut m, fd)? { return false }
+                m.phase = .RecvAuth
+            }
+            .RecvAuth => {
+                let unread: [u8] = m.rx.view_of()[m.rx_off..m.rx.len()]
+                let step: FrameStep = parse_auth_reply(unread)?
+                match step {
+                    .NeedMore => {
+                        if !fill_rx(mut m, fd, 64u64)? { return false }
+                    }
+                    .Complete { consumed } => {
+                        consume_rx(mut m, consumed)
+                        m.tx.clear()
+                        m.tx_off = 0
+                        build_connect_into(m.host, m.port, mut m.tx)?
+                        m.phase = .SendConnect
+                    }
+                }
+            }
+            .SendConnect => {
+                if !flush_tx(mut m, fd)? { return false }
+                m.phase = .RecvConnect
+            }
+            .RecvConnect => {
+                let unread: [u8] = m.rx.view_of()[m.rx_off..m.rx.len()]
+                let step: FrameStep = parse_connect_reply(unread)?
+                match step {
+                    .NeedMore => {
+                        if !fill_rx(mut m, fd, MAX_HANDSHAKE_RX_CHUNK)? { return false }
+                    }
+                    .Complete { consumed } => {
+                        consume_rx(mut m, consumed)
+                        m.phase = .Done
+                        return true
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Attempts one non-blocking write step on a raw POSIX descriptor `fd` using `Libc.write`.
+priv fn flush_tx_raw(mut m: SocksDialMachine, fd: i32) -> bool needs { std.os.Libc } fails { SocksDialError } {
+    while m.tx_off < m.tx.len() {
+        let res: Result<i64, std.os.Errno> = try std.os.Libc.write(fd, m.tx.view_of()[m.tx_off..m.tx.len()])
+        match res {
+            .Ok(n) if n <= 0i64 => fail .Proxy { msg: "unexpected zero write during SOCKS5 handshake" },
+            .Ok(n) => m.tx_off += n.to_u64(),
+            .Err(e) if e.code == std.os.EINTR => continue,
+            .Err(e) if e.code == std.os.EAGAIN => return false,
+            .Err(e) => {
+                let ioe: std.sys.IoError = std.sys.io_of(e.code, "")
+                fail .Proxy { msg: "write failed during SOCKS5 handshake: ${ioe.kind}" }
+            }
+        }
+    }
+    m.tx.clear()
+    m.tx_off = 0
+    true
+}
+
+/// Attempts one non-blocking read step on a raw POSIX descriptor `fd` using `Libc.read`.
+priv fn fill_rx_raw(mut m: SocksDialMachine, fd: i32) -> bool needs { std.os.Libc } fails { SocksDialError } {
+    let tmp: [u8; 512] = [0u8; 512]
+    loop {
+        let res: Result<i64, std.os.Errno> = try std.os.Libc.read(fd, mut tmp)
+        match res {
+            .Ok(0i64) => fail .Proxy { msg: "unexpected EOF during SOCKS5 handshake" },
+            .Ok(n) if n > 0i64 => {
+                let got: u64 = n.to_u64()
+                m.rx.push_bytes(tmp[0..got])
+                return true
+            }
+            .Ok(_) => fail .Proxy { msg: "unexpected EOF during SOCKS5 handshake" },
+            .Err(e) if e.code == std.os.EINTR => continue,
+            .Err(e) if e.code == std.os.EAGAIN => return false,
+            .Err(e) => {
+                let ioe: std.sys.IoError = std.sys.io_of(e.code, "")
+                fail .Proxy { msg: "read failed during SOCKS5 handshake: ${ioe.kind}" }
+            }
+        }
+    }
+}
+
+/// Drives the non-blocking SOCKS5 client handshake on a raw POSIX descriptor `fd`
+/// (e.g., a WireGuard userspace `socketpair` fd) without needing `std.sys.Net`.
+pub fn SocksDialMachine.drive_raw(
+    mut m: SocksDialMachine,
+    fd: i32,
+) -> bool needs { std.os.Libc } fails { SocksDialError } {
+    loop {
+        match m.phase {
+            .Done => return true,
+            .SendGreeting => {
+                if !flush_tx_raw(mut m, fd)? { return false }
+                m.phase = .RecvGreeting
+            }
+            .RecvGreeting => {
+                let unread: [u8] = m.rx.view_of()[m.rx_off..m.rx.len()]
+                let step: FrameStep = parse_greeting_reply(unread, m.auth.is_some())?
+                match step {
+                    .NeedMore => {
+                        if !fill_rx_raw(mut m, fd)? { return false }
+                    }
+                    .Complete { consumed } => {
+                        consume_rx(mut m, consumed)
+                        m.tx.clear()
+                        m.tx_off = 0
+                        match m.auth {
+                            .Some(creds) => {
+                                build_userpass_auth_into(creds, mut m.tx)?
+                                m.phase = .SendAuth
+                            }
+                            .None => {
+                                build_connect_into(m.host, m.port, mut m.tx)?
+                                m.phase = .SendConnect
+                            }
+                        }
+                    }
+                }
+            }
+            .SendAuth => {
+                if !flush_tx_raw(mut m, fd)? { return false }
+                m.phase = .RecvAuth
+            }
+            .RecvAuth => {
+                let unread: [u8] = m.rx.view_of()[m.rx_off..m.rx.len()]
+                let step: FrameStep = parse_auth_reply(unread)?
+                match step {
+                    .NeedMore => {
+                        if !fill_rx_raw(mut m, fd)? { return false }
+                    }
+                    .Complete { consumed } => {
+                        consume_rx(mut m, consumed)
+                        m.tx.clear()
+                        m.tx_off = 0
+                        build_connect_into(m.host, m.port, mut m.tx)?
+                        m.phase = .SendConnect
+                    }
+                }
+            }
+            .SendConnect => {
+                if !flush_tx_raw(mut m, fd)? { return false }
+                m.phase = .RecvConnect
+            }
+            .RecvConnect => {
+                let unread: [u8] = m.rx.view_of()[m.rx_off..m.rx.len()]
+                let step: FrameStep = parse_connect_reply(unread)?
+                match step {
+                    .NeedMore => {
+                        if !fill_rx_raw(mut m, fd)? { return false }
+                    }
+                    .Complete { consumed } => {
+                        consume_rx(mut m, consumed)
+                        m.phase = .Done
+                        return true
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Polled standalone helpers (with monotonic timeout enforcement)
+// ---------------------------------------------------------------------------
+
+priv const SOCKSDIAL_POLL_TOKEN: std.sys.Token = std.sys.Token { raw: 1u64 }
+
+/// Runs a SOCKS5 `CONNECT` negotiation over an already-connected non-blocking raw POSIX
+/// file descriptor `fd` (e.g., a WireGuard `socketpair` fd) using `Libc.read`/`Libc.write`
+/// and `Libc.poll` with optional monotonic timeout `timeout_ns` (`0` = no timeout).
+///
+/// Timeouts before greeting/authentication finishes fail with `.Timeout`; timeouts after
+/// greeting/authentication succeeds fail with `.ConnectTimeout` (proving the proxy is alive).
+/// Returns any trailing payload bytes read immediately after the SOCKS5 reply.
+pub fn negotiate_on_raw_fd(
+    fd: i32,
+    host: str,
+    port: u16,
+    auth: Option<SocksAuth>,
+    timeout_ns: u64,
+) -> Vec<u8> needs { std.os.Libc, std.sys.Clock } fails { SocksDialError } {
+    let machine: SocksDialMachine = SocksDialMachine.start(host, port, auth)?
+    if machine.drive_raw(fd)? {
+        let trail: std.bytes.Bytes = machine.take_trailing()
+        return std.bytes.Bytes.into_vec(move trail)
+    }
+    let deadline: Option<u64> = if timeout_ns > 0 {
+        .Some(std.sys.Clock.now() + timeout_ns)
+    } else {
+        .None
+    }
+    loop {
+        let timeout_ms: i32 = match deadline {
+            .None => -1i32,
+            .Some(dl) => {
+                let now: u64 = std.sys.Clock.now()
+                if now >= dl {
+                    fail machine.timeout_error()
+                }
+                let rem_ns: u64 = dl - now
+                let rem_ms: u64 = (rem_ns + 999_999u64) / 1_000_000u64
+                if rem_ms > 2_147_483_647u64 {
+                    2_147_483_647i32
+                } else if rem_ms == 0u64 {
+                    1i32
+                } else {
+                    rem_ms.to_i32()
+                }
+            }
+        }
+        let ev: i16 = if machine.want_write() { std.os.POLLOUT } else { std.os.POLLIN }
+        let batch: std.os.PollBatch = std.os.poll_batch(fd, ev)
+        let waited: Result<i32, std.os.Errno> = try std.os.Libc.poll(
+            mut batch,
+            std.ffi.CNfds.from_u64(1u64),
+            timeout_ms,
+        )
+        match waited {
+            .Err(e) if e.code == std.os.EINTR => continue,
+            .Err(e) => {
+                let ioe: std.sys.IoError = std.sys.io_of(e.code, "")
+                fail .Proxy { msg: "poll failed: ${ioe.kind}" }
+            }
+            .Ok(0i32) => {
+                if deadline is .Some(dl) && std.sys.Clock.now() >= dl {
+                    fail machine.timeout_error()
+                }
+            }
+            .Ok(_) => {
+                if machine.drive_raw(fd)? {
+                    let trail: std.bytes.Bytes = machine.take_trailing()
+                    return std.bytes.Bytes.into_vec(move trail)
+                }
+            }
+        }
+    }
+}
+
+/// Runs a SOCKS5 `CONNECT` negotiation over an already-connected non-blocking socket `fd`
+/// with optional timeout `timeout_ns` (`0` = no timeout). Returns any trailing bytes read
+/// immediately after the SOCKS5 reply.
+pub fn negotiate_nonblocking(
+    fd: std.os.Fd,
+    host: str,
+    port: u16,
+    auth: Option<SocksAuth>,
+    timeout_ns: u64,
+) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { SocksDialError } {
+    let machine: SocksDialMachine = SocksDialMachine.start(host, port, auth)?
+    if machine.drive(fd)? {
+        return machine.take_trailing()
+    }
+    let deadline: Option<u64> = if timeout_ns > 0 {
+        .Some(std.sys.Clock.now() + timeout_ns)
+    } else {
+        .None
+    }
+    let poller: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        e => fail .Proxy { msg: "open poller failed: ${e.kind}" },
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+
+    let cur_interest: std.sys.Interest = machine.interest()
+    let reg_res: Result<(), std.sys.IoError> = try std.sys.Poll.register_fd(mut poller, fd.borrow(), SOCKSDIAL_POLL_TOKEN, cur_interest)
+    if reg_res is .Err(e) {
+        fail .Proxy { msg: "poll register failed: ${e.kind}" }
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4)
+
+    loop {
+        let wait_ns: Option<u64> = match deadline {
+            .None => .None,
+            .Some(dl) => {
+                let now: u64 = std.sys.Clock.now()
+                if now >= dl { fail machine.timeout_error() }
+                .Some(dl - now)
+            }
+        }
+        let waited: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut poller, mut events, wait_ns)
+        match waited {
+            .Err(e) => fail .Proxy { msg: "poll wait failed: ${e.kind}" },
+            .Ok(0u64) => {
+                if !poller.was_interrupted() {
+                    if deadline is .Some(dl) && std.sys.Clock.now() >= dl {
+                        fail machine.timeout_error()
+                    }
+                }
+            }
+            .Ok(_) => {
+                if machine.drive(fd)? {
+                    return machine.take_trailing()
+                }
+                let next_interest: std.sys.Interest = machine.interest()
+                if next_interest != cur_interest {
+                    let mod_res: Result<(), std.sys.IoError> = try std.sys.Poll.modify_fd(mut poller, fd.borrow(), SOCKSDIAL_POLL_TOKEN, next_interest)
+                    if mod_res is .Err(e) {
+                        fail .Proxy { msg: "poll modify failed: ${e.kind}" }
+                    }
+                    cur_interest = next_interest
+                }
+            }
+        }
+    }
+}
+
+/// Dials a remote SOCKS5 proxy at `proxy_addr` non-blockingly and negotiates a `CONNECT`
+/// tunnel to `(host, port)` within `timeout_ns` (`0` = no timeout).
+///
+/// Returns the connected non-blocking socket and any trailing upstream bytes.
+pub fn dial_socks5(
+    proxy_addr: std.sys.SocketAddr,
+    host: str,
+    port: u16,
+    auth: Option<SocksAuth>,
+    timeout_ns: u64,
+) -> (std.os.Fd, std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { SocksDialError } {
+    let deadline: Option<u64> = if timeout_ns > 0 {
+        .Some(std.sys.Clock.now() + timeout_ns)
+    } else {
+        .None
+    }
+    let started: std.os.TcpConnectStart = try {
+        std.sys.Net.connect_start(proxy_addr)?
+    } catch {
+        e => fail .Proxy { msg: "connect to SOCKS5 proxy failed: ${e.kind}" },
+    }
+    let fd: std.os.Fd = match started {
+        .Connected { fd: f } => move f,
+        .InProgress { fd: f } => {
+            errdefer std.sys.Net.close_quiet(move f)
+            let poller: std.sys.Poller = try {
+                std.sys.Poll.open()?
+            } catch {
+                e => fail .Proxy { msg: "open poller failed: ${e.kind}" },
+            }
+            defer { let _ = try std.sys.Poll.close(mut poller) }
+            let reg_res: Result<(), std.sys.IoError> = try std.sys.Poll.register_fd(
+                mut poller,
+                f.borrow(),
+                SOCKSDIAL_POLL_TOKEN,
+                std.sys.Interest.of(.Writable),
+            )
+            if reg_res is .Err(e) {
+                fail .Proxy { msg: "poll register failed: ${e.kind}" }
+            }
+            let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4)
+            loop {
+                let wait_ns: Option<u64> = match deadline {
+                    .None => .None,
+                    .Some(dl) => {
+                        let now: u64 = std.sys.Clock.now()
+                        if now >= dl { fail .Timeout }
+                        .Some(dl - now)
+                    }
+                }
+                let waited: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut poller, mut events, wait_ns)
+                match waited {
+                    .Err(e) => fail .Proxy { msg: "poll wait failed: ${e.kind}" },
+                    .Ok(0u64) => {
+                        if !poller.was_interrupted() {
+                            if deadline is .Some(dl) && std.sys.Clock.now() >= dl {
+                                fail .Timeout
+                            }
+                        }
+                    }
+                    .Ok(_) => break,
+                }
+            }
+            let fin_res: Result<(), std.sys.IoError> = try std.sys.Net.connect_finish(f)
+            if fin_res is .Err(e) {
+                fail .Proxy { msg: "connect finish failed: ${e.kind}" }
+            }
+            move f
+        }
+    }
+
+    errdefer std.sys.Net.close_quiet(move fd)
+    let rem_ns: u64 = match deadline {
+        .None => 0u64,
+        .Some(dl) => {
+            let now: u64 = std.sys.Clock.now()
+            if now >= dl { fail .Timeout }
+            dl - now
+        }
+    }
+    let trailing: std.bytes.Bytes = negotiate_nonblocking(fd, host, port, auth, rem_ns)?
+    (move fd, move trailing)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "classifies all SOCKS5 reply codes identically to Rust" {
+    let dest_cases: [(u8, SocksIoKind); 5] = [
+        (0x02u8, .PermissionDenied),
+        (0x03u8, .NetworkUnreachable),
+        (0x04u8, .HostUnreachable),
+        (0x05u8, .ConnectionRefused),
+        (0x06u8, .TimedOut),
+    ]
+    for (code, expected_kind) in dest_cases {
+        let err: SocksDialError = classify_reply_error(code)
+        assert err is .DestinationRefused { .. }
+        assert err.is_destination_refused()
+        assert err.proved_proxy_alive()
+        assert err.io_error_kind() == expected_kind
+        assert err.io_error_kind_code() == code
+    }
+    let proxy_codes: [u8; 5] = [0x01u8, 0x07u8, 0x08u8, 0x09u8, 0xffu8]
+    for code in proxy_codes {
+        let err: SocksDialError = classify_reply_error(code)
+        assert err is .ProxyReply { .. }
+        assert !err.is_destination_refused()
+        assert err.proved_proxy_alive()
+        assert err.io_error_kind() == .Other
+        assert err.io_error_kind_code() == 0x01u8
+    }
+    let transport_err: SocksDialError = .Proxy { msg: "read greeting reply: eof" }
+    assert !transport_err.is_destination_refused()
+    assert !transport_err.proved_proxy_alive()
+    assert transport_err.io_error_kind() == .Other
+    assert transport_err.io_error_kind_code() == 0x01u8
+
+    let t_err: SocksDialError = .Timeout
+    assert !t_err.is_destination_refused()
+    assert !t_err.proved_proxy_alive()
+    assert t_err.io_error_kind() == .TimedOut
+    assert t_err.io_error_kind_code() == 0x06u8
+
+    let ct_err: SocksDialError = .ConnectTimeout
+    assert !ct_err.is_destination_refused()
+    assert ct_err.proved_proxy_alive()
+    assert ct_err.io_error_kind() == .TimedOut
+    assert ct_err.io_error_kind_code() == 0x06u8
+}
+
+test "frame builders match M4_socks5_frames_hex wire vectors" {
+    let auth: SocksAuth = SocksAuth {
+        username: "cc=de;sess=job-1",
+        password: "proxy-secret",
+    }
+    let g_auth: std.bytes.Bytes = build_greeting(.Some(auth.clone()))?
+    assert g_auth.view_of() == [0x05u8, 0x01u8, 0x02u8]
+
+    let g_none: std.bytes.Bytes = build_greeting(.None)?
+    assert g_none.view_of() == [0x05u8, 0x01u8, 0x00u8]
+
+    // RFC 1929 auth vector (note M4 fixture uses len 0x10 = 16 for "cc=de;sess=job-1" or 0x13 for 19-byte user).
+    let auth_frame: std.bytes.Bytes = build_userpass_auth(auth)?
+    assert auth_frame.view_of()[0] == 0x01u8
+    assert auth_frame.view_of()[1] == 16u8
+
+    // M4 connect_ipv4: 93.184.216.34:443 -> 050100015db8d82201bb
+    let c_v4: std.bytes.Bytes = build_connect("93.184.216.34", 443u16)?
+    assert egress.util.hex_encode(c_v4.view_of()) == "050100015db8d82201bb"
+
+    // M4 connect_domain: example.com:443 -> 050100030b6578616d706c652e636f6d01bb
+    let c_dom: std.bytes.Bytes = build_connect("example.com", 443u16)?
+    assert egress.util.hex_encode(c_dom.view_of()) == "050100030b6578616d706c652e636f6d01bb"
+
+    // M4 connect_ipv6: 2606:4700:4700::1111:443 -> 050100042606470047000000000000000000111101bb
+    let c_v6: std.bytes.Bytes = build_connect("2606:4700:4700::1111", 443u16)?
+    assert egress.util.hex_encode(c_v6.view_of()) == "050100042606470047000000000000000000111101bb"
+
+    // Bracketed IPv6 literal also encodes as ATYP_IPV6
+    let c_v6_br: std.bytes.Bytes = build_connect("[2606:4700:4700::1111]", 443u16)?
+    assert egress.util.hex_encode(c_v6_br.view_of()) == "050100042606470047000000000000000000111101bb"
+
+    // Invalid port / empty host / bad creds fail cleanly without trapping
+    assert (try build_connect("example.com", 0u16)).is_err()
+    assert (try build_connect("", 443u16)).is_err()
+    assert (try build_greeting(.Some(SocksAuth { username: "", password: "p" }))).is_err()
+}
+
+test "incremental reply parsers handle partial chunks and trailing payload" {
+    assert parse_greeting_reply([0x05u8], false)? is .NeedMore
+    assert parse_greeting_reply([0x05u8, 0x00u8], false)? is .Complete { consumed: 2 }
+    assert parse_greeting_reply([0x05u8, 0x02u8], true)? is .Complete { consumed: 2 }
+    assert (try parse_greeting_reply([0x05u8, 0x00u8], true)).is_err()
+    assert (try parse_greeting_reply([0x04u8, 0x00u8], false)).is_err()
+
+    assert parse_auth_reply([0x01u8])? is .NeedMore
+    assert parse_auth_reply([0x01u8, 0x00u8])? is .Complete { consumed: 2 }
+    assert (try parse_auth_reply([0x01u8, 0x01u8])).is_err()
+
+    // IPv4 reply + 3 trailing bytes
+    let rep_v4: [u8; 13] = [0x05u8, 0x00u8, 0x00u8, 0x01u8, 127u8, 0u8, 0u8, 1u8, 0x01u8, 0xbbu8, 'O', 'K', '!']
+    assert parse_connect_reply(rep_v4[0..3])? is .NeedMore
+    assert parse_connect_reply(rep_v4[0..9])? is .NeedMore
+    assert parse_connect_reply(rep_v4[0..13])? is .Complete { consumed: 10 }
+
+    // Domain reply: 4 + 1 + 3 ("foo") + 2 = 10
+    let rep_dom: [u8; 10] = [0x05u8, 0x00u8, 0x00u8, 0x03u8, 3u8, 'f', 'o', 'o', 0x00u8, 0x50u8]
+    assert parse_connect_reply(rep_dom[0..9])? is .NeedMore
+    assert parse_connect_reply(rep_dom[0..10])? is .Complete { consumed: 10 }
+
+    // REP 0x05 -> DestinationRefused, REP 0x01 -> ProxyReply
+    let r5: Result<FrameStep, SocksDialError> = try parse_connect_reply([0x05u8, 0x05u8, 0x00u8, 0x01u8])
+    assert r5 is .Err(.DestinationRefused { .. })
+    let r1: Result<FrameStep, SocksDialError> = try parse_connect_reply([0x05u8, 0x01u8, 0x00u8, 0x01u8])
+    assert r1 is .Err(.ProxyReply { .. })
+}
+
+test "rep 0x01 maps to ProxyReply and rep 0x05 maps to DestinationRefused on raw fd" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            let (c1, s1): (std.os.Fd, std.os.Fd) = std.os.unix_pair_nonblocking()?
+            defer { let _ = try std.os.close(move c1) }
+            defer { let _ = try std.os.close(move s1) }
+            std.os.write_all(s1, [5u8, 0u8, 5u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])?
+            let res1: Result<Vec<u8>, SocksDialError> = try negotiate_on_raw_fd(
+                c1.borrow().raw_fd(),
+                "example.com",
+                443u16,
+                .None,
+                2_000_000_000u64,
+            )
+            assert res1 is .Err(.ProxyReply { code: 0x01u8, .. })
+            if res1 is .Err(e1) {
+                assert !e1.is_destination_refused()
+                assert e1.proved_proxy_alive()
+                assert e1.io_error_kind() == .Other
+            }
+
+            let (c5, s5): (std.os.Fd, std.os.Fd) = std.os.unix_pair_nonblocking()?
+            defer { let _ = try std.os.close(move c5) }
+            defer { let _ = try std.os.close(move s5) }
+            std.os.write_all(s5, [5u8, 0u8, 5u8, 5u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])?
+            let res5: Result<Vec<u8>, SocksDialError> = try negotiate_on_raw_fd(
+                c5.borrow().raw_fd(),
+                "example.com",
+                443u16,
+                .None,
+                2_000_000_000u64,
+            )
+            assert res5 is .Err(.DestinationRefused { code: 0x05u8, .. })
+            if res5 is .Err(e5) {
+                assert e5.is_destination_refused()
+                assert e5.proved_proxy_alive()
+                assert e5.io_error_kind() == .ConnectionRefused
+            }
+        }
+    }
+}
+
+test "greeting timeout returns Timeout and connect reply timeout returns ConnectTimeout" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            // Greeting timeout on raw fd (server never replies to greeting).
+            let (cg1, sg1): (std.os.Fd, std.os.Fd) = std.os.unix_pair_nonblocking()?
+            defer { let _ = try std.os.close(move cg1) }
+            defer { let _ = try std.os.close(move sg1) }
+            let rg1: Result<Vec<u8>, SocksDialError> = try negotiate_on_raw_fd(
+                cg1.borrow().raw_fd(),
+                "example.com",
+                443u16,
+                .None,
+                30_000_000u64,
+            )
+            assert rg1 is .Err(.Timeout)
+            if rg1 is .Err(eg1) {
+                assert !eg1.proved_proxy_alive()
+                assert !eg1.is_destination_refused()
+                assert eg1.io_error_kind() == .TimedOut
+            }
+
+            // Connect reply timeout on raw fd (server answered greeting [5, 0], stalls on CONNECT).
+            let (cc1, sc1): (std.os.Fd, std.os.Fd) = std.os.unix_pair_nonblocking()?
+            defer { let _ = try std.os.close(move cc1) }
+            defer { let _ = try std.os.close(move sc1) }
+            std.os.write_all(sc1, [5u8, 0u8])?
+            let rc1: Result<Vec<u8>, SocksDialError> = try negotiate_on_raw_fd(
+                cc1.borrow().raw_fd(),
+                "example.com",
+                443u16,
+                .None,
+                30_000_000u64,
+            )
+            assert rc1 is .Err(.ConnectTimeout)
+            if rc1 is .Err(ec1) {
+                assert ec1.proved_proxy_alive()
+                assert !ec1.is_destination_refused()
+                assert ec1.io_error_kind() == .TimedOut
+            }
+
+            // Greeting timeout on negotiate_nonblocking.
+            let (cg2, sg2): (std.os.Fd, std.os.Fd) = std.os.unix_pair_nonblocking()?
+            defer { let _ = try std.os.close(move cg2) }
+            defer { let _ = try std.os.close(move sg2) }
+            let rg2: Result<std.bytes.Bytes, SocksDialError> = try negotiate_nonblocking(
+                cg2,
+                "example.com",
+                443u16,
+                .None,
+                30_000_000u64,
+            )
+            assert rg2 is .Err(.Timeout)
+            if rg2 is .Err(eg2) {
+                assert !eg2.proved_proxy_alive()
+            }
+
+            // Connect reply timeout on negotiate_nonblocking.
+            let (cc2, sc2): (std.os.Fd, std.os.Fd) = std.os.unix_pair_nonblocking()?
+            defer { let _ = try std.os.close(move cc2) }
+            defer { let _ = try std.os.close(move sc2) }
+            std.os.write_all(sc2, [5u8, 0u8])?
+            let rc2: Result<std.bytes.Bytes, SocksDialError> = try negotiate_nonblocking(
+                cc2,
+                "example.com",
+                443u16,
+                .None,
+                30_000_000u64,
+            )
+            assert rc2 is .Err(.ConnectTimeout)
+            if rc2 is .Err(ec2) {
+                assert ec2.proved_proxy_alive()
+            }
+        }
+    }
+}
+
+test "negotiate_on_raw_fd supports RFC 1929 userpass and preserves trailing bytes" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            let (c, s): (std.os.Fd, std.os.Fd) = std.os.unix_pair_nonblocking()?
+            defer { let _ = try std.os.close(move c) }
+            defer { let _ = try std.os.close(move s) }
+            let rep: [u8; 17] = [
+                5u8, 2u8,
+                1u8, 0u8,
+                5u8, 0u8, 0u8, 1u8, 127u8, 0u8, 0u8, 1u8, 0x01u8, 0xbbu8,
+                'H', 'I', '!',
+            ]
+            std.os.write_all(s, rep[0..17])?
+            let auth: SocksAuth = SocksAuth { username: "alice", password: "secret" }
+            let res: Result<Vec<u8>, SocksDialError> = try negotiate_on_raw_fd(
+                c.borrow().raw_fd(),
+                "example.com",
+                443u16,
+                .Some(auth),
+                2_000_000_000u64,
+            )
+            assert res.is_ok()
+            if res is .Ok(trail) {
+                assert trail.view_of() == b"HI!"
+            }
+        }
+    }
+}
+
+priv fn run_mock_socks5_server(lraw: i32) -> bool needs { std.sys.Net } {
+    let lfd: std.os.Fd = std.os.from_raw(lraw)
+    let acc: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(lfd)
+    let _ = std.os.into_raw(move lfd)
+    let .Ok(cfd) = acc else { return false }
+    defer std.sys.Net.close_quiet(move cfd)
+
+    // Read greeting [5, 1, 2]
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    while buf.len() < 3 {
+        let n: u64 = std.sys.Net.recv_upto(cfd, mut buf, 3 - buf.len()) ?? 0u64
+        if n == 0 { return false }
+    }
+    if buf.view_of()[0..3] != [5u8, 1u8, 2u8] { return false }
+    if (try std.sys.Net.send(cfd, [5u8, 2u8])).is_err() { return false }
+
+    // Read RFC 1929 auth for alice/secret: 1 + 1 + 5 + 1 + 6 = 14 bytes
+    buf.clear()
+    while buf.len() < 14 {
+        let n: u64 = std.sys.Net.recv_upto(cfd, mut buf, 14 - buf.len()) ?? 0u64
+        if n == 0 { return false }
+    }
+    if buf.view_of()[0] != 1u8 || buf.view_of()[1] != 5u8 { return false }
+    if (try std.sys.Net.send(cfd, [1u8, 0u8])).is_err() { return false }
+
+    // Read CONNECT example.com:443 -> 4 + 1 + 11 + 2 = 18 bytes
+    buf.clear()
+    while buf.len() < 18 {
+        let n: u64 = std.sys.Net.recv_upto(cfd, mut buf, 18 - buf.len()) ?? 0u64
+        if n == 0 { return false }
+    }
+    if buf.view_of()[0..5] != [5u8, 1u8, 0u8, 3u8, 11u8] { return false }
+
+    // Send reply + pipelined "HELLO" payload in one write
+    let rep: [u8; 15] = [5u8, 0u8, 0u8, 1u8, 127u8, 0u8, 0u8, 1u8, 0x01u8, 0xbbu8, 'H', 'E', 'L', 'L', 'O']
+    if (try std.sys.Net.send(cfd, rep[0..15])).is_err() { return false }
+    true
+}
+
+priv fn run_client_dial_and_read(
+    target_addr: std.sys.SocketAddr,
+    auth: SocksAuth,
+) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { SocksDialError } {
+    let (cfd, trail): (std.os.Fd, std.bytes.Bytes) = dial_socks5(
+        target_addr,
+        "example.com",
+        443u16,
+        .Some(auth.clone()),
+        2_000_000_000u64,
+    )?
+    defer std.sys.Net.close_quiet(move cfd)
+    if trail.len() < 5 {
+        let _ = try std.sys.Net.set_nonblocking(cfd, false)
+        while trail.len() < 5 {
+            let n: u64 = std.sys.Net.recv_upto(cfd, mut trail, 5 - trail.len()) ?? 0u64
+            if n == 0 { break }
+        }
+    }
+    move trail
+}
+
+test "dial_socks5 negotiates RFC 1929 userpass and preserves trailing bytes on loopback" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            provide { std.tasks.PoolTasks } {
+                let bind_addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16)
+                let listener: std.os.Fd = std.sys.Net.listen(bind_addr, std.sys.ListenOptions { backlog: 16 })?
+                defer std.sys.Net.close_quiet(move listener)
+                let port: u16 = std.sys.Net.local_port(listener)?
+                let target_addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+
+                let lraw: i32 = listener.borrow().raw_fd()
+                let (server_ok, dial_res): (bool, Result<std.bytes.Bytes, SocksDialError>) = scope {
+                    let srv = fork { run_mock_socks5_server(lraw) }
+
+                    let auth: SocksAuth = SocksAuth { username: "alice", password: "secret" }
+                    let res: Result<std.bytes.Bytes, SocksDialError> = try run_client_dial_and_read(target_addr, auth)
+                    let ok: bool = std.tasks.Task.join_ok(move srv)
+                    (ok, move res)
+                }
+                assert server_ok
+                let trail: std.bytes.Bytes = dial_res?
+                assert trail.view_of() == b"HELLO"
+            }
+        }
+    }
+}

@@ -1,0 +1,1478 @@
+/// Shared WireGuard entry tunnel state, per-country and per-city EWMA latency tracking,
+/// winsorized spike damping, asymmetric downward recovery, weighted exploration,
+/// bounded stale re-probing, and 3-strike fault isolation.
+///
+/// Exact port of Rust `src/pool/entry.rs` + `ordered_entry_ids_locked_at` from `src/pool/mod.rs` (`egress.pool`).
+namespace egress.pool
+
+/// Conservative EWMA smoothing factor for upward latency samples (`alpha = 0.2`).
+pub const EWMA_ALPHA: f64 = 0.2
+
+/// Faster EWMA smoothing factor for downward (improving) latency samples (`alpha = 0.4`):
+/// physical TCP SYN-ACK RTT cannot be spuriously shorter than the real path, so faster
+/// observations prove real recovery and restore a cooled-off runner-up within ~2 probes.
+pub const EWMA_ALPHA_DOWN: f64 = 0.4
+
+/// Consecutive entry dial/open failures required before temporary isolation.
+pub const ENTRY_FAILURE_THRESHOLD: u64 = 3
+
+/// Geographic prior latency per regional hop (`250ms`).
+pub const PRIOR_LATENCY_PER_HOP_NS: u64 = 250_000_000
+
+/// Upper bound on exponential backoff for disabled entries/slots (`10m`).
+pub const MAX_BACKOFF_NS: u64 = 600_000_000_000
+
+/// Hard cap on any single entry->exit TCP connect sample (`2s`) so a TCP SYN
+/// retransmission cannot poison an entry's first or steady-state latency estimate
+/// while preserving legitimate cross-globe paths (~700-800ms).
+pub const MAX_LATENCY_SAMPLE_NS: u64 = 2_000_000_000
+
+/// Maximum relative upward jump allowed per sample relative to the existing EWMA.
+pub const UPWARD_SPIKE_MULTIPLIER: f64 = 2.0
+
+/// Minimum absolute upward headroom (`100ms`) above the existing EWMA so low-latency
+/// same-region paths still converge promptly during real degradation.
+pub const MIN_UPWARD_SPIKE_HEADROOM_NS: u64 = 100_000_000
+
+/// Inverse-ratio exponent used to weight non-primary entries during exploration.
+pub const EXPLORE_WEIGHT_POWER: i32 = 4
+
+/// Non-zero floor so even severely dominated entries retain a tiny residual probe probability.
+pub const EXPLORE_MIN_WEIGHT: f64 = 0.002
+
+/// Single-sample measurements keep a modest re-verification floor (capped by geographic
+/// prior weight) until a second sample confirms real latency.
+pub const EXPLORE_UNCONFIRMED_MIN_WEIGHT: f64 = 0.15
+
+/// Discovery floor for an unmeasured city when the entry is geographically at least as
+/// close to the exit country as the primary (`excess_hops == 0`) and only has a
+/// country-level fallback from other cities.
+pub const EXPLORE_UNMEASURED_CITY_SAME_TIER_FLOOR: f64 = 0.50
+
+/// Exploration floor for a non-primary entry that is geographically strictly closer to
+/// the exit country than the current primary (`self_hops < best_hops`).
+pub const EXPLORE_CLOSER_ENTRY_FLOOR: f64 = 0.50
+
+/// Interval (`120s`) after which a stale degraded measurement on a geographically strictly
+/// closer non-primary entry triggers a single bounded re-probe.
+pub const STALE_REPROBE_CLOSER_INTERVAL_NS: u64 = 120_000_000_000
+
+/// Interval (`300s`) after which a stale degraded measurement on a same-tier entry (or an
+/// anomalously degraded 1-hop neighbor) triggers a single bounded re-probe.
+pub const STALE_REPROBE_SAME_TIER_INTERVAL_NS: u64 = 300_000_000_000
+
+/// Per-country or per-city EWMA latency observation with freshness metadata.
+@derive(Copy, Eq, Show)
+pub struct LatencyStat {
+    pub ewma_ms: f64,
+    pub samples: u64,
+    pub updated_at_ns: u64,
+    pub has_updated_at: bool,
+    pub reprobed_at_ns: u64,
+    pub has_reprobed_at: bool,
+}
+
+/// Constructs an empty unmeasured `LatencyStat`.
+pub fn LatencyStat.new_empty() -> LatencyStat {
+    LatencyStat {
+        ewma_ms: 0.0,
+        samples: 0,
+        updated_at_ns: 0,
+        has_updated_at: false,
+        reprobed_at_ns: 0,
+        has_reprobed_at: false,
+    }
+}
+
+/// Converts `s.ewma_ms` to rounded nanoseconds (`0` when non-positive or non-finite).
+@inline
+pub fn LatencyStat.ewma_ns(s: LatencyStat) -> u64 {
+    if s.ewma_ms > 0.0 && s.ewma_ms.is_finite() {
+        (s.ewma_ms * 1_000_000.0).round().to_u64()
+    } else {
+        0u64
+    }
+}
+
+/// Records an observed latency sample at monotonic timestamp `now_ns`, applying:
+/// - Hard sample cap (`MAX_LATENCY_SAMPLE_NS = 2s`);
+/// - Conservative winsorized upward spike cap (`2x` / `+100ms`, `EWMA_ALPHA = 0.2`);
+/// - Symmetric downward baseline cap (`2x` / `+100ms`, `EWMA_ALPHA_DOWN = 0.4`);
+/// - Freshness timestamp update and `reprobed_at` reset.
+pub fn LatencyStat.record_at(mut s: LatencyStat, observed_ns: u64, now_ns: u64) {
+    let capped_ns: u64 = if observed_ns > MAX_LATENCY_SAMPLE_NS {
+        MAX_LATENCY_SAMPLE_NS
+    } else {
+        observed_ns
+    }
+    let capped_ms: f64 = capped_ns.to_f64() / 1_000_000.0
+    if s.samples == 0 {
+        s.ewma_ms = capped_ms
+        s.samples = 1
+        s.updated_at_ns = now_ns
+        s.has_updated_at = true
+        s.reprobed_at_ns = 0
+        s.has_reprobed_at = false
+        return
+    }
+    let prev_ms: f64 = s.ewma_ms
+    let max_ms: f64 = MAX_LATENCY_SAMPLE_NS.to_f64() / 1_000_000.0
+    let headroom_ms: f64 = MIN_UPWARD_SPIKE_HEADROOM_NS.to_f64() / 1_000_000.0
+    let blended_ms: f64 = if capped_ms < prev_ms {
+        let downward_prev_cap: f64 = std.f64.max(
+            capped_ms * UPWARD_SPIKE_MULTIPLIER,
+            capped_ms + headroom_ms,
+        )
+        let baseline: f64 = std.f64.min(prev_ms, downward_prev_cap)
+        EWMA_ALPHA_DOWN * capped_ms + (1.0 - EWMA_ALPHA_DOWN) * baseline
+    } else {
+        let raw_upward_cap: f64 = std.f64.max(
+            prev_ms * UPWARD_SPIKE_MULTIPLIER,
+            prev_ms + headroom_ms,
+        )
+        let upward_cap: f64 = std.f64.min(raw_upward_cap, max_ms)
+        let sample: f64 = std.f64.min(capped_ms, upward_cap)
+        EWMA_ALPHA * sample + (1.0 - EWMA_ALPHA) * prev_ms
+    }
+    s.ewma_ms = blended_ms
+    s.samples += 1
+    s.updated_at_ns = now_ns
+    s.has_updated_at = true
+    s.reprobed_at_ns = 0
+    s.has_reprobed_at = false
+}
+
+/// Specification for one shared WireGuard entry tunnel.
+@derive(Eq)
+pub struct EntrySpec {
+    pub id: str,
+    pub country: str = "",
+    pub city: str = "",
+    pub endpoint: str = "",
+    pub provider: str = "mullvad",
+    pub wg: Option<WgPeerSpec> = .None,
+}
+
+/// Public snapshot of one entry tunnel exposed at `GET /v1/entries`.
+/// Matches Rust `src/pool/entry.rs::EntryInfo` field-for-field and `skip_serializing_if` rules.
+@derive(Eq, Show)
+pub struct EntryInfo {
+    pub id: str,
+    pub country: str = "",
+    pub city: str = "",
+    pub endpoint: str,
+    pub r#region: str = "",
+    pub open: bool,
+    pub opened_at: Option<str> = .None,
+    pub failures: u64 = 0,
+    pub last_error: str = "",
+    pub latency_ms: Map<str, i64> = Map.new(),
+    pub latency_samples: Map<str, u64> = Map.new(),
+    pub city_latency_ms: Map<str, i64> = Map.new(),
+    pub bytes_sent: u64 = 0,
+    pub bytes_received: u64 = 0,
+}
+
+priv fn write_sorted_i64_map(m: Map<str, i64>, mut out: [u8], mut at: u64) {
+    let keys: Vec<str> = Vec.with_capacity<str>(m.len())
+    m.for_each { k, _v => keys.push(k.clone()) }
+    keys.sort()
+    std.json.put(mut out, mut at, "{")
+    let first: bool = true
+    for k in keys {
+        if m.get_view_str(k) is .Some(v) {
+            if !first {
+                std.json.put(mut out, mut at, ",")
+            }
+            first = false
+            std.Json.to_json(k, mut out, mut at)
+            std.json.put(mut out, mut at, ":")
+            std.Json.to_json(v.to_owned(), mut out, mut at)
+        }
+    }
+    std.json.put(mut out, mut at, "}")
+}
+
+priv fn write_sorted_u64_map(m: Map<str, u64>, mut out: [u8], mut at: u64) {
+    let keys: Vec<str> = Vec.with_capacity<str>(m.len())
+    m.for_each { k, _v => keys.push(k.clone()) }
+    keys.sort()
+    std.json.put(mut out, mut at, "{")
+    let first: bool = true
+    for k in keys {
+        if m.get_view_str(k) is .Some(v) {
+            if !first {
+                std.json.put(mut out, mut at, ",")
+            }
+            first = false
+            std.Json.to_json(k, mut out, mut at)
+            std.json.put(mut out, mut at, ":")
+            std.Json.to_json(v.to_owned(), mut out, mut at)
+        }
+    }
+    std.json.put(mut out, mut at, "}")
+}
+
+/// Custom `std.Json` serializer matching Rust `serde(skip_serializing_if = ...)` on `EntryInfo`
+/// (omits empty `country`/`city`/`region`/`last_error`, `None` `opened_at`, zero `failures`,
+/// and empty `latency_ms`/`latency_samples`/`city_latency_ms` maps; emits deterministic
+/// sorted map keys matching Rust `BTreeMap`; always emits `bytes_sent` and `bytes_received`).
+impl std.Json for EntryInfo {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"id\":")
+        std.Json.to_json(x.id, mut out, mut at)
+        if !x.country.is_empty() {
+            std.json.put(mut out, mut at, ",\"country\":")
+            std.Json.to_json(x.country, mut out, mut at)
+        }
+        if !x.city.is_empty() {
+            std.json.put(mut out, mut at, ",\"city\":")
+            std.Json.to_json(x.city, mut out, mut at)
+        }
+        std.json.put(mut out, mut at, ",\"endpoint\":")
+        std.Json.to_json(x.endpoint, mut out, mut at)
+        if !x.r#region.is_empty() {
+            std.json.put(mut out, mut at, ",\"region\":")
+            std.Json.to_json(x.r#region, mut out, mut at)
+        }
+        std.json.put(mut out, mut at, ",\"open\":")
+        std.Json.to_json(x.open, mut out, mut at)
+        if x.opened_at is .Some(ts) {
+            std.json.put(mut out, mut at, ",\"opened_at\":")
+            std.Json.to_json(ts, mut out, mut at)
+        }
+        if x.failures != 0 {
+            std.json.put(mut out, mut at, ",\"failures\":")
+            std.Json.to_json(x.failures, mut out, mut at)
+        }
+        if !x.last_error.is_empty() {
+            std.json.put(mut out, mut at, ",\"last_error\":")
+            std.Json.to_json(x.last_error, mut out, mut at)
+        }
+        if !x.latency_ms.is_empty() {
+            std.json.put(mut out, mut at, ",\"latency_ms\":")
+            write_sorted_i64_map(x.latency_ms, mut out, mut at)
+        }
+        if !x.latency_samples.is_empty() {
+            std.json.put(mut out, mut at, ",\"latency_samples\":")
+            write_sorted_u64_map(x.latency_samples, mut out, mut at)
+        }
+        if !x.city_latency_ms.is_empty() {
+            std.json.put(mut out, mut at, ",\"city_latency_ms\":")
+            write_sorted_i64_map(x.city_latency_ms, mut out, mut at)
+        }
+        std.json.put(mut out, mut at, ",\"bytes_sent\":")
+        std.Json.to_json(x.bytes_sent, mut out, mut at)
+        std.json.put(mut out, mut at, ",\"bytes_received\":")
+        std.Json.to_json(x.bytes_received, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> EntryInfo fails { std.json.Bad } {
+        std.Json.from_json_at<EntryInfo>(bytes, mut at, 0)?
+    }
+    fn from_json_at(_bytes: [u8], mut at: u64, _depth: u64) -> EntryInfo fails { std.json.Bad } {
+        fail std.json.Bad {
+            at,
+            field: .None,
+            expected: "EntryInfo (serialize-only)",
+            found: .End,
+        }
+    }
+    fn absent() -> EntryInfo fails { std.json.Bad } {
+        fail std.json.Bad {
+            at: 0,
+            field: .None,
+            expected: "EntryInfo",
+            found: .Missing,
+        }
+    }
+}
+
+/// Mutable runtime state of one shared WireGuard entry tunnel.
+pub struct EntryState {
+    pub spec: EntrySpec,
+    pub open: bool = false,
+    pub opened_at_wall: Option<i64> = .None,
+    pub last_used_ns: u64 = 0,
+    pub failures: u64 = 0,
+    pub has_disabled_until: bool = false,
+    pub disabled_until_ns: u64 = 0,
+    pub last_error: str = "",
+    pub bytes_sent: u64 = 0,
+    pub bytes_received: u64 = 0,
+    pub latency: Map<str, LatencyStat> = Map.new(),
+    pub city_latency: Map<str, LatencyStat> = Map.new(),
+}
+
+/// Constructs a fresh idle `EntryState` from `spec`.
+pub fn EntryState.new(move spec: EntrySpec) -> EntryState {
+    EntryState {
+        spec: move spec,
+        open: false,
+        opened_at_wall: .None,
+        last_used_ns: 0,
+        failures: 0,
+        has_disabled_until: false,
+        disabled_until_ns: 0,
+        last_error: "",
+        bytes_sent: 0,
+        bytes_received: 0,
+        latency: Map.new(),
+        city_latency: Map.new(),
+    }
+}
+
+priv fn normalize_key(raw: str) -> Option<str> {
+    let trimmed: view str = egress.util.trim_ascii_view(raw)
+    if trimmed.is_empty() {
+        return .None
+    }
+    .Some(egress.util.to_ascii_lower(trimmed.to_owned()))
+}
+
+priv fn update_ewma(mut m: Map<str, LatencyStat>, key: str, observed_ns: u64, now_ns: u64) {
+    let _ = m.update_or_insert_str(
+        key,
+        { =>
+            let st: LatencyStat = LatencyStat.new_empty()
+            st.record_at(observed_ns, now_ns)
+            st
+        },
+        { mut st => st.record_at(observed_ns, now_ns) },
+    )
+}
+
+priv fn measured_explore_weight(
+    score_ns: u64,
+    best_score_ns: u64,
+    sample_count: u64,
+    prior_weight: f64,
+) -> f64 {
+    let best_secs: f64 = std.f64.max(best_score_ns.to_f64() / 1_000_000_000.0, 0.000_001)
+    let score_secs: f64 = score_ns.to_f64() / 1_000_000_000.0
+    let ratio: f64 = std.f64.max(score_secs / best_secs, 1.0)
+    let inv: f64 = 1.0 / ratio
+    let inv2: f64 = inv * inv
+    let weight: f64 = prior_weight * inv2 * inv2
+    if sample_count <= 1 {
+        let unconfirmed_cap: f64 = std.f64.min(EXPLORE_UNCONFIRMED_MIN_WEIGHT, prior_weight)
+        weight = std.f64.max(weight, unconfirmed_cap)
+    }
+    std.f64.max(weight, EXPLORE_MIN_WEIGHT)
+}
+
+/// Reports whether this entry tunnel is currently isolated (`now_ns < disabled_until_ns`).
+@inline
+pub fn EntryState.is_disabled(e: EntryState, now_ns: u64) -> bool {
+    e.has_disabled_until && now_ns < e.disabled_until_ns
+}
+
+/// Classifies the entry tunnel's health for Prometheus `global_egress_entry_state`.
+pub fn EntryState.health(e: EntryState, now_ns: u64) -> EntryHealth {
+    if e.is_disabled(now_ns) {
+        .Disabled
+    } else if e.open {
+        .Open
+    } else {
+        .Idle
+    }
+}
+
+priv fn active_latency_stat(e: EntryState, exit_country: str, exit_city: str) -> Option<LatencyStat> {
+    if normalize_key(exit_city) is .Some(city) {
+        if e.city_latency.get_view_str(city) is .Some(sv) {
+            return .Some(sv.to_owned())
+        }
+    }
+    if normalize_key(exit_country) is .Some(cc) {
+        if e.latency.get_view_str(cc) is .Some(sv) {
+            return .Some(sv.to_owned())
+        }
+    }
+    .None
+}
+
+/// Latency estimate in nanoseconds to reach an exit in `(exit_country, exit_city)`:
+/// prefers city-level measured EWMA, then country-level EWMA, then the geographic hop prior
+/// `250ms * (georoute.cost(entry.country, exit_country) + 1)`.
+pub fn EntryState.score_for_ns(e: EntryState, exit_country: str, exit_city: str) -> u64 {
+    if active_latency_stat(e, exit_country, exit_city) is .Some(st) {
+        let ns: u64 = st.ewma_ns()
+        if ns > 0u64 {
+            return ns
+        }
+    }
+    let hops: u64 = egress.georoute.cost(e.spec.country, exit_country).to_u64()
+    PRIOR_LATENCY_PER_HOP_NS * (hops + 1)
+}
+
+/// Backward-compatible country-only latency score helper.
+pub fn EntryState.score_ns(e: EntryState, exit_country: str) -> u64 {
+    e.score_for_ns(exit_country, "")
+}
+
+/// Reports whether this entry already has a real latency measurement for the
+/// destination (city-level when `exit_city` is non-empty, otherwise
+/// country-level). Returns `true` when both country and city are empty so
+/// unknown destinations keep normal exploration behavior.
+pub fn EntryState.has_measurement_for(e: EntryState, exit_country: str, exit_city: str) -> bool {
+    if normalize_key(exit_city) is .Some(city) {
+        return e.city_latency.get_view_str(city).is_some()
+    }
+    if normalize_key(exit_country) is .Some(cc) {
+        return e.latency.get_view_str(cc).is_some()
+    }
+    true
+}
+
+/// Relative exploration weight for selecting this non-primary entry during an exploration
+/// draw against `(best_score_ns, min_hops, best_hops)`, where `min_hops` is the lowest
+/// geographic hop cost among all healthy candidate entries and `best_hops` is the current
+/// primary entry's hop cost. Matches Rust `EntryState::explore_weight` (`c31961a`).
+pub fn EntryState.explore_weight(
+    e: EntryState,
+    exit_country: str,
+    exit_city: str,
+    best_score_ns: u64,
+    min_hops: u64,
+    best_hops: u64,
+) -> f64 {
+    let city_key: Option<str> = normalize_key(exit_city)
+    let country_key: Option<str> = normalize_key(exit_country)
+    let self_hops: u64 = egress.georoute.cost(e.spec.country, exit_country).to_u64()
+    let excess_hops: u64 = self_hops.saturating_sub(min_hops)
+    let denom: f64 = (1u64 + excess_hops).to_f64()
+    let prior_weight: f64 = 1.0 / (denom * denom)
+    let closer_floor: f64 = if self_hops == min_hops && self_hops < best_hops {
+        EXPLORE_CLOSER_ENTRY_FLOOR
+    } else {
+        0.0
+    }
+
+    if city_key is .Some(city) {
+        if e.city_latency.get_view_str(city) is .Some(sv) {
+            let st: LatencyStat = sv.to_owned()
+            let w: f64 = measured_explore_weight(st.ewma_ns(), best_score_ns, st.samples, prior_weight)
+            return std.f64.max(w, closer_floor)
+        }
+    }
+
+    if country_key is .Some(cc) {
+        if e.latency.get_view_str(cc) is .Some(sv) {
+            let st: LatencyStat = sv.to_owned()
+            let weight: f64 = std.f64.max(
+                measured_explore_weight(st.ewma_ns(), best_score_ns, st.samples, prior_weight),
+                closer_floor,
+            )
+            if city_key.is_some() && excess_hops == 0 {
+                weight = std.f64.max(weight, EXPLORE_UNMEASURED_CITY_SAME_TIER_FLOOR)
+            }
+            return weight
+        }
+    }
+
+    std.f64.max(prior_weight, EXPLORE_MIN_WEIGHT)
+}
+
+/// Returns the age in nanoseconds since the last measurement or stale re-probe when this
+/// non-primary entry is due for a single bounded freshness re-probe.
+///
+/// Anchored to `min_hops` (closest available candidate tier) so a non-local primary
+/// never triggers periodic re-probes on unrelated cross-continent entries:
+/// - Closest-tier entries strictly closer than the current primary
+///   (`self_hops == min_hops && self_hops < best_hops`) re-probe after
+///   `STALE_REPROBE_CLOSER_INTERVAL_NS` (120s).
+/// - Closest-tier peers (`self_hops == min_hops`) re-probe after
+///   `STALE_REPROBE_SAME_TIER_INTERVAL_NS` (300s).
+/// - 1-hop neighbors of the closest tier (`self_hops == min_hops + 1`) only re-probe after
+///   `STALE_REPROBE_SAME_TIER_INTERVAL_NS` if `ewma > 2x best_score_ns`.
+/// - Farther cross-continent entries (`self_hops > min_hops + 1`) never trigger.
+pub fn EntryState.stale_reprobe_age_at(
+    e: EntryState,
+    exit_country: str,
+    exit_city: str,
+    best_score_ns: u64,
+    min_hops: u64,
+    best_hops: u64,
+    now_ns: u64,
+) -> Option<u64> {
+    let .Some(st) = active_latency_stat(e, exit_country, exit_city) else { return .None }
+    if !st.has_updated_at {
+        return .None
+    }
+    let self_hops: u64 = egress.georoute.cost(e.spec.country, exit_country).to_u64()
+    let interval_ns: u64 = if self_hops == min_hops && self_hops < best_hops {
+        STALE_REPROBE_CLOSER_INTERVAL_NS
+    } else if self_hops == min_hops
+        || (self_hops == min_hops + 1
+            && st.ewma_ns().to_f64() > best_score_ns.to_f64() * UPWARD_SPIKE_MULTIPLIER)
+    {
+        STALE_REPROBE_SAME_TIER_INTERVAL_NS
+    } else {
+        return .None
+    }
+
+    let last_touch_ns: u64 = if st.has_reprobed_at && st.reprobed_at_ns > st.updated_at_ns {
+        st.reprobed_at_ns
+    } else {
+        st.updated_at_ns
+    }
+    let age_ns: u64 = now_ns.saturating_sub(last_touch_ns)
+    if age_ns >= interval_ns {
+        .Some(age_ns)
+    } else {
+        .None
+    }
+}
+
+/// Records that a bounded stale re-probe was just dispatched for `(exit_country, exit_city)`
+/// so concurrent requests do not stampede.
+pub fn EntryState.mark_stale_reprobed_at(
+    mut e: EntryState,
+    exit_country: str,
+    exit_city: str,
+    now_ns: u64,
+) {
+    if normalize_key(exit_city) is .Some(city) {
+        if e.city_latency.get_view_str(city).is_some() {
+            let _ = e.city_latency.update_or_insert_str(
+                city,
+                { => LatencyStat.new_empty() },
+                { mut st =>
+                    st.reprobed_at_ns = now_ns
+                    st.has_reprobed_at = true
+                },
+            )
+            return
+        }
+    }
+    if normalize_key(exit_country) is .Some(cc) {
+        if e.latency.get_view_str(cc).is_some() {
+            let _ = e.latency.update_or_insert_str(
+                cc,
+                { => LatencyStat.new_empty() },
+                { mut st =>
+                    st.reprobed_at_ns = now_ns
+                    st.has_reprobed_at = true
+                },
+            )
+        }
+    }
+}
+
+/// Records a successful dial through this entry at monotonic timestamp `now_ns`, always
+/// clearing its failure streak and updating both country-level and city-level EWMA stats
+/// when non-empty and `observed_ns > 0`.
+pub fn EntryState.record_latency_at(
+    mut e: EntryState,
+    exit_country: str,
+    exit_city: str,
+    observed_ns: u64,
+    now_ns: u64,
+) {
+    e.failures = 0
+    e.last_error = ""
+    if observed_ns == 0 {
+        return
+    }
+    if normalize_key(exit_country) is .Some(cc) {
+        update_ewma(mut e.latency, cc, observed_ns, now_ns)
+    }
+    if normalize_key(exit_city) is .Some(city) {
+        update_ewma(mut e.city_latency, city, observed_ns, now_ns)
+    }
+}
+
+/// Records a successful dial through this entry using the current monotonic clock.
+pub fn EntryState.record_latency_for(
+    mut e: EntryState,
+    exit_country: str,
+    exit_city: str,
+    observed_ns: u64,
+) needs { std.sys.Clock } {
+    e.record_latency_at(exit_country, exit_city, observed_ns, std.sys.Clock.now())
+}
+
+/// Backward-compatible country-only latency recording wrapper (no `Clock` effect required).
+pub fn EntryState.record_latency(mut e: EntryState, exit_country: str, observed_ns: u64) {
+    e.record_latency_at(exit_country, "", observed_ns, 0u64)
+}
+
+/// Computes exponential backoff `min(base_ns << min(shift, 5), MAX_BACKOFF_NS)` safely.
+pub fn compute_backoff_ns(base_ns: u64, shift: u64) -> u64 {
+    let clamped: u64 = if shift > 5 { 5 } else { shift }
+    let mult: u64 = 1u64 << clamped
+    let raw: u64 = if base_ns > MAX_BACKOFF_NS / mult {
+        MAX_BACKOFF_NS
+    } else {
+        base_ns * mult
+    }
+    if raw > MAX_BACKOFF_NS { MAX_BACKOFF_NS } else { raw }
+}
+
+/// Records an entry failure; once `failures >= ENTRY_FAILURE_THRESHOLD` (3 strikes), isolates
+/// the entry with exponential backoff capped at 10m and marks it closed.
+/// Returns `true` if the entry is now isolated (3+ strikes).
+pub fn EntryState.penalize(
+    mut e: EntryState,
+    err_msg: str,
+    base_cooldown_ns: u64,
+    now_ns: u64,
+) -> bool {
+    e.failures += 1
+    e.last_error = err_msg.clone()
+    if e.failures >= ENTRY_FAILURE_THRESHOLD {
+        let shift: u64 = e.failures - ENTRY_FAILURE_THRESHOLD
+        let backoff: u64 = compute_backoff_ns(base_cooldown_ns, shift)
+        e.disabled_until_ns = now_ns.saturating_add(backoff)
+        e.has_disabled_until = true
+        e.open = false
+        e.opened_at_wall = .None
+        return true
+    }
+    false
+}
+
+/// Builds the control-API `EntryInfo` view with deterministically sorted `latency_ms`,
+/// `latency_samples`, and `city_latency_ms` maps matching Rust `src/pool/entry.rs::EntryState::to_info`.
+pub fn EntryState.to_info(e: EntryState, _now_ns: u64) -> EntryInfo {
+    let ccs: Vec<str> = Vec.with_capacity<str>(e.latency.len())
+    e.latency.for_each { k, _v => ccs.push(k.clone()) }
+    ccs.sort()
+    let latency_ms: Map<str, i64> = Map.with_capacity<str, i64>(ccs.len())
+    let latency_samples: Map<str, u64> = Map.with_capacity<str, u64>(ccs.len())
+    for cc in move ccs {
+        if e.latency.get_view_str(cc) is .Some(sv) {
+            let st: LatencyStat = sv.to_owned()
+            let ms_i64: i64 = (st.ewma_ns() / 1_000_000u64).to_i64()
+            latency_ms.insert(cc.clone(), ms_i64)
+            latency_samples.insert(move cc, st.samples)
+        }
+    }
+    let cities: Vec<str> = Vec.with_capacity<str>(e.city_latency.len())
+    e.city_latency.for_each { k, _v => cities.push(k.clone()) }
+    cities.sort()
+    let city_latency_ms: Map<str, i64> = Map.with_capacity<str, i64>(cities.len())
+    for city in move cities {
+        if e.city_latency.get_view_str(city) is .Some(sv) {
+            let st: LatencyStat = sv.to_owned()
+            let ms_i64: i64 = (st.ewma_ns() / 1_000_000u64).to_i64()
+            city_latency_ms.insert(move city, ms_i64)
+        }
+    }
+    let opened_at: Option<str> = match e.opened_at_wall {
+        .Some(ts) => .Some(egress.util.format_rfc3339(ts)),
+        .None => .None,
+    }
+    EntryInfo {
+        id: e.spec.id.clone(),
+        country: e.spec.country.clone(),
+        city: e.spec.city.clone(),
+        endpoint: e.spec.endpoint.clone(),
+        r#region: egress.georoute.region_of(e.spec.country).as_str(),
+        open: e.open,
+        opened_at: move opened_at,
+        failures: e.failures,
+        last_error: e.last_error.clone(),
+        latency_ms: move latency_ms,
+        latency_samples: move latency_samples,
+        city_latency_ms: move city_latency_ms,
+        bytes_sent: e.bytes_sent,
+        bytes_received: e.bytes_received,
+    }
+}
+
+/// Fast non-cryptographic SplitMix64 step used for pool selection & exploration jitter.
+@inline
+@overflow(wrap)
+pub fn rng_next_u64(mut state: u64) -> u64 {
+    state = state + 0x9e37_79b9_7f4a_7c15u64
+    let z: u64 = state
+    z = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    z ^ (z >> 31u64)
+}
+
+/// Uniform float in `[0.0, 1.0)` derived from `rng_next_u64`.
+@inline
+pub fn rng_next_f64(mut state: u64) -> f64 {
+    let bits: u64 = rng_next_u64(mut state) >> 11u64
+    bits.to_f64() / 9007199254740992.0
+}
+
+/// Uniform integer in `[0, bound)` (requires `bound > 0`).
+@inline
+pub fn rng_range(mut state: u64, bound: u64) -> u64 {
+    if bound <= 1 { return 0 }
+    rng_next_u64(mut state) % bound
+}
+
+@derive(Copy)
+priv struct ScoredEntryIdx {
+    idx: u64,
+    score: u64,
+}
+
+/// Orders shared entry IDs for dialing `(exit_country, exit_city)` at monotonic time `now_ns`,
+/// matching Rust `Pool::ordered_entry_ids_locked_at`:
+/// 1. Tiered candidates: healthy non-avoided -> non-avoided -> all entries;
+/// 2. Sorted by `(score_for_ns, id)`;
+/// 3. If `allow_explore && explore_rate > 0.0 && len > 1`:
+///    - First checks for a bounded stale re-probe (min by `(hops asc, age desc)`), promoting
+///      it to index 0 and marking `reprobed_at` to prevent stampede;
+///    - Otherwise draws probabilistically (`< explore_rate`) and picks a non-primary entry
+///      proportionally to `explore_weight(...)`, promoting it to index 0.
+pub fn ordered_entry_ids_for_at(
+    mut entries: Vec<EntryState>,
+    exit_country: str,
+    exit_city: str,
+    avoid: Set<str>,
+    now_ns: u64,
+    allow_explore: bool,
+    explore_rate: f64,
+    mut rng_state: u64,
+) -> Vec<str> {
+    let n: u64 = entries.len()
+    if n == 0 {
+        return []
+    }
+    let scored: Vec<ScoredEntryIdx> = Vec.with_capacity<ScoredEntryIdx>(n)
+
+    // Tier 1: healthy and not avoided.
+    for i in 0..n {
+        if !entries[i].is_disabled(now_ns) && !avoid.contains(entries[i].spec.id) {
+            scored.push(ScoredEntryIdx {
+                idx: i,
+                score: entries[i].score_for_ns(exit_country, exit_city),
+            })
+        }
+    }
+    // Tier 2: any non-avoided (even if temporarily disabled).
+    if scored.is_empty() && !avoid.is_empty() {
+        for i in 0..n {
+            if !avoid.contains(entries[i].spec.id) {
+                scored.push(ScoredEntryIdx {
+                    idx: i,
+                    score: entries[i].score_for_ns(exit_country, exit_city),
+                })
+            }
+        }
+    }
+    // Tier 3: all entries.
+    if scored.is_empty() {
+        for i in 0..n {
+            scored.push(ScoredEntryIdx {
+                idx: i,
+                score: entries[i].score_for_ns(exit_country, exit_city),
+            })
+        }
+    }
+
+    scored.sort_by { a, b =>
+        if a.score < b.score {
+            .Less
+        } else if a.score > b.score {
+            .Greater
+        } else {
+            std.Ord.cmp(entries[a.idx].spec.id, entries[b.idx].spec.id)
+        }
+    }
+
+    if allow_explore && scored.len() > 1 && explore_rate > 0.0 {
+        let best_idx: u64 = scored[0].idx
+        let best_score: u64 = scored[0].score
+        // Establish a real latency baseline on the geographically closest
+        // primary before spending requests exploring cross-continent entries.
+        if entries[best_idx].has_measurement_for(exit_country, exit_city) {
+            let best_hops: u64 = egress.georoute.cost(entries[best_idx].spec.country, exit_country).to_u64()
+            let min_hops: u64 = best_hops
+            for pos in 1..scored.len() {
+                let h: u64 = egress.georoute.cost(entries[scored[pos].idx].spec.country, exit_country).to_u64()
+                if h < min_hops {
+                    min_hops = h
+                }
+            }
+
+            // Dispatch a single bounded stale re-probe when a closest-tier
+            // (or anomalously degraded 1-hop neighbor) entry has gone stale.
+            let has_stale: bool = false
+            let stale_swap_pos: u64 = 0
+            let stale_entry_idx: u64 = 0
+            let stale_best_hops: u64 = 0
+            let stale_best_age: u64 = 0
+            for pos in 1..scored.len() {
+                let idx: u64 = scored[pos].idx
+                if entries[idx].stale_reprobe_age_at(
+                    exit_country,
+                    exit_city,
+                    best_score,
+                    min_hops,
+                    best_hops,
+                    now_ns,
+                ) is .Some(age) {
+                    let hops: u64 = egress.georoute.cost(entries[idx].spec.country, exit_country).to_u64()
+                    if !has_stale
+                        || hops < stale_best_hops
+                        || (hops == stale_best_hops && age > stale_best_age)
+                    {
+                        has_stale = true
+                        stale_swap_pos = pos
+                        stale_entry_idx = idx
+                        stale_best_hops = hops
+                        stale_best_age = age
+                    }
+                }
+            }
+
+            if has_stale {
+                entries[stale_entry_idx].mark_stale_reprobed_at(exit_country, exit_city, now_ns)
+                scored.swap(0, stale_swap_pos)
+            } else {
+                let count: u64 = scored.len() - 1
+                let weights: Vec<f64> = Vec.with_capacity<f64>(count)
+                let total_weight: f64 = 0.0
+                for pos in 1..scored.len() {
+                    let idx: u64 = scored[pos].idx
+                    let w: f64 = entries[idx].explore_weight(exit_country, exit_city, best_score, min_hops, best_hops)
+                    weights.push(w)
+                    total_weight += w
+                }
+                // Scale exploration probability by `min(total_weight, 1.0)` so
+                // dominant local primaries cut wasteful detours proportionally.
+                let effective_explore_rate: f64 = if total_weight > 0.0 && total_weight.is_finite() {
+                    explore_rate * std.f64.min(total_weight, 1.0)
+                } else {
+                    0.0
+                }
+                if effective_explore_rate > 0.0 && rng_next_f64(mut rng_state) < effective_explore_rate {
+                    let draw: f64 = rng_next_f64(mut rng_state) * total_weight
+                    let chosen: u64 = scored.len() - 1
+                    for off in 0..weights.len() {
+                        let w: f64 = weights[off]
+                        if draw < w {
+                            chosen = off + 1
+                            break
+                        }
+                        draw -= w
+                    }
+                    scored.swap(0, chosen)
+                }
+            }
+        }
+    }
+
+    let out: Vec<str> = Vec.with_capacity<str>(scored.len())
+    for item in scored {
+        out.push(entries[item.idx].spec.id.clone())
+    }
+    out
+}
+
+/// Backward-compatible read-only wrapper for callers passing `[EntryState]` without `exit_city`.
+/// Uses `explore_weight` weighted exploration; callers needing per-city scoring and stale
+/// re-probe anti-stampede marking should call `ordered_entry_ids_for_at`.
+pub fn ordered_entry_ids(
+    entries: [EntryState],
+    exit_country: str,
+    avoid: Set<str>,
+    now_ns: u64,
+    allow_explore: bool,
+    explore_rate: f64,
+    mut rng_state: u64,
+) -> Vec<str> {
+    let n: u64 = entries.len()
+    if n == 0 {
+        return []
+    }
+    let scored: Vec<ScoredEntryIdx> = Vec.with_capacity<ScoredEntryIdx>(n)
+
+    for i in 0..n {
+        if !entries[i].is_disabled(now_ns) && !avoid.contains(entries[i].spec.id) {
+            scored.push(ScoredEntryIdx {
+                idx: i,
+                score: entries[i].score_ns(exit_country),
+            })
+        }
+    }
+    if scored.is_empty() && !avoid.is_empty() {
+        for i in 0..n {
+            if !avoid.contains(entries[i].spec.id) {
+                scored.push(ScoredEntryIdx {
+                    idx: i,
+                    score: entries[i].score_ns(exit_country),
+                })
+            }
+        }
+    }
+    if scored.is_empty() {
+        for i in 0..n {
+            scored.push(ScoredEntryIdx {
+                idx: i,
+                score: entries[i].score_ns(exit_country),
+            })
+        }
+    }
+
+    scored.sort_by { a, b =>
+        if a.score < b.score {
+            .Less
+        } else if a.score > b.score {
+            .Greater
+        } else {
+            std.Ord.cmp(entries[a.idx].spec.id, entries[b.idx].spec.id)
+        }
+    }
+
+    if allow_explore && scored.len() > 1 && explore_rate > 0.0 {
+        let best_idx: u64 = scored[0].idx
+        let best_score: u64 = scored[0].score
+        if entries[best_idx].has_measurement_for(exit_country, "") {
+            let best_hops: u64 = egress.georoute.cost(entries[best_idx].spec.country, exit_country).to_u64()
+            let min_hops: u64 = best_hops
+            for pos in 1..scored.len() {
+                let h: u64 = egress.georoute.cost(entries[scored[pos].idx].spec.country, exit_country).to_u64()
+                if h < min_hops {
+                    min_hops = h
+                }
+            }
+            let count: u64 = scored.len() - 1
+            let weights: Vec<f64> = Vec.with_capacity<f64>(count)
+            let total_weight: f64 = 0.0
+            for pos in 1..scored.len() {
+                let idx: u64 = scored[pos].idx
+                let w: f64 = entries[idx].explore_weight(exit_country, "", best_score, min_hops, best_hops)
+                weights.push(w)
+                total_weight += w
+            }
+            let effective_explore_rate: f64 = if total_weight > 0.0 && total_weight.is_finite() {
+                explore_rate * std.f64.min(total_weight, 1.0)
+            } else {
+                0.0
+            }
+            if effective_explore_rate > 0.0 && rng_next_f64(mut rng_state) < effective_explore_rate {
+                let draw: f64 = rng_next_f64(mut rng_state) * total_weight
+                let chosen: u64 = scored.len() - 1
+                for off in 0..weights.len() {
+                    let w: f64 = weights[off]
+                    if draw < w {
+                        chosen = off + 1
+                        break
+                    }
+                    draw -= w
+                }
+                scored.swap(0, chosen)
+            }
+        }
+    }
+
+    let out: Vec<str> = Vec.with_capacity<str>(scored.len())
+    for item in scored {
+        out.push(entries[item.idx].spec.id.clone())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn test_de_spec() -> EntrySpec {
+    EntrySpec {
+        id: "de-entry",
+        country: "de",
+        city: "fra",
+        endpoint: "198.51.100.1:51820",
+    }
+}
+
+test "record_latency clears failure streak even without country or duration" {
+    let entry: EntryState = EntryState.new(test_de_spec())
+    entry.failures = 2
+    entry.last_error = "transient error"
+
+    entry.record_latency("", 40_000_000)
+    assert entry.failures == 0
+    assert entry.last_error.is_empty()
+    assert entry.latency.is_empty()
+
+    entry.failures = 1
+    entry.last_error = "another error"
+    entry.record_latency("de", 0)
+    assert entry.failures == 0
+    assert entry.last_error.is_empty()
+    assert entry.latency.is_empty()
+}
+
+test "record_latency winsorizes single upward spike and accelerates downward recovery" {
+    let entry: EntryState = EntryState.new(test_de_spec())
+    entry.record_latency("us", 166_000_000)
+    assert entry.score_ns("us") == 166_000_000
+
+    // Single 2.5s SYN-retransmit outlier is clamped to 2x (332ms) and blended
+    // with EWMA_ALPHA=0.2 -> ~199.2ms (stays below a 208ms runner-up).
+    entry.record_latency("us", 2_500_000_000)
+    let after_one_spike: u64 = entry.score_ns("us")
+    assert after_one_spike < 205_000_000
+    assert after_one_spike > 190_000_000
+
+    // Sustained degradation (~350ms) still crosses a 208ms runner-up promptly.
+    entry.record_latency("us", 350_000_000)
+    assert entry.score_ns("us") > 220_000_000
+
+    // Downward recovery uses EWMA_ALPHA_DOWN so faster paths recover promptly.
+    let before_recovery: u64 = entry.score_ns("us")
+    entry.record_latency("us", 120_000_000)
+    let after_recovery: u64 = entry.score_ns("us")
+    let expected_s: f64 = EWMA_ALPHA_DOWN * 0.12 + (1.0 - EWMA_ALPHA_DOWN) * (before_recovery.to_f64() / 1_000_000_000.0)
+    let expected_ns: u64 = (expected_s * 1_000_000_000.0).round().to_u64()
+    assert abs_diff_u64(after_recovery, expected_ns) <= 1_000_000
+}
+
+test "downward ewma recovers runner up within two samples" {
+    let sg: EntryState = EntryState.new(EntrySpec {
+        id: "sg-sin-wg-101",
+        country: "sg",
+        city: "sg-sin",
+        endpoint: "198.51.100.1:51820",
+    })
+    sg.record_latency_at("au", "au-syd", 251_000_000, 1_000)
+    sg.record_latency_at("au", "au-syd", 160_000_000, 2_000)
+    sg.record_latency_at("au", "au-syd", 160_000_000, 3_000)
+    assert sg.score_for_ns("au", "au-syd") < 201_000_000
+}
+
+test "explore_weight prioritizes unmeasured and close runner ups over far entries" {
+    let best: u64 = 201_000_000
+    let best_hops: u64 = egress.georoute.cost("jp", "au").to_u64()
+
+    let sg_unmeasured: EntryState = EntryState.new(EntrySpec {
+        id: "sg-sin-wg-101",
+        country: "sg",
+        city: "sg-sin",
+        endpoint: "198.51.100.1:51820",
+    })
+    assert sg_unmeasured.explore_weight("au", "au-syd", best, best_hops, best_hops) == 1.0
+
+    let de_unmeasured: EntryState = EntryState.new(test_de_spec())
+    let w_de_unmeasured: f64 = de_unmeasured.explore_weight("au", "au-syd", best, best_hops, best_hops)
+    assert std.f64.abs(w_de_unmeasured - 0.04) < 0.000_000_001
+
+    let close_runner_up: EntryState = EntryState.new(EntrySpec {
+        id: "sg-sin-wg-101",
+        country: "sg",
+        city: "sg-sin",
+        endpoint: "198.51.100.1:51820",
+    })
+    close_runner_up.record_latency_at("au", "au-syd", 251_000_000, 1_000)
+    close_runner_up.record_latency_at("au", "au-syd", 251_000_000, 2_000)
+    let w_close: f64 = close_runner_up.explore_weight("au", "au-syd", best, best_hops, best_hops)
+    assert w_close >= 0.35 && w_close < 0.5
+
+    let far_entry: EntryState = EntryState.new(test_de_spec())
+    far_entry.record_latency_at("au", "au-syd", 710_000_000, 1_000)
+    far_entry.record_latency_at("au", "au-syd", 710_000_000, 2_000)
+    let w_far: f64 = far_entry.explore_weight("au", "au-syd", best, best_hops, best_hops)
+    assert w_far >= EXPLORE_MIN_WEIGHT && w_far < 0.01
+    assert w_close > w_far * 40.0
+
+    // Single-sample outlier keeps unconfirmed re-verification floor for same-tier entry.
+    let sg_one_slow: EntryState = EntryState.new(EntrySpec {
+        id: "sg-sin-wg-101",
+        country: "sg",
+        city: "sg-sin",
+        endpoint: "198.51.100.1:51820",
+    })
+    sg_one_slow.record_latency_at("au", "au-per", 401_000_000, 1_000)
+    let w_per_once: f64 = sg_one_slow.explore_weight("au", "au-per", 193_000_000, best_hops, best_hops)
+    assert std.f64.abs(w_per_once - EXPLORE_UNCONFIRMED_MIN_WEIGHT) < 0.000_000_001
+
+    // Unmeasured city in the same country gets discovery floor for same-tier entry.
+    let w_mel_unmeasured: f64 = sg_one_slow.explore_weight("au", "au-mel", 212_000_000, best_hops, best_hops)
+    assert std.f64.abs(w_mel_unmeasured - EXPLORE_UNMEASURED_CITY_SAME_TIER_FLOOR) < 0.000_000_001
+
+    // Second slow sample confirms au-per -> natural ratio^4 decay.
+    sg_one_slow.record_latency_at("au", "au-per", 401_000_000, 2_000)
+    let w_per_confirmed: f64 = sg_one_slow.explore_weight("au", "au-per", 193_000_000, best_hops, best_hops)
+    assert w_per_confirmed < 0.06
+
+    // Distant entry (de-fra -> us) with confirmed country EWMA must NOT get same-tier floor.
+    let de_us: EntryState = EntryState.new(test_de_spec())
+    de_us.record_latency_at("us", "us-qas", 373_000_000, 1_000)
+    de_us.record_latency_at("us", "us-hou", 373_000_000, 2_000)
+    let us_min_hops: u64 = egress.georoute.cost("us", "us").to_u64()
+    let w_de_us_lax: f64 = de_us.explore_weight("us", "us-lax", 144_000_000, us_min_hops, us_min_hops)
+    assert w_de_us_lax < 0.03
+
+    // Regression (1aaf2f5): when a non-local entry wins primary (jp-tyo hops=3 on us,
+    // sg-sin hops=4 on fr-mrs), other distant entries must NOT get same-tier or closer floors
+    // because min_hops is still 0 (local us-sjc / de-fra exists).
+    let jp_us_hops: u64 = egress.georoute.cost("jp", "us").to_u64()
+    let w_de_us_atl_under_jp: f64 = de_us.explore_weight("us", "us-atl", 226_000_000, us_min_hops, jp_us_hops)
+    assert w_de_us_atl_under_jp < 0.15
+
+    // Regression (c31961a): confirmed slower distant entries must stay bounded by their
+    // geographic prior weight even on high-latency baselines (sg-sin -> de-fra at 270ms vs 233ms,
+    // de-fra -> us-nyc at 314ms vs 216ms) instead of inflating above prior_weight.
+    let de_min_hops: u64 = egress.georoute.cost("de", "de").to_u64()
+    let sg_de: EntryState = EntryState.new(EntrySpec {
+        id: "sg-sin-wg-101",
+        country: "sg",
+        city: "sg-sin",
+        endpoint: "198.51.100.1:51820",
+    })
+    let sg_de_denom: f64 = (1u64 + egress.georoute.cost("sg", "de").to_u64()).to_f64()
+    let sg_de_prior: f64 = 1.0 / (sg_de_denom * sg_de_denom)
+    sg_de.record_latency_at("de", "de-fra", 270_000_000, 1_000)
+    sg_de.record_latency_at("de", "de-fra", 270_000_000, 2_000)
+    let w_sg_de: f64 = sg_de.explore_weight("de", "de-fra", 233_000_000, de_min_hops, de_min_hops)
+    assert w_sg_de < sg_de_prior && w_sg_de < 0.03
+
+    let de_us_nyc: EntryState = EntryState.new(test_de_spec())
+    let de_us_denom: f64 = (1u64 + egress.georoute.cost("de", "us").to_u64()).to_f64()
+    let de_us_prior: f64 = 1.0 / (de_us_denom * de_us_denom)
+    de_us_nyc.record_latency_at("us", "us-nyc", 314_000_000, 1_000)
+    de_us_nyc.record_latency_at("us", "us-nyc", 314_000_000, 2_000)
+    let w_de_us_nyc: f64 = de_us_nyc.explore_weight("us", "us-nyc", 216_000_000, us_min_hops, jp_us_hops)
+    assert w_de_us_nyc < de_us_prior * 0.3
+
+    let us_fr: EntryState = EntryState.new(EntrySpec {
+        id: "us-sjc-wg-003",
+        country: "us",
+        city: "us-sjc",
+        endpoint: "198.51.100.3:51820",
+    })
+    us_fr.record_latency_at("fr", "fr-par", 278_000_000, 1_000)
+    us_fr.record_latency_at("fr", "fr-par", 278_000_000, 2_000)
+    let fr_min_hops: u64 = egress.georoute.cost("de", "fr").to_u64()
+    let sg_fr_hops: u64 = egress.georoute.cost("sg", "fr").to_u64()
+    let w_us_fr_mrs: f64 = us_fr.explore_weight("fr", "fr-mrs", 227_000_000, fr_min_hops, sg_fr_hops)
+    assert w_us_fr_mrs < 0.05
+}
+
+test "record_latency caps initial outlier and keeps low latency headroom" {
+    let entry: EntryState = EntryState.new(test_de_spec())
+    entry.record_latency("jp", 2_450_000_000)
+    assert entry.score_ns("jp") == MAX_LATENCY_SAMPLE_NS
+
+    entry.record_latency("sg", 60_000_000)
+    entry.record_latency("sg", 1_500_000_000)
+    assert entry.score_ns("sg") == 80_000_000
+}
+
+test "score_for isolates cross continent cities and serializes city_latency_ms" {
+    let us_sjc: EntryState = EntryState.new(EntrySpec {
+        id: "us-sjc-entry",
+        country: "us",
+        city: "us-sjc",
+        endpoint: "198.51.100.1:51820",
+    })
+    let jp_tyo: EntryState = EntryState.new(EntrySpec {
+        id: "jp-tyo-entry",
+        country: "jp",
+        city: "jp-tyo",
+        endpoint: "198.51.100.2:51820",
+    })
+
+    us_sjc.record_latency_at("us", "us-sjc", 130_000_000, 1_000)
+    for _ in 0..12 {
+        us_sjc.record_latency_at("us", "us-nyc", 215_000_000, 2_000)
+    }
+    jp_tyo.record_latency_at("us", "us-nyc", 250_000_000, 1_000)
+    for _ in 0..10 {
+        jp_tyo.record_latency_at("us", "us-sjc", 190_000_000, 2_000)
+    }
+
+    // Country-level EWMAs have inverted due to traffic mix...
+    assert jp_tyo.score_ns("us") < us_sjc.score_ns("us")
+
+    // ...yet per-city scoring keeps us-sjc strictly faster for BOTH coasts!
+    assert us_sjc.score_for_ns("us", "us-sjc") == 130_000_000
+    assert us_sjc.score_for_ns("us", "us-sjc") < jp_tyo.score_for_ns("us", "us-sjc")
+    assert us_sjc.score_for_ns("us", " US-NYC ") < jp_tyo.score_for_ns("us", "us-nyc")
+
+    // Unmeasured city falls back to country EWMA; unmeasured country falls back to prior.
+    assert us_sjc.score_for_ns("us", "us-dal") == us_sjc.score_ns("us")
+    assert us_sjc.score_for_ns("br", "br-sao") == us_sjc.score_ns("br")
+
+    let info: EntryInfo = us_sjc.to_info(0)
+    assert info.city_latency_ms.get_view_str("us-sjc") is .Some(v1) && v1.to_owned() == 130
+    assert info.city_latency_ms.get_view_str("us-nyc") is .Some(v2) && v2.to_owned() == 215
+    assert info.latency_ms.get_view_str("us").is_some()
+    let js: str = std.json.encode(info)
+    assert js.contains("\"city_latency_ms\":{\"us-nyc\":215,\"us-sjc\":130}")
+    assert !js.contains("\"failures\"")
+    assert !js.contains("\"opened_at\"")
+}
+
+test "downward cap escapes syn retransmit poisoning and reclaims home city" {
+    let sg: EntryState = EntryState.new(EntrySpec {
+        id: "sg-sin-wg-101",
+        country: "sg",
+        city: "sg-sin",
+        endpoint: "198.51.100.1:51820",
+    })
+    sg.record_latency_at("hk", "hk-hkg", 2_000_000_000, 1_000)
+    sg.record_latency_at("hk", "hk-hkg", 100_000_000, 2_000)
+    let after_second: u64 = sg.score_for_ns("hk", "hk-hkg")
+    assert after_second <= 165_000_000
+
+    sg.record_latency_at("hk", "hk-hkg", 100_000_000, 3_000)
+    sg.record_latency_at("hk", "hk-hkg", 100_000_000, 4_000)
+    assert sg.score_for_ns("hk", "hk-hkg") < 125_000_000
+
+    sg.record_latency_at("sg", "sg-sin", 226_000_000, 5_000)
+    sg.record_latency_at("sg", "sg-sin", 69_000_000, 6_000)
+    assert sg.score_for_ns("sg", "sg-sin") < 149_000_000
+}
+
+test "closer entry floor and stale reprobe tiers prevent starvation without far detours" {
+    let t0: u64 = 1_000_000_000_000
+    let sg: EntryState = EntryState.new(EntrySpec {
+        id: "sg-sin-wg-101",
+        country: "sg",
+        city: "sg-sin",
+        endpoint: "198.51.100.1:51820",
+    })
+    sg.record_latency_at("sg", "sg-sin", 226_000_000, t0)
+    sg.record_latency_at("sg", "sg-sin", 226_000_000, t0)
+
+    let sg_min_hops: u64 = egress.georoute.cost("sg", "sg").to_u64()
+    let jp_hops_to_sg: u64 = egress.georoute.cost("jp", "sg").to_u64()
+    let w_sg: f64 = sg.explore_weight("sg", "sg-sin", 149_000_000, sg_min_hops, jp_hops_to_sg)
+    assert std.f64.abs(w_sg - EXPLORE_CLOSER_ENTRY_FLOOR) < 0.000_000_001
+
+    // Not stale yet before STALE_REPROBE_CLOSER_INTERVAL_NS (120s).
+    assert sg.stale_reprobe_age_at("sg", "sg-sin", 149_000_000, sg_min_hops, jp_hops_to_sg, t0 + 60_000_000_000).is_none()
+
+    // Due at 120s; once marked reprobed, suppressed until another 120s elapses.
+    let t_due: u64 = t0 + STALE_REPROBE_CLOSER_INTERVAL_NS
+    assert sg.stale_reprobe_age_at("sg", "sg-sin", 149_000_000, sg_min_hops, jp_hops_to_sg, t_due) is .Some(age1)
+        && age1 == STALE_REPROBE_CLOSER_INTERVAL_NS
+    sg.mark_stale_reprobed_at("sg", "sg-sin", t_due)
+    assert sg.stale_reprobe_age_at("sg", "sg-sin", 149_000_000, sg_min_hops, jp_hops_to_sg, t_due + 60_000_000_000).is_none()
+
+    // Same-tier entry (sg-sin -> au-syd) becomes stale at 300s.
+    let au_hops: u64 = egress.georoute.cost("jp", "au").to_u64()
+    sg.record_latency_at("au", "au-syd", 251_000_000, t0)
+    assert sg.stale_reprobe_age_at("au", "au-syd", 190_000_000, au_hops, au_hops, t0 + STALE_REPROBE_CLOSER_INTERVAL_NS).is_none()
+    assert sg.stale_reprobe_age_at("au", "au-syd", 190_000_000, au_hops, au_hops, t0 + STALE_REPROBE_SAME_TIER_INTERVAL_NS).is_some()
+
+    // 1-hop neighbor (sg-sin -> hk-hkg): normal 180ms (< 2x 125ms) does NOT trigger;
+    // anomalously degraded 400ms (> 2x 125ms) DOES trigger at 300s.
+    let hk_hops: u64 = egress.georoute.cost("jp", "hk").to_u64()
+    sg.record_latency_at("hk", "hk-hkg", 180_000_000, t0)
+    assert sg.stale_reprobe_age_at("hk", "hk-hkg", 125_000_000, hk_hops, hk_hops, t0 + STALE_REPROBE_SAME_TIER_INTERVAL_NS).is_none()
+
+    let sg_poisoned: EntryState = EntryState.new(EntrySpec {
+        id: "sg-sin-wg-101",
+        country: "sg",
+        city: "sg-sin",
+        endpoint: "198.51.100.1:51820",
+    })
+    sg_poisoned.record_latency_at("hk", "hk-hkg", 400_000_000, t0)
+    assert sg_poisoned.stale_reprobe_age_at("hk", "hk-hkg", 125_000_000, hk_hops, hk_hops, t0 + STALE_REPROBE_SAME_TIER_INTERVAL_NS).is_some()
+
+    // Far cross-continent entry (de-fra -> au-syd, excess_hops=4) NEVER triggers stale re-probe.
+    let de: EntryState = EntryState.new(test_de_spec())
+    de.record_latency_at("au", "au-syd", 700_000_000, t0)
+    assert de.stale_reprobe_age_at("au", "au-syd", 190_000_000, au_hops, au_hops, t0 + 3_600_000_000_000).is_none()
+
+    // Regression (1aaf2f5): when non-local jp-tyo (hops=3) leads on us-det (min_hops=0),
+    // neither de-fra (hops=3) nor sg-sin (hops=4, 532ms > 2x 223ms) may trigger stale re-probe;
+    // only local us-sjc (hops=0 == min_hops) triggers.
+    let us_min_hops: u64 = egress.georoute.cost("us", "us").to_u64()
+    let jp_us_hops: u64 = egress.georoute.cost("jp", "us").to_u64()
+    de.record_latency_at("us", "us-det", 330_000_000, t0)
+    assert de.stale_reprobe_age_at("us", "us-det", 223_000_000, us_min_hops, jp_us_hops, t0 + 3_600_000_000_000).is_none()
+    sg.record_latency_at("us", "us-det", 532_000_000, t0)
+    assert sg.stale_reprobe_age_at("us", "us-det", 223_000_000, us_min_hops, jp_us_hops, t0 + 3_600_000_000_000).is_none()
+    let us: EntryState = EntryState.new(EntrySpec {
+        id: "us-sjc-wg-003",
+        country: "us",
+        city: "us-sjc",
+        endpoint: "198.51.100.3:51820",
+    })
+    us.record_latency_at("us", "us-det", 267_000_000, t0)
+    assert us.stale_reprobe_age_at("us", "us-det", 223_000_000, us_min_hops, jp_us_hops, t0 + STALE_REPROBE_CLOSER_INTERVAL_NS).is_some()
+
+    // Regression (1aaf2f5): when sg-sin (hops=4) leads on fr-mrs (min_hops=0),
+    // us-sjc (hops=3) must NOT trigger closer stale re-probe.
+    let fr_min_hops: u64 = egress.georoute.cost("de", "fr").to_u64()
+    let sg_fr_hops: u64 = egress.georoute.cost("sg", "fr").to_u64()
+    us.record_latency_at("fr", "fr-mrs", 310_000_000, t0)
+    assert us.stale_reprobe_age_at("fr", "fr-mrs", 227_000_000, fr_min_hops, sg_fr_hops, t0 + 3_600_000_000_000).is_none()
+}
+
+test "3-strike entry isolation and exponential backoff cap" {
+    let e: EntryState = EntryState.new(EntrySpec {
+        id: "de-entry",
+        country: "de",
+        endpoint: "198.51.100.2:51820",
+    })
+    e.open = true
+    let now: u64 = 1_000_000_000_000
+    let base: u64 = 30_000_000_000 // 30s
+
+    assert !e.penalize("err1", base, now)
+    assert !e.is_disabled(now) && e.open && e.health(now) == .Open
+
+    assert !e.penalize("err2", base, now)
+    assert !e.is_disabled(now) && e.open
+
+    // 3rd failure isolates for 30s and marks closed.
+    assert e.penalize("err3", base, now)
+    assert e.is_disabled(now) && !e.open && e.health(now) == .Disabled
+    assert e.disabled_until_ns == now + base
+    assert !e.is_disabled(now + base)
+
+    // 4th failure doubles to 60s.
+    assert e.penalize("err4", base, now)
+    assert e.disabled_until_ns == now + base * 2
+
+    // Cap at 10m (600s) even after many failures.
+    e.failures = 20
+    assert e.penalize("err21", base, now)
+    assert e.disabled_until_ns == now + MAX_BACKOFF_NS
+}
+
+test "ordered_entry_ids_for_at dispatches single bounded stale reprobe without stampede" {
+    let t0: u64 = 1_000_000_000_000
+    let t_due: u64 = t0 + STALE_REPROBE_CLOSER_INTERVAL_NS + 5_000_000_000
+    let entries: Vec<EntryState> = [
+        EntryState.new(EntrySpec { id: "jp-tyo-wg-101", country: "jp", endpoint: "1.1.1.1:51820" }),
+        EntryState.new(EntrySpec { id: "sg-sin-wg-101", country: "sg", endpoint: "2.2.2.2:51820" }),
+        EntryState.new(EntrySpec { id: "de-fra-wg-201", country: "de", endpoint: "3.3.3.3:51820" }),
+    ]
+    entries[0].record_latency_at("sg", "sg-sin", 149_000_000, t_due)
+    entries[1].record_latency_at("sg", "sg-sin", 226_000_000, t0)
+    entries[2].record_latency_at("sg", "sg-sin", 382_000_000, t0)
+
+    let empty_avoid: Set<str> = Set.new()
+    let rng: u64 = 7
+    // Tiny non-zero explore rate keeps stale re-probe active without probabilistic draws firing.
+    let first: Vec<str> = ordered_entry_ids_for_at(
+        mut entries,
+        "sg",
+        "sg-sin",
+        empty_avoid,
+        t_due,
+        true,
+        0.000_000_001,
+        mut rng,
+    )
+    assert first.len() == 3 && first[0] == "sg-sin-wg-101"
+
+    // Subsequent calls before the re-probe completes stay on primary jp-tyo (zero stampede).
+    for _ in 0..8 {
+        let next: Vec<str> = ordered_entry_ids_for_at(
+            mut entries,
+            "sg",
+            "sg-sin",
+            empty_avoid,
+            t_due,
+            true,
+            0.000_000_001,
+            mut rng,
+        )
+        assert next.len() == 3 && next[0] == "jp-tyo-wg-101"
+    }
+}
+
+test "ordered_entry_ids respects georoute prior, ewma, avoidance, and exploration" {
+    let entries: Vec<EntryState> = [
+        EntryState.new(EntrySpec { id: "de-entry", country: "de", endpoint: "1.1.1.1:51820" }),
+        EntryState.new(EntrySpec { id: "jp-entry", country: "jp", endpoint: "2.2.2.2:51820" }),
+        EntryState.new(EntrySpec { id: "us-entry", country: "us", endpoint: "3.3.3.3:51820" }),
+    ]
+    let avoid: Set<str> = Set.new()
+    let rng: u64 = 42
+    let ordered: Vec<str> = ordered_entry_ids(entries.view_of(), "kr", avoid, 1000, false, 0.0, mut rng)
+    assert ordered.len() == 3
+    assert ordered[0] == "jp-entry"
+    assert ordered[1] == "us-entry"
+    assert ordered[2] == "de-entry"
+
+    // Avoid jp-entry -> us-entry comes first, jp-entry omitted.
+    let _ = avoid.insert("jp-entry")
+    let ordered2: Vec<str> = ordered_entry_ids(entries.view_of(), "kr", avoid, 1000, false, 0.0, mut rng)
+    assert ordered2.len() == 2 && ordered2[0] == "us-entry" && ordered2[1] == "de-entry"
+
+    // Unmeasured primary (jp-entry on kr) must NOT explore before establishing baseline (1aaf2f5).
+    let empty_avoid: Set<str> = Set.new()
+    for _ in 0..32 {
+        let cold: Vec<str> = ordered_entry_ids(entries.view_of(), "kr", empty_avoid, 1000, true, 1.0, mut rng)
+        assert cold.len() == 3 && cold[0] == "jp-entry"
+    }
+
+    // Once primary is measured AND another closest-tier entry is unmeasured (total_weight >= 1.0),
+    // exploration rate 1.0 always promotes a non-best candidate to index 0.
+    entries.push(EntryState.new(EntrySpec { id: "kr-entry", country: "kr", endpoint: "4.4.4.4:51820" }))
+    entries[1].record_latency_at("kr", "", 50_000_000, 1000)
+    let explored: Vec<str> = ordered_entry_ids(entries.view_of(), "kr", empty_avoid, 1000, true, 1.0, mut rng)
+    assert explored.len() == 4 && explored[0] != "jp-entry"
+}
+
+test "ordered_entry_ids_for_at gates unmeasured primary and scales exploration by total weight" {
+    let t0: u64 = 1_000_000_000_000
+    let entries: Vec<EntryState> = [
+        EntryState.new(EntrySpec { id: "jp-tyo-wg-101", country: "jp", city: "jp-tyo", endpoint: "1.1.1.1:51820" }),
+        EntryState.new(EntrySpec { id: "sg-sin-wg-101", country: "sg", city: "sg-sin", endpoint: "2.2.2.2:51820" }),
+        EntryState.new(EntrySpec { id: "us-sjc-wg-003", country: "us", city: "us-sjc", endpoint: "3.3.3.3:51820" }),
+        EntryState.new(EntrySpec { id: "de-fra-wg-201", country: "de", city: "de-fra", endpoint: "4.4.4.4:51820" }),
+    ]
+    let avoid: Set<str> = Set.new()
+    let rng: u64 = 12345
+
+    // Cold city (no-svg) where primary de-fra is unmeasured: zero cross-continent exploration even at rate=1.0.
+    for _ in 0..50 {
+        let ids: Vec<str> = ordered_entry_ids_for_at(mut entries, "no", "no-svg", avoid, t0, true, 1.0, mut rng)
+        assert ids[0] == "de-fra-wg-201"
+    }
+
+    // Competitive runner-up (au-syd: jp=201ms, sg=251ms, us=597ms, de=710ms):
+    // total_weight ~= 0.43 -> effective explore rate ~43%, sg-sin captures >90% of explored draws.
+    for _ in 0..2 {
+        entries[0].record_latency_at("au", "au-syd", 201_000_000, t0)
+        entries[1].record_latency_at("au", "au-syd", 251_000_000, t0)
+        entries[2].record_latency_at("au", "au-syd", 597_000_000, t0)
+        entries[3].record_latency_at("au", "au-syd", 710_000_000, t0)
+    }
+    let sg_cnt: u64 = 0
+    let us_cnt: u64 = 0
+    let de_cnt: u64 = 0
+    for _ in 0..1000 {
+        let ids: Vec<str> = ordered_entry_ids_for_at(mut entries, "au", "au-syd", avoid, t0, true, 1.0, mut rng)
+        if ids[0] == "sg-sin-wg-101" {
+            sg_cnt += 1
+        } else if ids[0] == "us-sjc-wg-003" {
+            us_cnt += 1
+        } else if ids[0] == "de-fra-wg-201" {
+            de_cnt += 1
+        }
+    }
+    let explored: u64 = sg_cnt + us_cnt + de_cnt
+    assert explored >= 350 && explored <= 520
+    assert sg_cnt * 10 > explored * 9
+    assert (us_cnt + de_cnt) * 10 < explored
+
+    // Dominant local primary (sg-sin=71ms vs jp=145ms, us=293ms, de=540ms; total_weight ~= 0.062):
+    // keeps >90% on primary even at explore_rate=1.0.
+    for _ in 0..2 {
+        entries[1].record_latency_at("sg", "sg-sin", 71_000_000, t0)
+        entries[0].record_latency_at("sg", "sg-sin", 145_000_000, t0)
+        entries[2].record_latency_at("sg", "sg-sin", 293_000_000, t0)
+        entries[3].record_latency_at("sg", "sg-sin", 540_000_000, t0)
+    }
+    let sg_kept: u64 = 0
+    for _ in 0..1000 {
+        let ids: Vec<str> = ordered_entry_ids_for_at(mut entries, "sg", "sg-sin", avoid, t0, true, 1.0, mut rng)
+        if ids[0] == "sg-sin-wg-101" {
+            sg_kept += 1
+        }
+    }
+    assert sg_kept > 900
+}

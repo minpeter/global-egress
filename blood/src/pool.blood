@@ -1,0 +1,4764 @@
+/// Core egress slot selection pool, sticky sessions, unique-IP batches,
+/// per-target/IP cooldowns, preferred rings, throttled expiration, fault
+/// attribution, inventory persistence, and Control API snapshot queries.
+///
+/// Exact behavioral port of Rust `src/pool/mod.rs` (`egress.pool`).
+namespace egress.pool
+
+/// Minimum interval between full O(N) expiration sweeps on the hot `pick` path (1s).
+priv const EXPIRE_THROTTLE_NS: u64 = 1_000_000_000
+
+/// Upper bound on report cooldown & preferred TTL when `max_report_cooldown_ns` is defaulted (24h).
+priv const DEFAULT_MAX_REPORT_COOLDOWN_NS: u64 = 86_400_000_000_000
+
+/// Upper bound on internal WireGuard-entry -> relay SOCKS5 TCP connect so a blackholed entry
+/// tunnel fails over rapidly instead of stalling for the full destination dial timeout (10s, commit `fae78b5`).
+pub const RELAY_CONNECT_TIMEOUT_NS: u64 = 10_000_000_000u64
+
+/// Extended in-tunnel DNS cache TTL for Mullvad/relay SOCKS5 hops (1h, commit `17bafda`).
+pub const RELAY_DNS_CACHE_TTL_MS: i64 = 3_600_000i64
+
+// ---------------------------------------------------------------------------
+// Public Options & Control API Input/Output Structs
+// ---------------------------------------------------------------------------
+
+/// Runtime tuning options for `Pool`. All durations are in nanoseconds.
+@derive(Show)
+pub struct PoolOptions {
+    pub max_active: u64 = 25,
+    pub max_conns_per_exit: u64 = 8,
+    pub max_concurrent_conns: u64 = 256,
+    pub session_ttl_ns: u64 = 600_000_000_000,
+    pub max_session_ttl_ns: u64 = 86_400_000_000_000,
+    pub max_sessions: u64 = 10_000,
+    pub batch_ttl_ns: u64 = 900_000_000_000,
+    pub max_batch_ttl_ns: u64 = 900_000_000_000,
+    pub max_unique_batches: u64 = 10_000,
+    pub default_report_cooldown_ns: u64 = 900_000_000_000,
+    pub max_report_cooldown_ns: u64 = DEFAULT_MAX_REPORT_COOLDOWN_NS,
+    pub preferred_ttl_ns: u64 = 1_800_000_000_000,
+    pub max_preferred_per_target: u64 = 8,
+    pub idle_timeout_ns: u64 = 600_000_000_000,
+    pub failure_cooldown_ns: u64 = 30_000_000_000,
+    pub failure_threshold: u64 = 3,
+    pub new_tunnel_budget: u64 = 120,
+    pub new_tunnel_window_ns: u64 = 600_000_000_000,
+    pub entry_explore_rate: f64 = 0.0,
+    pub stable_entry_routing: bool = false,
+    pub ip_check_url: str = egress.config.DEFAULT_IP_CHECK_URL,
+    pub ip_refresh_interval_ns: u64 = 0,
+    pub rng_seed: u64 = 0x517c_c1b7_2722_0a95u64,
+}
+
+/// Returns default `PoolOptions` matching Rust `PoolOptions::default()`.
+pub fn PoolOptions.default() -> PoolOptions {
+    PoolOptions {}
+}
+
+/// Converts a validated `egress.config.PoolConfig` into `PoolOptions`.
+pub fn PoolOptions.from_pool_config(cfg: egress.config.PoolConfig) -> PoolOptions {
+    PoolOptions {
+        max_active: cfg.max_active,
+        max_conns_per_exit: cfg.max_conns_per_exit,
+        max_concurrent_conns: cfg.max_concurrent_conns,
+        session_ttl_ns: cfg.session_ttl_ns,
+        max_session_ttl_ns: cfg.max_session_ttl_ns,
+        max_sessions: cfg.max_sessions,
+        batch_ttl_ns: cfg.batch_ttl_ns,
+        max_batch_ttl_ns: cfg.max_batch_ttl_ns,
+        max_unique_batches: cfg.max_unique_batches,
+        default_report_cooldown_ns: cfg.cooldown_ns,
+        max_report_cooldown_ns: DEFAULT_MAX_REPORT_COOLDOWN_NS,
+        preferred_ttl_ns: cfg.preferred_ttl_ns,
+        max_preferred_per_target: cfg.preferred_max,
+        idle_timeout_ns: cfg.idle_timeout_ns,
+        failure_cooldown_ns: cfg.failure_backoff_ns,
+        failure_threshold: 3,
+        new_tunnel_budget: cfg.new_tunnels_per_window,
+        new_tunnel_window_ns: cfg.new_tunnel_window_ns,
+        entry_explore_rate: cfg.entry_explore_rate,
+        stable_entry_routing: cfg.stable_entry_routing,
+        ip_check_url: cfg.ip_check_url.clone(),
+        ip_refresh_interval_ns: cfg.ip_refresh_interval_ns,
+        rng_seed: 0x517c_c1b7_2722_0a95u64,
+    }
+}
+
+/// Feedback input for `POST /v1/report`.
+@derive(Eq, Show)
+pub struct ReportInput {
+    pub slot: str = "",
+    pub public_ip: Option<std.sys.IpAddr> = .None,
+    pub session: str = "",
+    pub target: str = "",
+    pub status: str = "",
+    pub cooldown_ns: Option<u64> = .None,
+    pub reason: str = "",
+    pub rotate_session: bool = false,
+}
+
+/// Outcome of `Pool.report` (`POST /v1/report`).
+@derive(Eq, Show, std.Json)
+pub struct ReportResult {
+    @std.Json(omit_empty: true)
+    pub slot: str = "",
+    @std.Json(omit_empty: true)
+    pub public_ip: str = "",
+    @std.Json(omit_empty: true)
+    pub target: str = "",
+    pub status: str,
+    @std.Json(omit_empty: true)
+    pub cooldown_until: Option<str> = .None,
+    pub session_rotated: bool = false,
+    pub affected_slots: u64 = 0,
+}
+
+/// Feedback input for `POST /v1/prefer`.
+@derive(Eq, Show)
+pub struct PreferInput {
+    pub slot: str = "",
+    pub public_ip: Option<std.sys.IpAddr> = .None,
+    pub session: str = "",
+    pub target: str = "",
+    pub ttl_ns: Option<u64> = .None,
+}
+
+/// Outcome of `Pool.prefer` (`POST /v1/prefer`).
+@derive(Eq, Show, std.Json)
+pub struct PreferResult {
+    pub slot: str,
+    @std.Json(omit_empty: true)
+    pub public_ip: str = "",
+    pub target: str,
+    pub expires_at: str,
+    pub preferred_count: u64,
+}
+
+/// Snapshot of one active sticky session (`GET /v1/sessions/{name}`).
+@derive(Eq, Show, std.Json)
+pub struct SessionInfo {
+    pub name: str,
+    pub slot: str,
+    @std.Json(omit_empty: true)
+    pub provider: str = "",
+    @std.Json(omit_empty: true)
+    pub country: str = "",
+    @std.Json(omit_empty: true)
+    pub city: str = "",
+    @std.Json(omit_empty: true)
+    pub public_ip: str = "",
+    pub open: bool,
+    pub expires_at: str,
+}
+
+/// Summary of `Pool.reconcile_entries`.
+@derive(Copy, Eq, Show)
+pub struct EntryReconcileResult {
+    pub added: u64,
+    pub updated: u64,
+    pub removed: u64,
+    pub total: u64,
+}
+
+/// Summary of `Pool.reconcile_relay_slots`.
+@derive(Copy, Eq, Show)
+pub struct RelayReconcileResult {
+    pub added: u64,
+    pub updated: u64,
+    pub removed: u64,
+    pub total: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Internal Pool State Structures
+// ---------------------------------------------------------------------------
+
+priv struct SlotState {
+    spec: SlotSpec,
+    slot_gen: u64,
+    removed: bool,
+    open: bool,
+    leases: u64,
+    last_used_ns: u64,
+    has_last_used: bool,
+    failures: u64,
+    bytes_sent: u64,
+    bytes_received: u64,
+    last_error: str,
+    has_disabled_until: bool,
+    disabled_until_ns: u64,
+    disabled_until_wall: Option<i64>,
+    public_ip: Option<std.sys.IpAddr>,
+    ip_checked_at_wall: Option<i64>,
+    cooldowns: Map<str, u64>,
+    cooldowns_wall: Map<str, i64>,
+}
+
+priv fn new_slot_state(move spec: SlotSpec, slot_gen: u64) -> SlotState {
+    SlotState {
+        spec: move spec,
+        slot_gen,
+        removed: false,
+        open: false,
+        leases: 0,
+        last_used_ns: 0,
+        has_last_used: false,
+        failures: 0,
+        bytes_sent: 0,
+        bytes_received: 0,
+        last_error: "",
+        has_disabled_until: false,
+        disabled_until_ns: 0,
+        disabled_until_wall: .None,
+        public_ip: .None,
+        ip_checked_at_wall: .None,
+        cooldowns: Map.new(),
+        cooldowns_wall: Map.new(),
+    }
+}
+
+@inline
+priv fn slot_is_open(s: SlotState) -> bool {
+    s.open
+}
+
+@inline
+priv fn slot_ready(s: SlotState) -> bool {
+    !(s.spec.kind is .WireGuard) || s.open
+}
+
+@inline
+priv fn slot_is_disabled(s: SlotState, now_ns: u64) -> bool {
+    s.has_disabled_until && now_ns < s.disabled_until_ns
+}
+
+@inline
+priv fn slot_cooling_down(s: SlotState, target: str, now_ns: u64) -> bool {
+    if target.is_empty() { return false }
+    if s.cooldowns.get_view_str(target) is .Some(until) {
+        return now_ns < until.to_owned()
+    }
+    false
+}
+
+priv struct SessionBinding {
+    slot_idx: u64,
+    slot_id: str,
+    expires_at_ns: u64,
+    expires_at_wall: i64,
+    tor_session_key: Option<str>,
+}
+
+priv struct PendingSessionBinding {
+    slot_idx: u64,
+    slot_id: str,
+    expires_at_ns: u64,
+}
+
+priv struct UniqueBatch {
+    generation: u64,
+    expires_at_ns: u64,
+    used_slots: Set<str>,
+    used_ips: Set<std.sys.IpAddr>,
+    ip_used_at: Map<std.sys.IpAddr, u64>,
+}
+
+priv fn new_unique_batch(generation: u64, expires_at_ns: u64) -> UniqueBatch {
+    UniqueBatch {
+        generation,
+        expires_at_ns,
+        used_slots: Set.new(),
+        used_ips: Set.new(),
+        ip_used_at: Map.new(),
+    }
+}
+
+priv fn batch_has_used(b: UniqueBatch, slot: SlotState) -> bool {
+    if b.used_slots.contains(slot.spec.id) {
+        return true
+    }
+    if !slot.spec.rotating {
+        if slot.public_ip is .Some(ip) {
+            if b.used_ips.contains(ip) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn batch_record_use(mut b: UniqueBatch, slot_id: str, public_ip: Option<std.sys.IpAddr>, now_ns: u64) {
+    let _ = b.used_slots.insert(slot_id.clone())
+    if public_ip is .Some(ip) {
+        let _ = b.used_ips.insert(ip)
+        b.ip_used_at.insert(ip, now_ns)
+    }
+}
+
+priv fn batch_release_use(mut b: UniqueBatch, slot_id: str, public_ip: Option<std.sys.IpAddr>) {
+    let _ = b.used_slots.remove(slot_id)
+    if public_ip is .Some(ip) {
+        let _ = b.used_ips.remove(ip)
+        let _ = b.ip_used_at.remove(ip)
+    }
+}
+
+priv struct PreferredEntry {
+    slot_id: str,
+    public_ip: Option<std.sys.IpAddr>,
+    expires_at_ns: u64,
+    expires_at_wall: i64,
+}
+
+priv struct PreferredSet {
+    items: Vec<PreferredEntry>,
+}
+
+priv fn new_preferred_set() -> PreferredSet {
+    PreferredSet { items: [] }
+}
+
+priv fn preferred_prune(mut ps: PreferredSet, now_ns: u64) {
+    ps.items.retain { item => now_ns < item.expires_at_ns }
+}
+
+priv fn preferred_remove_slot(mut ps: PreferredSet, slot_id: str) {
+    ps.items.retain { item => item.slot_id != slot_id }
+}
+
+priv fn preferred_remove_ip(mut ps: PreferredSet, ip: std.sys.IpAddr) {
+    ps.items.retain { item =>
+        match item.public_ip {
+            .Some(pip) => pip != ip,
+            .None => true,
+        }
+    }
+}
+
+priv fn preferred_remember(
+    mut ps: PreferredSet,
+    move slot_id: str,
+    public_ip: Option<std.sys.IpAddr>,
+    expires_at_ns: u64,
+    expires_at_wall: i64,
+    max_items: u64,
+) {
+    // Remove existing entry for same slot_id (update in place at tail)
+    ps.items.retain { item => item.slot_id != slot_id }
+    ps.items.push(PreferredEntry {
+        slot_id: move slot_id,
+        public_ip,
+        expires_at_ns,
+        expires_at_wall,
+    })
+    if max_items > 0 && ps.items.len() > max_items {
+        let drop_n: u64 = ps.items.len() - max_items
+        let kept: Vec<PreferredEntry> = Vec.with_capacity<PreferredEntry>(max_items)
+        for i in drop_n..ps.items.len() {
+            let e: view PreferredEntry = ps.items[i]
+            kept.push(PreferredEntry {
+                slot_id: e.slot_id.clone(),
+                public_ip: e.public_ip,
+                expires_at_ns: e.expires_at_ns,
+                expires_at_wall: e.expires_at_wall,
+            })
+        }
+        ps.items = move kept
+    }
+}
+
+priv fn preferred_rotate_to_tail(mut ps: PreferredSet, idx: u64) {
+    if idx + 1 >= ps.items.len() { return }
+    for i in idx..(ps.items.len() - 1) {
+        ps.items.swap(i, i + 1)
+    }
+}
+
+/// Inner mutex-protected state of `Pool`.
+/// Slots are stored densely in `slots: Vec<SlotState>` with `order: Vec<u64>` sorted by
+/// `spec.id` so hot-path scans never touch hash maps or clone strings.
+pub struct PoolState {
+    priv opts: PoolOptions,
+    priv slots: Vec<SlotState>,
+    priv slot_index: Map<str, u64>,
+    priv order: Vec<u64>,
+    priv free_slot_indices: Vec<u64>,
+    priv next_slot_gen: u64,
+    priv entries: Vec<EntryState>,
+    priv sessions: Map<str, SessionBinding>,
+    priv pending_sessions: Map<str, PendingSessionBinding>,
+    priv batches: Map<str, UniqueBatch>,
+    priv next_batch_gen: u64,
+    priv ip_cooldowns: Map<str, Map<std.sys.IpAddr, u64>>,
+    priv ip_cooldowns_wall: Map<str, Map<std.sys.IpAddr, i64>>,
+    priv preferred: Map<str, PreferredSet>,
+    priv active_leases: u64,
+    priv pending_tunnel_opens: u64,
+    priv tunnel_opens_window: Vec<u64>,
+    priv refused_busy: u64,
+    priv acquisitions: u64,
+    priv rotations: u64,
+    priv reports: u64,
+    priv failures: u64,
+    priv country_acquisitions: Map<str, u64>,
+    priv metrics: MetricsState,
+    priv rng_state: u64,
+    priv has_last_expire: bool,
+    priv last_expire_ns: u64,
+    priv closing: bool,
+    // Live native transport handles & deferred teardown queues (closed/rotated outside mutex).
+    priv slot_tunnels: Map<str, egress.wgtunnel.TunnelHandle>,
+    priv entry_tunnels: Map<str, egress.wgtunnel.TunnelHandle>,
+    priv tor_backends: Map<str, egress.tor.TorBackend>,
+    priv pending_wg_closes: Vec<egress.wgtunnel.TunnelHandle>,
+    priv pending_tor_rotations: Vec<(str, str)>,
+    // Reusable scratch vectors for hot-path `pick` (zero per-pick Vec heap allocs once warm).
+    priv scratch_ready: Vec<u64>,
+    priv scratch_cold: Vec<u64>,
+    priv scratch_filtered: Vec<u64>,
+}
+
+/// Thread-safe handle to the egress slot pool (`linear`: share via `Pool.share`, release via `Pool.release`).
+pub linear struct Pool {
+    priv inner: Shared<Mutex<PoolState>>,
+}
+
+priv fn rebuild_order_locked(mut st: PoolState) {
+    let n: u64 = st.slot_index.len()
+    let ids: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..st.slots.len() {
+        if !st.slots[i].removed {
+            ids.push(i)
+        }
+    }
+    ids.sort_by { a, b => std.Ord.cmp(st.slots[a].spec.id, st.slots[b].spec.id) }
+    st.order = move ids
+}
+
+priv fn build_pool_state(move specs: Vec<SlotSpec>, move entry_specs: Vec<EntrySpec>, move opts: PoolOptions) -> PoolState {
+    let n: u64 = specs.len()
+    let slots: Vec<SlotState> = Vec.with_capacity<SlotState>(n)
+    let slot_index: Map<str, u64> = Map.with_capacity<str, u64>(n)
+    let next_gen: u64 = 1
+    for spec in move specs {
+        let id: str = spec.id.clone()
+        if slot_index.get_view_str(id) is .Some(existing_idx) {
+            slots[existing_idx.to_owned()].spec = move spec
+        } else {
+            let idx: u64 = slots.len()
+            slots.push(new_slot_state(move spec, next_gen))
+            next_gen += 1
+            slot_index.insert(move id, idx)
+        }
+    }
+
+    let entries: Vec<EntryState> = Vec.with_capacity<EntryState>(entry_specs.len())
+    for es in move entry_specs {
+        entries.push(EntryState.new(move es))
+    }
+    entries.sort_by { a, b => std.Ord.cmp(a.spec.id, b.spec.id) }
+
+    let seed: u64 = if opts.rng_seed == 0 { 0x517c_c1b7_2722_0a95u64 } else { opts.rng_seed }
+    let st: PoolState = PoolState {
+        opts: move opts,
+        slots: move slots,
+        slot_index: move slot_index,
+        order: [],
+        free_slot_indices: [],
+        next_slot_gen: next_gen,
+        entries: move entries,
+        sessions: Map.new(),
+        pending_sessions: Map.new(),
+        batches: Map.new(),
+        next_batch_gen: 1,
+        ip_cooldowns: Map.new(),
+        ip_cooldowns_wall: Map.new(),
+        preferred: Map.new(),
+        active_leases: 0,
+        pending_tunnel_opens: 0,
+        tunnel_opens_window: [],
+        refused_busy: 0,
+        acquisitions: 0,
+        rotations: 0,
+        reports: 0,
+        failures: 0,
+        country_acquisitions: Map.new(),
+        metrics: MetricsState.new(),
+        rng_state: seed,
+        has_last_expire: false,
+        last_expire_ns: 0,
+        closing: false,
+        slot_tunnels: Map.new(),
+        entry_tunnels: Map.new(),
+        tor_backends: Map.new(),
+        pending_wg_closes: [],
+        pending_tor_rotations: [],
+        scratch_ready: Vec.with_capacity<u64>(n),
+        scratch_cold: Vec.with_capacity<u64>(n),
+        scratch_filtered: Vec.with_capacity<u64>(n),
+    }
+    rebuild_order_locked(mut st)
+    st
+}
+
+/// Constructs a `Pool` from provider-neutral slot specs, optional shared entry specs, and options.
+pub fn Pool.new_with_specs(
+    move specs: Vec<SlotSpec>,
+    move entries: Vec<EntrySpec>,
+    move opts: PoolOptions,
+) -> Pool {
+    let st: PoolState = build_pool_state(move specs, move entries, move opts)
+    Pool {
+        inner: Shared.new_mutex(move st),
+    }
+}
+
+/// Clones the thread-safe handle (increments atomic RC). Must be matched with `Pool.release`.
+@inline
+pub fn Pool.share(p: Pool) -> Pool {
+    Pool { inner: p.inner.share() }
+}
+
+/// Releases this `Pool` handle (decrements atomic RC and frees when the last handle drops).
+@inline
+pub fn Pool.release(move p: Pool) {
+    let Pool { inner } = move p
+    Shared.release_mutex(move inner)
+}
+
+/// Marks the pool closing so subsequent `pick` calls fail with `PoolError.Closed`.
+pub fn Pool.close(p: Pool) {
+    p.inner.with_mutex { mut st =>
+        st.closing = true
+        for i in 0..st.slots.len() {
+            st.slots[i].open = false
+        }
+        for i in 0..st.entries.len() {
+            st.entries[i].open = false
+        }
+    }
+}
+
+/// Number of live (non-removed) slots in the pool.
+pub fn Pool.len(p: Pool) -> u64 {
+    p.inner.with_mutex { mut st => st.order.len() }
+}
+
+/// Reports whether the pool has zero live slots.
+pub fn Pool.is_empty(p: Pool) -> bool {
+    p.len() == 0
+}
+
+// ---------------------------------------------------------------------------
+// Internal Selection, Capacity, Expiry & Filtering Logic
+// ---------------------------------------------------------------------------
+
+priv fn clone_opt_str(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+priv fn compute_tor_session_key(spec: SlotSpec, pol: egress.policy.Policy) -> Option<str> {
+    if !(spec.kind is .Tor) {
+        return .None
+    }
+    if spec.tor_session is .Some(s) {
+        return .Some(s.clone())
+    }
+    if !pol.session.is_empty() {
+        return .Some("sess:${pol.session}")
+    }
+    .None
+}
+
+priv fn evict_dynamic_tor_session_locked(mut st: PoolState, binding: SessionBinding) {
+    let .Some(tk) = binding.tor_session_key else { return }
+    let sidx: u64 = if binding.slot_idx < st.slots.len() && st.slots[binding.slot_idx].spec.id == binding.slot_id {
+        binding.slot_idx
+    } else if lookup_slot_idx(st, binding.slot_id) is .Some(found_idx) {
+        found_idx
+    } else {
+        return
+    }
+    let spec: view SlotSpec = st.slots[sidx].spec
+    if !(spec.kind is .Tor) {
+        return
+    }
+    if spec.tor_session is .Some(static_s) && static_s == tk {
+        return
+    }
+    st.pending_tor_rotations.push((spec.provider.clone(), tk.clone()))
+}
+
+priv fn queue_slot_tunnel_close_locked(mut st: PoolState, slot_id: str) {
+    if st.slot_tunnels.remove(slot_id) is .Some(h) {
+        if h.open {
+            st.pending_wg_closes.push(move h)
+        }
+    }
+}
+
+priv fn queue_entry_tunnel_close_locked(mut st: PoolState, entry_id: str) {
+    if st.entry_tunnels.remove(entry_id) is .Some(h) {
+        if h.open {
+            st.pending_wg_closes.push(move h)
+        }
+    }
+}
+
+priv fn normalize_target(pol: egress.policy.Policy, target: str) -> str {
+    let raw: view str = if !pol.health_scope.is_empty() {
+        pol.health_scope.trim_view()
+    } else {
+        target.trim_view()
+    }
+    if raw.is_empty() {
+        return ""
+    }
+    egress.util.to_ascii_lower(raw.to_owned())
+}
+
+priv fn requested_country_of(pol: egress.policy.Policy) -> str {
+    if pol.countries.len() == 1 {
+        pol.countries[0].clone()
+    } else {
+        "any"
+    }
+}
+
+priv fn ip_cooling_down_locked(st: PoolState, target: str, ip: std.sys.IpAddr, now_ns: u64) -> bool {
+    if target.is_empty() { return false }
+    if st.ip_cooldowns.get_view_str(target) is .Some(m) {
+        if m.get_view(ip) is .Some(until) {
+            return now_ns < until.to_owned()
+        }
+    }
+    false
+}
+
+priv fn slot_matches_policy_locked(
+    st: PoolState,
+    slot: SlotState,
+    pol: egress.policy.Policy,
+    wall_now: i64,
+) -> bool {
+    if !pol.provider.is_empty() && !egress.util.eq_ignore_ascii_case(slot.spec.provider, pol.provider) {
+        return false
+    }
+    if !pol.countries.is_empty() {
+        let is_dynamic_tor: bool = (slot.spec.kind is .Tor)
+            && slot.spec.country.is_empty()
+            && slot.spec.capabilities.country_filter
+        if !is_dynamic_tor {
+            let matched_cc: bool = for cc in pol.countries {
+                if egress.util.eq_ignore_ascii_case(slot.spec.country, cc) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !matched_cc { return false }
+        }
+    }
+    if !pol.cities.is_empty() {
+        let matched_city: bool = for city in pol.cities {
+            if egress.util.eq_ignore_ascii_case(slot.spec.city, city) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched_city { return false }
+    }
+    if !pol.unique_batch.is_empty() && slot.spec.rotating {
+        return false
+    }
+    if st.opts.ip_refresh_interval_ns > 0 && (!pol.unique_batch.is_empty() || !pol.exclude_ips.is_empty()) {
+        if slot.spec.rotating {
+            return false
+        }
+        if slot.public_ip is .None {
+            return false
+        }
+        let .Some(checked_at) = slot.ip_checked_at_wall else {
+            return false
+        }
+        // Clock skew in future is treated as fresh (matches Rust `wall_now.signed_duration_since(checked).to_std()`).
+        if wall_now > checked_at {
+            let age_ns: u64 = (wall_now - checked_at).to_u64()
+            if age_ns > st.opts.ip_refresh_interval_ns {
+                return false
+            }
+        }
+    }
+    if !pol.exclude_ips.is_empty() && !slot.spec.rotating {
+        if slot.public_ip is .Some(ip) {
+            for ex in pol.exclude_ips {
+                if ex == ip { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn slot_healthy_locked(st: PoolState, slot: SlotState, target: str, now_ns: u64) -> bool {
+    if slot_is_disabled(slot, now_ns) {
+        return false
+    }
+    if slot_cooling_down(slot, target, now_ns) {
+        return false
+    }
+    if !target.is_empty() && !slot.spec.rotating {
+        if slot.public_ip is .Some(ip) {
+            if ip_cooling_down_locked(st, target, ip, now_ns) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn slot_under_per_exit_cap_locked(st: PoolState, slot: SlotState) -> bool {
+    let cap: u64 = st.opts.max_conns_per_exit
+    cap == 0 || slot.leases < cap
+}
+
+priv fn is_under_capacity_locked(st: PoolState, slot: SlotState) -> bool {
+    if !slot_under_per_exit_cap_locked(st, slot) {
+        return false
+    }
+    let global_cap: u64 = st.opts.max_concurrent_conns
+    global_cap == 0 || st.active_leases < global_cap
+}
+
+priv fn check_capacity_locked(mut st: PoolState, slot_idx: u64) fails { PoolError } {
+    if !is_under_capacity_locked(st, st.slots[slot_idx]) {
+        st.refused_busy += 1
+        fail PoolError.Busy
+    }
+}
+
+priv fn prune_tunnel_opens_locked(mut st: PoolState, now_ns: u64) {
+    let win: u64 = st.opts.new_tunnel_window_ns
+    if win == 0 || st.tunnel_opens_window.is_empty() {
+        return
+    }
+    st.tunnel_opens_window.retain { ts => now_ns.saturating_sub(ts) < win }
+}
+
+priv fn try_ensure_open_slot_capacity_locked(
+    mut st: PoolState,
+    slot_idx: u64,
+    now_ns: u64,
+) -> Option<PoolError> {
+    let slot: view SlotState = st.slots[slot_idx]
+    if !(slot.spec.kind is .WireGuard) || slot.open {
+        return .None
+    }
+    prune_tunnel_opens_locked(mut st, now_ns)
+    if st.opts.new_tunnel_budget > 0
+        && st.tunnel_opens_window.len() + st.pending_tunnel_opens >= st.opts.new_tunnel_budget
+    {
+        return .Some(PoolError.TunnelBudget)
+    }
+    let max_active: u64 = st.opts.max_active
+    if max_active == 0 {
+        return .None
+    }
+    let open_count: u64 = 0
+    for idx in st.order {
+        if (st.slots[idx].spec.kind is .WireGuard) && st.slots[idx].open {
+            open_count += 1
+        }
+    }
+    if open_count + st.pending_tunnel_opens < max_active {
+        return .None
+    }
+    // Evict least-recently-used idle (leases == 0) WireGuard tunnel if available.
+    let found_evict: bool = false
+    let evict_idx: u64 = 0
+    let oldest_used: u64 = std.u64.MAX
+    for idx in st.order {
+        if idx == slot_idx { continue }
+        let s: view SlotState = st.slots[idx]
+        if (s.spec.kind is .WireGuard) && s.open && s.leases == 0 {
+            let lu: u64 = if s.has_last_used { s.last_used_ns } else { 0 }
+            if !found_evict || lu < oldest_used {
+                found_evict = true
+                evict_idx = idx
+                oldest_used = lu
+            }
+        }
+    }
+    if found_evict {
+        let evict_id: str = st.slots[evict_idx].spec.id.clone()
+        st.slots[evict_idx].open = false
+        queue_slot_tunnel_close_locked(mut st, evict_id)
+        return .None
+    }
+    .Some(PoolError.Capacity)
+}
+
+priv fn ensure_open_slot_capacity_locked(mut st: PoolState, slot_idx: u64, now_ns: u64) fails { PoolError } {
+    if try_ensure_open_slot_capacity_locked(mut st, slot_idx, now_ns) is .Some(err) {
+        st.refused_busy += 1
+        fail err
+    }
+}
+
+priv fn prune_ip_cooldown_map(
+    mut m: Map<std.sys.IpAddr, u64>,
+    now_ns: u64,
+    target: str,
+    mut dead_pairs: Vec<(str, std.sys.IpAddr)>,
+) -> bool {
+    let dead_ips: Vec<std.sys.IpAddr> = []
+    m.for_each { ip, until =>
+        if now_ns >= until {
+            dead_ips.push(ip)
+        }
+    }
+    for ip in dead_ips {
+        let _ = m.remove(ip)
+        dead_pairs.push((target.clone(), ip))
+    }
+    m.is_empty()
+}
+
+/// Full expiration sweep over sessions, pending sessions, unique batches, slot/IP cooldowns,
+/// and preferred rings. Called at most once per `EXPIRE_THROTTLE_NS` on the hot path, or
+/// immediately when `max_sessions`/`max_unique_batches` cap would otherwise be hit.
+priv fn expire_locked(mut st: PoolState, now_ns: u64) {
+    st.has_last_expire = true
+    st.last_expire_ns = now_ns
+
+    if !st.sessions.is_empty() {
+        let expired_sessions: Vec<str> = []
+        st.sessions.for_each { k, v =>
+            if now_ns >= v.expires_at_ns {
+                expired_sessions.push(k.clone())
+            }
+        }
+        for k in expired_sessions {
+            if st.sessions.remove(k) is .Some(binding) {
+                evict_dynamic_tor_session_locked(mut st, binding)
+            }
+        }
+    }
+    st.pending_sessions.retain { _k, v => now_ns < v.expires_at_ns }
+    st.batches.retain { _k, v => now_ns < v.expires_at_ns }
+
+    for idx in st.order {
+        if st.slots[idx].has_disabled_until && now_ns >= st.slots[idx].disabled_until_ns {
+            st.slots[idx].has_disabled_until = false
+            st.slots[idx].disabled_until_wall = .None
+        }
+        if !st.slots[idx].cooldowns.is_empty() {
+            let expired_targets: Vec<str> = []
+            st.slots[idx].cooldowns.for_each { t, until =>
+                if now_ns >= until {
+                    expired_targets.push(t.clone())
+                }
+            }
+            for t in expired_targets {
+                let _ = st.slots[idx].cooldowns.remove(t)
+                let _ = st.slots[idx].cooldowns_wall.remove(t)
+            }
+        }
+    }
+
+    if !st.ip_cooldowns.is_empty() {
+        let empty_targets: Vec<str> = []
+        let dead_pairs: Vec<(str, std.sys.IpAddr)> = []
+        st.ip_cooldowns.for_each_mut { t, mut m =>
+            if prune_ip_cooldown_map(mut m, now_ns, t, mut dead_pairs) {
+                empty_targets.push(t.clone())
+            }
+        }
+        for (t, ip) in dead_pairs {
+            let _ = st.ip_cooldowns_wall.modify(t, { mut wm =>
+                let _ = wm.remove(ip)
+            })
+        }
+        for t in empty_targets {
+            let _ = st.ip_cooldowns.remove(t)
+            let _ = st.ip_cooldowns_wall.remove(t)
+        }
+    }
+
+    if !st.preferred.is_empty() {
+        let empty_pref: Vec<str> = []
+        st.preferred.for_each_mut { t, mut ps =>
+            preferred_prune(mut ps, now_ns)
+            if ps.items.is_empty() {
+                empty_pref.push(t.clone())
+            }
+        }
+        for t in empty_pref {
+            let _ = st.preferred.remove(t)
+        }
+    }
+}
+
+priv fn maybe_expire_locked(mut st: PoolState, now_ns: u64) {
+    if !st.has_last_expire || now_ns.saturating_sub(st.last_expire_ns) >= EXPIRE_THROTTLE_NS {
+        expire_locked(mut st, now_ns)
+    }
+}
+
+/// Sticky-session dispersion filter: prefers candidates minimizing `(max(ip_cnt, slot_cnt), slot_cnt)`
+/// across both committed `sessions` and in-flight `pending_sessions` (excluding `pol.session`).
+priv fn filter_least_used_session_candidates(
+    st: PoolState,
+    candidates: [u64],
+    session_name: str,
+    now_ns: u64,
+) -> Vec<u64> {
+    if candidates.len() <= 1 || (st.sessions.is_empty() && st.pending_sessions.is_empty()) {
+        let out: Vec<u64> = Vec.with_capacity<u64>(candidates.len())
+        for idx in candidates { out.push(idx) }
+        return out
+    }
+
+    let slot_counts: Map<u64, u64> = Map.new()
+    let ip_counts: Map<std.sys.IpAddr, u64> = Map.new()
+
+    st.sessions.for_each { name, binding =>
+        if name == session_name || now_ns >= binding.expires_at_ns {
+            return
+        }
+        let sidx: u64 = binding.slot_idx
+        if sidx < st.slots.len() && !st.slots[sidx].removed {
+            let _ = slot_counts.update_or_insert(sidx, { => 1u64 }, { mut c => c += 1 })
+            let s: view SlotState = st.slots[sidx]
+            if !s.spec.rotating {
+                if s.public_ip is .Some(ip) {
+                    let _ = ip_counts.update_or_insert(ip, { => 1u64 }, { mut c => c += 1 })
+                }
+            }
+        }
+    }
+
+    st.pending_sessions.for_each { name, p =>
+        if name == session_name || now_ns >= p.expires_at_ns {
+            return
+        }
+        // Avoid double-counting a session that already has a live committed binding.
+        if st.sessions.get_view_str(name) is .Some(b) && now_ns < b.expires_at_ns {
+            return
+        }
+        let sidx: u64 = p.slot_idx
+        if sidx < st.slots.len() && !st.slots[sidx].removed {
+            let _ = slot_counts.update_or_insert(sidx, { => 1u64 }, { mut c => c += 1 })
+            let s: view SlotState = st.slots[sidx]
+            if !s.spec.rotating {
+                if s.public_ip is .Some(ip) {
+                    let _ = ip_counts.update_or_insert(ip, { => 1u64 }, { mut c => c += 1 })
+                }
+            }
+        }
+    }
+
+    if slot_counts.is_empty() {
+        let out: Vec<u64> = Vec.with_capacity<u64>(candidates.len())
+        for idx in candidates { out.push(idx) }
+        return out
+    }
+
+    let best_primary: u64 = std.u64.MAX
+    let best_secondary: u64 = std.u64.MAX
+    let out: Vec<u64> = Vec.with_capacity<u64>(candidates.len())
+
+    for idx in candidates {
+        let s_cnt: u64 = match slot_counts.get_view(idx) {
+            .Some(v) => v.to_owned(),
+            .None => 0,
+        }
+        let ip_cnt: u64 = if !st.slots[idx].spec.rotating {
+            match st.slots[idx].public_ip {
+                .Some(ip) => match ip_counts.get_view(ip) {
+                    .Some(v) => v.to_owned(),
+                    .None => 0,
+                },
+                .None => 0,
+            }
+        } else {
+            0
+        }
+        let primary: u64 = if ip_cnt > s_cnt { ip_cnt } else { s_cnt }
+        if primary < best_primary || (primary == best_primary && s_cnt < best_secondary) {
+            best_primary = primary
+            best_secondary = s_cnt
+            out.clear()
+            out.push(idx)
+        } else if primary == best_primary && s_cnt == best_secondary {
+            out.push(idx)
+        }
+    }
+    out
+}
+
+/// Reserves lease, pending session, and unique-batch membership atomically under mutex BEFORE dial.
+priv fn reserve_pick_locked(
+    mut st: PoolState,
+    slot_idx: u64,
+    pol: egress.policy.Policy,
+    avoid_entries: Set<str>,
+    now_ns: u64,
+    wall_now: i64,
+    previous_ip_used_at: Option<(std.sys.IpAddr, u64)>,
+) -> PickResult fails { PoolError } {
+    let slot_id: str = st.slots[slot_idx].spec.id.clone()
+    let slot_rotating: bool = st.slots[slot_idx].spec.rotating
+    let slot_public_ip: Option<std.sys.IpAddr> = if slot_rotating {
+        .None
+    } else {
+        st.slots[slot_idx].public_ip
+    }
+
+    // 1. Validate & reserve sticky session capacity (with fallback expiry sweep if full).
+    let sess_ttl: u64 = if pol.ttl_ns > 0 { pol.ttl_ns } else { st.opts.session_ttl_ns }
+    let sess_expires_ns: u64 = 0
+    if !pol.session.is_empty() {
+        let already_known: bool = st.sessions.contains_str(pol.session)
+            || st.pending_sessions.contains_str(pol.session)
+        if !already_known && st.opts.max_sessions > 0 {
+            if st.sessions.len() + st.pending_sessions.len() >= st.opts.max_sessions {
+                expire_locked(mut st, now_ns)
+            }
+            if st.sessions.len() + st.pending_sessions.len() >= st.opts.max_sessions {
+                fail PoolError.SessionFull
+            }
+        }
+        sess_expires_ns = now_ns.saturating_add(sess_ttl)
+    }
+
+    // 2. Validate & reserve unique-IP batch slot/IP (with generation tracking & fallback sweep).
+    let batch_res: Option<BatchReservation> = if !pol.unique_batch.is_empty() {
+        let bttl: u64 = if pol.batch_ttl_ns > 0 { pol.batch_ttl_ns } else { st.opts.batch_ttl_ns }
+        let needs_create: bool = match st.batches.get_view_str(pol.unique_batch) {
+            .Some(b) => now_ns >= b.expires_at_ns,
+            .None => true,
+        }
+        if needs_create {
+            if st.batches.contains_str(pol.unique_batch) {
+                let _ = st.batches.remove(pol.unique_batch)
+            }
+            if st.opts.max_unique_batches > 0 && st.batches.len() >= st.opts.max_unique_batches {
+                expire_locked(mut st, now_ns)
+            }
+            if st.opts.max_unique_batches > 0 && st.batches.len() >= st.opts.max_unique_batches {
+                st.refused_busy += 1
+                fail PoolError.Busy
+            }
+            let gen: u64 = st.next_batch_gen
+            st.next_batch_gen += 1
+            let b: UniqueBatch = new_unique_batch(gen, now_ns.saturating_add(bttl))
+            batch_record_use(mut b, slot_id, slot_public_ip, now_ns)
+            st.batches.insert(pol.unique_batch.clone(), move b)
+            .Some(BatchReservation {
+                batch_name: pol.unique_batch.clone(),
+                generation: gen,
+                slot_id: slot_id.clone(),
+                public_ip: slot_public_ip,
+                previous_ip_used_at,
+                created_batch: true,
+            })
+        } else {
+            let gen_out: u64 = 0
+            let _ = st.batches.modify(pol.unique_batch, { mut b =>
+                gen_out = b.generation
+                batch_record_use(mut b, slot_id, slot_public_ip, now_ns)
+            })
+            .Some(BatchReservation {
+                batch_name: pol.unique_batch.clone(),
+                generation: gen_out,
+                slot_id: slot_id.clone(),
+                public_ip: slot_public_ip,
+                previous_ip_used_at,
+                created_batch: false,
+            })
+        }
+    } else {
+        .None
+    }
+
+    // 3. Commit pending session reservation.
+    if !pol.session.is_empty() {
+        st.pending_sessions.insert(
+            pol.session.clone(),
+            PendingSessionBinding {
+                slot_idx,
+                slot_id: slot_id.clone(),
+                expires_at_ns: sess_expires_ns,
+            },
+        )
+    }
+
+    // 4. Increment slot & global active leases.
+    st.slots[slot_idx].leases += 1
+    st.slots[slot_idx].last_used_ns = now_ns
+    st.slots[slot_idx].has_last_used = true
+    st.active_leases += 1
+
+    let slot_gen: u64 = st.slots[slot_idx].slot_gen
+    let lease: LeaseHandle = LeaseHandle { slot_idx, slot_gen }
+
+    // 5. Dynamic Tor country selection (when Tor slot has empty static country & policy requested countries).
+    let dynamic_tor_country: str = if (st.slots[slot_idx].spec.kind is .Tor)
+        && st.slots[slot_idx].spec.country.is_empty()
+        && !pol.countries.is_empty()
+    {
+        if pol.countries.len() == 1 {
+            pol.countries[0].clone()
+        } else {
+            let ridx: u64 = rng_range(mut st.rng_state, pol.countries.len())
+            pol.countries[ridx].clone()
+        }
+    } else {
+        ""
+    }
+
+    let selected_country: str = if !dynamic_tor_country.is_empty() {
+        dynamic_tor_country.clone()
+    } else {
+        st.slots[slot_idx].spec.country.clone()
+    }
+
+    // 6. For RelaySocks slots, compute ordered shared entry candidates (per-city EWMA + bounded stale re-probe).
+    let entry_candidates: Vec<str> = if st.slots[slot_idx].spec.kind is .RelaySocks {
+        let allow_explore: bool = avoid_entries.is_empty() && !st.opts.stable_entry_routing
+        let slot_city: str = st.slots[slot_idx].spec.city.clone()
+        ordered_entry_ids_for_at(
+            mut st.entries,
+            selected_country,
+            slot_city,
+            avoid_entries,
+            now_ns,
+            allow_explore,
+            st.opts.entry_explore_rate,
+            mut st.rng_state,
+        )
+    } else {
+        []
+    }
+    let primary_entry: str = if !entry_candidates.is_empty() {
+        entry_candidates[0].clone()
+    } else {
+        ""
+    }
+
+    let tor_session_key: Option<str> = compute_tor_session_key(st.slots[slot_idx].spec, pol)
+    let endpoint: UpstreamEndpoint = st.slots[slot_idx].spec.upstream_endpoint_with_tor(
+        primary_entry,
+        dynamic_tor_country,
+        tor_session_key,
+    )
+    let req_cc: str = requested_country_of(pol)
+
+    let meta: PickMeta = PickMeta {
+        slot_id: slot_id.clone(),
+        slot_idx,
+        provider: st.slots[slot_idx].spec.provider.clone(),
+        kind: st.slots[slot_idx].spec.kind,
+        country: selected_country.clone(),
+        city: st.slots[slot_idx].spec.city.clone(),
+        public_ip: slot_public_ip,
+        entry_id: move primary_entry,
+        rotating: slot_rotating,
+        chained: st.slots[slot_idx].spec.kind.is_chained(),
+        requested_country: req_cc.clone(),
+    }
+
+    let reservation: PickReservation = PickReservation {
+        lease,
+        slot_id: move slot_id,
+        session_name: pol.session.clone(),
+        session_ttl_ns: sess_ttl,
+        session_expires_ns: sess_expires_ns,
+        batch: move batch_res,
+        requested_country: move req_cc,
+        selected_country: move selected_country,
+        dynamic_tor_country: move dynamic_tor_country,
+        tor_session_key: move tor_session_key,
+    }
+
+    PickResult {
+        meta: move meta,
+        endpoint: move endpoint,
+        reservation: move reservation,
+        lease,
+        entry_candidates: move entry_candidates,
+    }
+}
+
+priv fn lookup_slot_idx(st: PoolState, slot_id: str) -> Option<u64> {
+    match st.slot_index.get_view_str(slot_id) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn lookup_live_session_slot_id(st: PoolState, name: str, now_ns: u64) -> Option<str> {
+    match st.sessions.get_view_str(name) {
+        .Some(sess) => if now_ns < sess.expires_at_ns { .Some(sess.slot_id.clone()) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn is_batch_blocked_locked(st: PoolState, batch_name: str, sidx: u64, now_ns: u64) -> bool {
+    if batch_name.is_empty() {
+        return false
+    }
+    match st.batches.get_view_str(batch_name) {
+        .Some(b) => now_ns < b.expires_at_ns && batch_has_used(b, st.slots[sidx]),
+        .None => false,
+    }
+}
+
+priv fn find_preferred_slot_locked(
+    st: PoolState,
+    pol: egress.policy.Policy,
+    norm_target: str,
+    now_ns: u64,
+    wall_now: i64,
+) -> Option<(u64, u64)> {
+    match st.preferred.get_view_str(norm_target) {
+        .Some(ps) => {
+            for i in 0..ps.items.len() {
+                let sid: view str = ps.items[i].slot_id
+                if st.slot_index.get_view_str(sid) is .Some(sidx_v) {
+                    let sidx: u64 = sidx_v.to_owned()
+                    if slot_matches_policy_locked(st, st.slots[sidx], pol, wall_now)
+                        && slot_healthy_locked(st, st.slots[sidx], norm_target, now_ns)
+                        && is_under_capacity_locked(st, st.slots[sidx])
+                    {
+                        return .Some((sidx, i))
+                    }
+                }
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+// Candidate classification codes for Step 4 scan:
+// 0 = policy mismatch, 1 = unhealthy, 2 = batch-blocked, 3 = per-exit busy, 4 = ready, 5 = cold.
+priv fn classify_candidate_locked(
+    st: PoolState,
+    sidx: u64,
+    pol: egress.policy.Policy,
+    norm_target: str,
+    has_live_batch: bool,
+    now_ns: u64,
+    wall_now: i64,
+) -> u8 {
+    let s: view SlotState = st.slots[sidx]
+    if !slot_matches_policy_locked(st, s, pol, wall_now) {
+        return 0
+    }
+    if !slot_healthy_locked(st, s, norm_target, now_ns) {
+        return 1
+    }
+    if has_live_batch {
+        if st.batches.get_view_str(pol.unique_batch) is .Some(b) {
+            if batch_has_used(b, s) {
+                return 2
+            }
+        }
+    }
+    if !slot_under_per_exit_cap_locked(st, s) {
+        return 3
+    }
+    if slot_ready(s) { 4 } else { 5 }
+}
+
+priv fn find_oldest_recyclable_slot_locked(
+    st: PoolState,
+    pol: egress.policy.Policy,
+    norm_target: str,
+    now_ns: u64,
+    wall_now: i64,
+) -> Option<(u64, std.sys.IpAddr, u64)> {
+    let found: bool = false
+    let best_sidx: u64 = 0
+    let best_ip: std.sys.IpAddr = std.sys.IpAddr.V4(std.sys.Ipv4Addr.UNSPECIFIED)
+    let best_used_at: u64 = std.u64.MAX
+
+    if st.batches.get_view_str(pol.unique_batch) is .Some(b) {
+        for i in 0..st.order.len() {
+            let sidx: u64 = st.order[i]
+            let s: view SlotState = st.slots[sidx]
+            if s.spec.rotating { continue }
+            let .Some(ip) = s.public_ip else { continue }
+            let used_at: u64 = match b.ip_used_at.get_view(ip) {
+                .Some(v) => v.to_owned(),
+                .None => continue,
+            }
+            if !slot_matches_policy_locked(st, s, pol, wall_now) { continue }
+            if !slot_healthy_locked(st, s, norm_target, now_ns) { continue }
+            if !slot_under_per_exit_cap_locked(st, s) { continue }
+            if !found || used_at < best_used_at {
+                found = true
+                best_sidx = sidx
+                best_ip = ip
+                best_used_at = used_at
+            }
+        }
+    }
+    if found { .Some((best_sidx, best_ip, best_used_at)) } else { .None }
+}
+
+/// Core 5-step slot selection cascade matching Rust `Pool::pick` byte-for-byte.
+priv fn pick_locked(
+    mut st: PoolState,
+    pol: egress.policy.Policy,
+    target: str,
+    avoid_entries: Set<str>,
+    now_ns: u64,
+    wall_now: i64,
+) -> PickResult fails { PoolError } {
+    if st.closing {
+        fail PoolError.Closed
+    }
+    if st.opts.max_session_ttl_ns > 0 && pol.ttl_ns > st.opts.max_session_ttl_ns {
+        fail PoolError.Policy { msg: "session ttl exceeds max_session_ttl" }
+    }
+    if st.opts.max_batch_ttl_ns > 0 && pol.batch_ttl_ns > st.opts.max_batch_ttl_ns {
+        fail PoolError.Policy { msg: "batch ttl exceeds max_batch_ttl" }
+    }
+
+    maybe_expire_locked(mut st, now_ns)
+    let norm_target: str = normalize_target(pol, target)
+
+    // Step 1: live sticky session (`sess=`).
+    if !pol.session.is_empty() {
+        let has_binding: bool = false
+        let live_slot: Option<u64> = match st.sessions.get_view_str(pol.session) {
+            .Some(b) => {
+                has_binding = true
+                if now_ns < b.expires_at_ns && b.slot_idx < st.slots.len() && !st.slots[b.slot_idx].removed {
+                    .Some(b.slot_idx)
+                } else {
+                    .None
+                }
+            }
+            .None => .None,
+        }
+        if live_slot is .Some(sidx) {
+            let slot_ok: bool = (pol.slot.is_empty() || st.slots[sidx].spec.id == pol.slot)
+                && slot_matches_policy_locked(st, st.slots[sidx], pol, wall_now)
+                && slot_healthy_locked(st, st.slots[sidx], norm_target, now_ns)
+            let batch_ok: bool = !is_batch_blocked_locked(st, pol.unique_batch, sidx, now_ns)
+            if slot_ok && batch_ok {
+                check_capacity_locked(mut st, sidx)?
+                ensure_open_slot_capacity_locked(mut st, sidx, now_ns)?
+                return reserve_pick_locked(mut st, sidx, pol, avoid_entries, now_ns, wall_now, .None)?
+            }
+        }
+        if has_binding {
+            // Expired / removed / filtered-out / unhealthy session binding -> drop, evict dynamic Tor circuit, fall through.
+            if st.sessions.remove(pol.session) is .Some(removed_b) {
+                evict_dynamic_tor_session_locked(mut st, removed_b)
+            }
+        }
+    }
+
+    // Step 2: explicit `slot=` pin.
+    if !pol.slot.is_empty() {
+        let sidx: u64 = match lookup_slot_idx(st, pol.slot) {
+            .Some(v) => v,
+            .None => fail PoolError.NoCandidate,
+        }
+        if !slot_matches_policy_locked(st, st.slots[sidx], pol, wall_now) {
+            fail PoolError.NoCandidate
+        }
+        if !slot_healthy_locked(st, st.slots[sidx], norm_target, now_ns) {
+            fail PoolError.Exhausted
+        }
+        if is_batch_blocked_locked(st, pol.unique_batch, sidx, now_ns) {
+            fail PoolError.BatchFull
+        }
+        check_capacity_locked(mut st, sidx)?
+        ensure_open_slot_capacity_locked(mut st, sidx, now_ns)?
+        return reserve_pick_locked(mut st, sidx, pol, avoid_entries, now_ns, wall_now, .None)?
+    }
+
+    // Step 3: preferred ring (`!target.is_empty() && unique_batch.is_empty() && session.is_empty()`).
+    if !norm_target.is_empty() && pol.unique_batch.is_empty() && pol.session.is_empty() {
+        let _ = st.preferred.modify(norm_target, { mut ps =>
+            preferred_prune(mut ps, now_ns)
+        })
+        let picked_pref: Option<(u64, u64)> = find_preferred_slot_locked(st, pol, norm_target, now_ns, wall_now)
+        if picked_pref is .Some((sidx, pref_pos)) {
+            if try_ensure_open_slot_capacity_locked(mut st, sidx, now_ns) is .None {
+                let _ = st.preferred.modify(norm_target, { mut ps =>
+                    preferred_rotate_to_tail(mut ps, pref_pos)
+                })
+                return reserve_pick_locked(mut st, sidx, pol, avoid_entries, now_ns, wall_now, .None)?
+            }
+        }
+    }
+
+    // Step 4: candidate scan over `order` (dense Vec index iteration, zero Map lookups).
+    st.scratch_ready.clear()
+    st.scratch_cold.clear()
+    let matched_any: bool = false
+    let matched_healthy: bool = false
+    let batch_blocked_any: bool = false
+
+    let has_live_batch: bool = if !pol.unique_batch.is_empty() {
+        match st.batches.get_view_str(pol.unique_batch) {
+            .Some(b) => now_ns < b.expires_at_ns,
+            .None => false,
+        }
+    } else {
+        false
+    }
+
+    for i in 0..st.order.len() {
+        let sidx: u64 = st.order[i]
+        let cls: u8 = classify_candidate_locked(st, sidx, pol, norm_target, has_live_batch, now_ns, wall_now)
+        if cls == 0 {
+            continue
+        }
+        matched_any = true
+        if cls == 1 {
+            continue
+        }
+        matched_healthy = true
+        if cls == 2 {
+            batch_blocked_any = true
+            continue
+        }
+        if cls == 3 {
+            continue
+        }
+        if cls == 4 {
+            st.scratch_ready.push(sidx)
+        } else {
+            st.scratch_cold.push(sidx)
+        }
+    }
+
+    // Step 5: `brecycle=1` oldest-burned-IP recycle when batch exhausted all fresh exits.
+    if st.scratch_ready.is_empty()
+        && st.scratch_cold.is_empty()
+        && batch_blocked_any
+        && pol.recycle_batch
+        && !pol.unique_batch.is_empty()
+        && has_live_batch
+    {
+        if find_oldest_recyclable_slot_locked(st, pol, norm_target, now_ns, wall_now)
+            is .Some((best_sidx, best_ip, best_used_at))
+        {
+            check_capacity_locked(mut st, best_sidx)?
+            ensure_open_slot_capacity_locked(mut st, best_sidx, now_ns)?
+            return reserve_pick_locked(
+                mut st,
+                best_sidx,
+                pol,
+                avoid_entries,
+                now_ns,
+                wall_now,
+                .Some((best_ip, best_used_at)),
+            )?
+        }
+    }
+
+    if !matched_any {
+        fail PoolError.NoCandidate
+    }
+    if !matched_healthy {
+        fail PoolError.Exhausted
+    }
+    if st.scratch_ready.is_empty() && st.scratch_cold.is_empty() {
+        if batch_blocked_any {
+            fail PoolError.BatchFull
+        }
+        st.refused_busy += 1
+        fail PoolError.Busy
+    }
+
+    // Global concurrent connection limit check.
+    let global_cap: u64 = st.opts.max_concurrent_conns
+    if global_cap > 0 && st.active_leases >= global_cap {
+        st.refused_busy += 1
+        fail PoolError.Busy
+    }
+
+    // Prefer healthy candidates (`failures < failure_threshold`) over previously tripped
+    // degraded slots whose `disabled_until` has expired, and ready slots over cold WireGuard
+    // tunnels (commit `448e27a`):
+    //   1) Healthy ready slots
+    //   2) Healthy cold slots
+    //   3) Degraded ready slots
+    //   4) Degraded cold slots
+    let failure_threshold: u64 = if st.opts.failure_threshold > 0 { st.opts.failure_threshold } else { 1 }
+    let has_healthy_ready: bool = for idx in st.scratch_ready {
+        if st.slots[idx].failures < failure_threshold { break true }
+    } else {
+        false
+    }
+    let has_healthy_cold: bool = if has_healthy_ready {
+        false
+    } else {
+        for idx in st.scratch_cold {
+            if st.slots[idx].failures < failure_threshold { break true }
+        } else {
+            false
+        }
+    }
+
+    let use_cold: bool = false
+    let use_filtered: bool = false
+    st.scratch_filtered.clear()
+    if has_healthy_ready {
+        use_filtered = true
+        for i in 0..st.scratch_ready.len() {
+            let idx: u64 = st.scratch_ready[i]
+            if st.slots[idx].failures < failure_threshold {
+                st.scratch_filtered.push(idx)
+            }
+        }
+    } else if has_healthy_cold {
+        use_filtered = true
+        use_cold = true
+        for i in 0..st.scratch_cold.len() {
+            let idx: u64 = st.scratch_cold[i]
+            if st.slots[idx].failures < failure_threshold {
+                st.scratch_filtered.push(idx)
+            }
+        }
+    } else if !st.scratch_ready.is_empty() {
+        use_cold = false
+    } else {
+        use_cold = true
+    }
+
+    let chosen_idx: u64 = if !pol.session.is_empty() {
+        let filtered: Vec<u64> = if use_filtered {
+            filter_least_used_session_candidates(st, st.scratch_filtered.view_of(), pol.session, now_ns)
+        } else if use_cold {
+            filter_least_used_session_candidates(st, st.scratch_cold.view_of(), pol.session, now_ns)
+        } else {
+            filter_least_used_session_candidates(st, st.scratch_ready.view_of(), pol.session, now_ns)
+        }
+        let ridx: u64 = rng_range(mut st.rng_state, filtered.len())
+        filtered[ridx]
+    } else if use_filtered {
+        let ridx: u64 = rng_range(mut st.rng_state, st.scratch_filtered.len())
+        st.scratch_filtered[ridx]
+    } else if use_cold {
+        let ridx: u64 = rng_range(mut st.rng_state, st.scratch_cold.len())
+        st.scratch_cold[ridx]
+    } else {
+        let ridx: u64 = rng_range(mut st.rng_state, st.scratch_ready.len())
+        st.scratch_ready[ridx]
+    }
+
+    if use_cold {
+        ensure_open_slot_capacity_locked(mut st, chosen_idx, now_ns)?
+    }
+
+    reserve_pick_locked(mut st, chosen_idx, pol, avoid_entries, now_ns, wall_now, .None)?
+}
+
+// ---------------------------------------------------------------------------
+// Public Hot-Path Selection, Commit, Rollback & Release APIs
+// ---------------------------------------------------------------------------
+
+/// Runs the 5-step selection cascade with explicit monotonic & wall timestamps
+/// (ideal for microbenchmarks and pure unit tests; zero `Clock` overhead).
+pub fn Pool.pick_at(
+    p: Pool,
+    pol: egress.policy.Policy,
+    target: str,
+    avoid_entries: Set<str>,
+    now_ns: u64,
+    wall_now: i64,
+) -> PickResult fails { PoolError } {
+    p.inner.with_mutex { mut st =>
+        pick_locked(mut st, pol, target, avoid_entries, now_ns, wall_now)?
+    }
+}
+
+/// Runs the 5-step selection cascade avoiding `avoid_entries` (for multi-attempt failover).
+pub fn Pool.pick_avoiding_entries(
+    p: Pool,
+    pol: egress.policy.Policy,
+    target: str,
+    avoid_entries: Set<str>,
+) -> PickResult needs { std.sys.Clock } fails { PoolError } {
+    let now_ns: u64 = std.sys.Clock.now()
+    let wall_now: i64 = std.sys.Clock.wall().ns
+    p.pick_at(pol, target, avoid_entries, now_ns, wall_now)?
+}
+
+/// Runs the 5-step selection cascade with an empty `avoid_entries` set.
+pub fn Pool.pick(
+    p: Pool,
+    pol: egress.policy.Policy,
+    target: str,
+) -> PickResult needs { std.sys.Clock } fails { PoolError } {
+    let empty: Set<str> = Set.new()
+    p.pick_avoiding_entries(pol, target, empty)?
+}
+
+/// Commits a pre-dial reservation once the upstream connection succeeds (explicit clock version).
+/// Keeps the `LeaseHandle` active until `Pool.release_lease`.
+pub fn Pool.commit_pick_at(p: Pool, res: PickReservation, now_ns: u64, wall_now: i64) {
+    p.inner.with_mutex { mut st =>
+        if !res.session_name.is_empty() {
+            let _ = st.pending_sessions.remove(res.session_name)
+            let exp_ns: u64 = now_ns.saturating_add(res.session_ttl_ns)
+            let exp_wall: i64 = wall_now.saturating_add(res.session_ttl_ns.to_i64())
+            let prev: Option<SessionBinding> = st.sessions.remove(res.session_name)
+            let new_tk: Option<str> = clone_opt_str(res.tor_session_key)
+            st.sessions.insert(
+                res.session_name.clone(),
+                SessionBinding {
+                    slot_idx: res.lease.slot_idx,
+                    slot_id: res.slot_id.clone(),
+                    expires_at_ns: exp_ns,
+                    expires_at_wall: exp_wall,
+                    tor_session_key: move new_tk,
+                },
+            )
+            if prev is .Some(old) {
+                let same_backend: bool = old.slot_id == res.slot_id
+                    || (old.slot_idx < st.slots.len()
+                        && res.lease.slot_idx < st.slots.len()
+                        && (st.slots[old.slot_idx].spec.kind is .Tor)
+                        && (st.slots[res.lease.slot_idx].spec.kind is .Tor)
+                        && st.slots[old.slot_idx].spec.provider == st.slots[res.lease.slot_idx].spec.provider)
+                if old.tor_session_key != res.tor_session_key || !same_backend {
+                    evict_dynamic_tor_session_locked(mut st, old)
+                }
+            }
+        }
+        st.acquisitions += 1
+        let cc: str = if res.selected_country.is_empty() {
+            "unknown"
+        } else {
+            egress.util.to_ascii_lower(res.selected_country)
+        }
+        let _ = st.country_acquisitions.update_or_insert_str(
+            cc,
+            { => 1u64 },
+            { mut c => c += 1 },
+        )
+    }
+}
+
+/// Commits a pre-dial reservation using `std.sys.Clock`.
+pub fn Pool.commit_pick(p: Pool, res: PickReservation) needs { std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    let wall_now: i64 = std.sys.Clock.wall().ns
+    p.commit_pick_at(res, now_ns, wall_now)
+}
+
+/// Rolls back a failed pre-dial reservation: decrements lease counts, removes the pending
+/// session, and rolls back the unique-IP batch entry ONLY if the batch generation still matches.
+pub fn Pool.rollback_pick(p: Pool, res: PickReservation) {
+    p.inner.with_mutex { mut st =>
+        let idx: u64 = res.lease.slot_idx
+        if res.lease.slot_gen != 0 && idx < st.slots.len() && st.slots[idx].slot_gen == res.lease.slot_gen {
+            if st.slots[idx].leases > 0 {
+                st.slots[idx].leases -= 1
+                st.active_leases = st.active_leases.saturating_sub(1)
+            }
+        }
+        if !res.session_name.is_empty() {
+            let _ = st.pending_sessions.remove(res.session_name)
+        }
+        if res.batch is .Some(bres) {
+            let remove_whole_batch: bool = false
+            let _ = st.batches.modify(bres.batch_name, { mut b =>
+                if b.generation != bres.generation {
+                    return
+                }
+                match bres.previous_ip_used_at {
+                    .Some((prev_ip, prev_ts)) => {
+                        // Restoring a recycled IP leaves it in used_ips/used_slots at its prior timestamp.
+                        b.ip_used_at.insert(prev_ip, prev_ts)
+                    }
+                    .None => {
+                        batch_release_use(mut b, bres.slot_id, bres.public_ip)
+                        if bres.created_batch && b.used_slots.is_empty() {
+                            remove_whole_batch = true
+                        }
+                    }
+                }
+            })
+            if remove_whole_batch {
+                let _ = st.batches.remove(bres.batch_name)
+            }
+        }
+    }
+}
+
+/// Convenience helper for flows that immediately commit the picked lease (e.g. direct tests).
+pub fn Pool.acquire_direct(
+    p: Pool,
+    pol: egress.policy.Policy,
+    target: str,
+) -> PickResult needs { std.sys.Clock } fails { PoolError } {
+    let res: PickResult = p.pick(pol, target)?
+    p.commit_pick(res.reservation)
+    res
+}
+
+/// Releases an active slot lease in O(1) with zero map lookups or allocations.
+pub fn Pool.release_lease(p: Pool, handle: LeaseHandle) {
+    if handle.slot_gen == 0 { return }
+    p.inner.with_mutex { mut st =>
+        let idx: u64 = handle.slot_idx
+        if idx < st.slots.len() && st.slots[idx].slot_gen == handle.slot_gen {
+            if st.slots[idx].leases > 0 {
+                st.slots[idx].leases -= 1
+                st.active_leases = st.active_leases.saturating_sub(1)
+            }
+        }
+    }
+}
+
+/// Releases one active lease by slot ID (fallback when caller did not retain `LeaseHandle`).
+pub fn Pool.release_lease_by_id(p: Pool, slot_id: str) {
+    p.inner.with_mutex { mut st =>
+        if lookup_slot_idx(st, slot_id) is .Some(idx) {
+            if st.slots[idx].leases > 0 {
+                st.slots[idx].leases -= 1
+                st.active_leases = st.active_leases.saturating_sub(1)
+            }
+        }
+    }
+}
+
+/// Returns whether a pinned `slot=` policy can retry on another shared entry tunnel.
+pub fn Pool.can_retry_pinned_slot_entry(p: Pool, slot_id: str) -> bool {
+    p.inner.with_mutex { mut st =>
+        if st.entries.len() <= 1 { return false }
+        if lookup_slot_idx(st, slot_id) is .Some(idx) {
+            return st.slots[idx].spec.kind is .RelaySocks
+        }
+        false
+    }
+}
+
+/// Reports whether `session_name` is still live and bound to `slot_id` with that
+/// slot still healthy and matching `pol` for `target` (commit `fae78b5`).
+///
+/// Used by proxy dial retry logic to avoid hammering the identical healthy sticky slot
+/// repeatedly on a destination refusal or connect timeout.
+pub fn Pool.session_still_bound_to(
+    p: Pool,
+    session_name: str,
+    slot_id: str,
+    pol: egress.policy.Policy,
+    target: str,
+) -> bool needs { std.sys.Clock } {
+    if session_name.is_empty() || slot_id.is_empty() {
+        return false
+    }
+    let norm_target: str = normalize_target(pol, target)
+    let now_ns: u64 = std.sys.Clock.now()
+    let wall_now: i64 = std.sys.Clock.wall().ns
+    p.inner.with_mutex { mut st =>
+        let .Some(binding) = st.sessions.get_view_str(session_name) else {
+            return false
+        }
+        if now_ns >= binding.expires_at_ns || binding.slot_id != slot_id {
+            return false
+        }
+        let .Some(sidx) = lookup_slot_idx(st, slot_id) else {
+            return false
+        }
+        if st.slots[sidx].removed {
+            return false
+        }
+        slot_matches_policy_locked(st, st.slots[sidx], pol, wall_now)
+            && slot_healthy_locked(st, st.slots[sidx], norm_target, now_ns)
+    }
+}
+
+/// Returns entry IDs ordered by per-city/country EWMA, georoute prior, weighted exploration,
+/// and bounded stale re-probe for `(exit_country, exit_city)`.
+pub fn Pool.ordered_entry_ids_for(
+    p: Pool,
+    exit_country: str,
+    exit_city: str,
+    avoid: Set<str>,
+    allow_explore: bool,
+) -> Vec<str> needs { std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    p.inner.with_mutex { mut st =>
+        ordered_entry_ids_for_at(
+            mut st.entries,
+            exit_country,
+            exit_city,
+            avoid,
+            now_ns,
+            allow_explore && !st.opts.stable_entry_routing,
+            st.opts.entry_explore_rate,
+            mut st.rng_state,
+        )
+    }
+}
+
+/// Returns entry IDs ordered by EWMA / georoute prior for `exit_country`.
+pub fn Pool.ordered_entry_ids(
+    p: Pool,
+    exit_country: str,
+    avoid: Set<str>,
+    allow_explore: bool,
+) -> Vec<str> needs { std.sys.Clock } {
+    p.ordered_entry_ids_for(exit_country, "", avoid, allow_explore)
+}
+
+// ---------------------------------------------------------------------------
+// Fault Attribution, Latency, Traffic & Metrics Recording
+// ---------------------------------------------------------------------------
+
+/// Records a successful upstream dial: clears slot failure streak and updates entry EWMA
+/// (legacy country-only wrapper without `Clock` effect).
+pub fn Pool.note_dial_success(
+    p: Pool,
+    slot_id: str,
+    entry_id: str,
+    exit_country: str,
+    elapsed_ns: u64,
+) {
+    p.inner.with_mutex { mut st =>
+        if lookup_slot_idx(st, slot_id) is .Some(idx) {
+            st.slots[idx].failures = 0
+            st.slots[idx].last_error = ""
+        }
+        if !entry_id.is_empty() {
+            for i in 0..st.entries.len() {
+                if st.entries[i].spec.id == entry_id {
+                    st.entries[i].record_latency(exit_country, elapsed_ns)
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// Records a successful upstream dial with full per-city/country EWMA and freshness timestamp
+/// (commits `fae78b5`, `73552ed`, `89d151f`).
+pub fn Pool.note_dial_success_for(
+    p: Pool,
+    slot_id: str,
+    entry_id: str,
+    exit_country: str,
+    exit_city: str,
+    elapsed_ns: u64,
+) needs { std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    p.inner.with_mutex { mut st =>
+        if lookup_slot_idx(st, slot_id) is .Some(idx) {
+            st.slots[idx].failures = 0
+            st.slots[idx].last_error = ""
+        }
+        if !entry_id.is_empty() {
+            for i in 0..st.entries.len() {
+                if st.entries[i].spec.id == entry_id {
+                    st.entries[i].record_latency_at(exit_country, exit_city, elapsed_ns, now_ns)
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// Records entry latency directly (legacy country-only wrapper without `Clock` effect).
+pub fn Pool.record_entry_latency(p: Pool, entry_id: str, exit_country: str, elapsed_ns: u64) {
+    if entry_id.is_empty() { return }
+    p.inner.with_mutex { mut st =>
+        for i in 0..st.entries.len() {
+            if st.entries[i].spec.id == entry_id {
+                st.entries[i].record_latency(exit_country, elapsed_ns)
+                break
+            }
+        }
+    }
+}
+
+/// Records entry->exit TCP connect RTT with per-city/country EWMA and monotonic freshness
+/// timestamp (used on `RelaySocks` success AND when `socksdial` fails with `proved_proxy_alive()`,
+/// commits `cb00a8f`, `73552ed`, `89d151f`).
+pub fn Pool.record_entry_latency_for(
+    p: Pool,
+    entry_id: str,
+    exit_country: str,
+    exit_city: str,
+    elapsed_ns: u64,
+) needs { std.sys.Clock } {
+    if entry_id.is_empty() { return }
+    let now_ns: u64 = std.sys.Clock.now()
+    p.inner.with_mutex { mut st =>
+        for i in 0..st.entries.len() {
+            if st.entries[i].spec.id == entry_id {
+                st.entries[i].record_latency_at(exit_country, exit_city, elapsed_ns, now_ns)
+                break
+            }
+        }
+    }
+}
+
+priv fn note_slot_failure_locked(mut st: PoolState, slot_id: str, err_msg: str, now_ns: u64, wall_now: i64) {
+    st.failures += 1
+    let threshold: u64 = if st.opts.failure_threshold > 0 { st.opts.failure_threshold } else { 1 }
+    let base_cd: u64 = st.opts.failure_cooldown_ns
+    let tripped: bool = false
+    if lookup_slot_idx(st, slot_id) is .Some(idx) {
+        st.slots[idx].failures += 1
+        st.slots[idx].last_error = err_msg.clone()
+        if st.slots[idx].failures >= threshold {
+            tripped = true
+            let shift: u64 = st.slots[idx].failures - threshold
+            let cd: u64 = compute_backoff_ns(base_cd, shift)
+            st.slots[idx].disabled_until_ns = now_ns.saturating_add(cd)
+            st.slots[idx].has_disabled_until = true
+            st.slots[idx].disabled_until_wall = .Some(wall_now.saturating_add(cd.to_i64()))
+            st.slots[idx].open = false
+            queue_slot_tunnel_close_locked(mut st, slot_id)
+        }
+    }
+    if tripped {
+        // Evict sticky sessions and preferred-ring entries pinned to a newly tripped slot
+        // so long-TTL low-frequency sessions do not stay trapped after `disabled_until` expires
+        // (commit `448e27a`).
+        let evicted_sessions: Vec<str> = []
+        st.sessions.for_each { name, binding =>
+            if binding.slot_id == slot_id {
+                evicted_sessions.push(name.clone())
+            }
+        }
+        for name in evicted_sessions {
+            if st.sessions.remove(name) is .Some(binding) {
+                evict_dynamic_tor_session_locked(mut st, binding)
+            }
+        }
+        if !st.preferred.is_empty() {
+            st.preferred.for_each_mut { _target, mut ps =>
+                preferred_remove_slot(mut ps, slot_id)
+            }
+        }
+    }
+}
+
+/// Records an exit-slot failure directly (e.g. WireGuard handshake failure or DestinationRefused).
+pub fn Pool.note_slot_failure(p: Pool, slot_id: str, err_msg: str) needs { std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    let wall_now: i64 = std.sys.Clock.wall().ns
+    p.inner.with_mutex { mut st =>
+        note_slot_failure_locked(mut st, slot_id, err_msg, now_ns, wall_now)
+    }
+}
+
+/// Attributes an upstream dial failure accurately:
+/// blames the shared entry tunnel unless `proved_entry_alive` (`DestinationRefused`,
+/// `ConnectTimeout`, or `ProxyReply`) proves the entry tunnel delivered the request to the exit.
+pub fn Pool.note_dial_failure(
+    p: Pool,
+    slot_id: str,
+    entry_id: str,
+    proved_entry_alive: bool,
+) needs { std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    let wall_now: i64 = std.sys.Clock.wall().ns
+    p.inner.with_mutex { mut st =>
+        if !entry_id.is_empty() && !proved_entry_alive {
+            st.metrics.observe_entry_failure(.Dial)
+            let isolated: bool = false
+            for i in 0..st.entries.len() {
+                if st.entries[i].spec.id == entry_id {
+                    isolated = st.entries[i].penalize("entry dial failure", st.opts.failure_cooldown_ns, now_ns)
+                    break
+                }
+            }
+            if isolated {
+                queue_entry_tunnel_close_locked(mut st, entry_id)
+            }
+            return
+        }
+        note_slot_failure_locked(mut st, slot_id, "dial failure", now_ns, wall_now)
+    }
+}
+
+/// Records a WireGuard tunnel open event for metrics and tunnel-open budget accounting.
+pub fn Pool.record_tunnel_open(
+    p: Pool,
+    role: TunnelRole,
+    result: TunnelResult,
+    duration_ns: u64,
+    slot_or_entry_id: str,
+) needs { std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    let wall_now: i64 = std.sys.Clock.wall().ns
+    p.inner.with_mutex { mut st =>
+        st.metrics.observe_tunnel_open(role, result, duration_ns)
+        if result == .Success {
+            st.tunnel_opens_window.push(now_ns)
+            match role {
+                .Direct => {
+                    if lookup_slot_idx(st, slot_or_entry_id) is .Some(idx) {
+                        st.slots[idx].open = true
+                        st.slots[idx].failures = 0
+                        st.slots[idx].last_error = ""
+                        st.slots[idx].has_disabled_until = false
+                        st.slots[idx].disabled_until_wall = .None
+                    }
+                }
+                .Entry => {
+                    for i in 0..st.entries.len() {
+                        if st.entries[i].spec.id == slot_or_entry_id {
+                            st.entries[i].open = true
+                            st.entries[i].opened_at_wall = .Some(wall_now)
+                            st.entries[i].failures = 0
+                            st.entries[i].last_error = ""
+                            st.entries[i].has_disabled_until = false
+                            break
+                        }
+                    }
+                }
+            }
+        } else if role == .Entry {
+            st.metrics.observe_entry_failure(.Open)
+            let isolated: bool = false
+            for i in 0..st.entries.len() {
+                if st.entries[i].spec.id == slot_or_entry_id {
+                    isolated = st.entries[i].penalize("entry open failure", st.opts.failure_cooldown_ns, now_ns)
+                    break
+                }
+            }
+            if isolated {
+                queue_entry_tunnel_close_locked(mut st, slot_or_entry_id)
+            }
+        }
+    }
+}
+
+/// Records relayed bidirectional bytes on slot, shared entry (when chained), and Prometheus metrics.
+pub fn Pool.record_traffic(p: Pool, meta: PickMeta, sent: u64, received: u64) {
+    p.inner.with_mutex { mut st =>
+        if lookup_slot_idx(st, meta.slot_id) is .Some(idx) {
+            st.slots[idx].bytes_sent = st.slots[idx].bytes_sent.saturating_add(sent)
+            st.slots[idx].bytes_received = st.slots[idx].bytes_received.saturating_add(received)
+        }
+        if !meta.entry_id.is_empty() {
+            for i in 0..st.entries.len() {
+                if st.entries[i].spec.id == meta.entry_id {
+                    st.entries[i].bytes_sent = st.entries[i].bytes_sent.saturating_add(sent)
+                    st.entries[i].bytes_received = st.entries[i].bytes_received.saturating_add(received)
+                    break
+                }
+            }
+        }
+        let cc: Option<str> = if meta.country.is_empty() { .None } else { .Some(meta.country.clone()) }
+        let en: Option<str> = if meta.entry_id.is_empty() { .None } else { .Some(meta.entry_id.clone()) }
+        st.metrics.observe_payload(cc, en, sent, received)
+    }
+}
+
+/// Records a completed or failed proxy request attempt into Prometheus counters/histograms.
+pub fn Pool.observe_request(p: Pool, obs: RequestObservation) {
+    p.inner.with_mutex { mut st =>
+        st.metrics.observe_request(obs)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Control API Mutations: rotate, report, prefer
+// ---------------------------------------------------------------------------
+
+/// Drops a sticky session binding (`POST /v1/sessions/{name}/rotate` & `DELETE /v1/sessions/{name}`).
+pub fn Pool.rotate(p: Pool, name: str) -> bool {
+    p.inner.with_mutex { mut st =>
+        if st.sessions.remove(name) is .Some(binding) {
+            evict_dynamic_tor_session_locked(mut st, binding)
+            st.rotations += 1
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Inspects one active sticky session (`GET /v1/sessions/{name}`).
+pub fn Pool.session(p: Pool, name: str) -> Option<SessionInfo> needs { std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    p.inner.with_mutex { mut st =>
+        let .Some(b) = st.sessions.get_view_str(name) else {
+            return .None
+        }
+        if now_ns >= b.expires_at_ns || b.slot_idx >= st.slots.len() || st.slots[b.slot_idx].removed {
+            return .None
+        }
+        let s: view SlotState = st.slots[b.slot_idx]
+        let pub_ip: str = if !s.spec.rotating {
+            match s.public_ip {
+                .Some(ip) => ip.text(),
+                .None => "",
+            }
+        } else {
+            ""
+        }
+        .Some(SessionInfo {
+            name: name.clone(),
+            slot: s.spec.id.clone(),
+            provider: s.spec.provider.clone(),
+            country: s.spec.country.clone(),
+            city: s.spec.city.clone(),
+            public_ip: move pub_ip,
+            open: slot_is_open(s),
+            expires_at: egress.util.format_rfc3339(b.expires_at_wall),
+        })
+    }
+}
+
+/// Reports a target-scoped ban/rate-limit/captcha/healthy feedback signal (`POST /v1/report`).
+pub fn Pool.report(p: Pool, input: ReportInput) -> ReportResult needs { std.sys.Clock } fails { PoolError } {
+    let target_view: view str = input.target.trim_view()
+    let target: str = egress.util.to_ascii_lower(target_view.to_owned())
+    let raw_status: view str = input.status.trim_view()
+    let status: str = if raw_status.is_empty() {
+        "blocked"
+    } else {
+        egress.util.to_ascii_lower(raw_status.to_owned())
+    }
+    let valid_status: bool = status == "blocked"
+        || status == "rate_limited"
+        || status == "captcha"
+        || status == "error"
+        || status == "ok"
+        || status == "healthy"
+    if !valid_status {
+        fail PoolError.InvalidInput { msg: "unsupported status \"$status\"" }
+    }
+
+    let now_ns: u64 = std.sys.Clock.now()
+    let wall_now: i64 = std.sys.Clock.wall().ns
+
+    p.inner.with_mutex { mut st =>
+        let slot_id: str = input.slot.trim_view().to_owned()
+        if slot_id.is_empty() && !input.session.is_empty() {
+            if lookup_live_session_slot_id(st, input.session, now_ns) is .Some(sid) {
+                slot_id = move sid
+            }
+        }
+
+        let resolved_slot_idx: Option<u64> = .None
+        if !slot_id.is_empty() {
+            let sidx: u64 = match lookup_slot_idx(st, slot_id) {
+                .Some(v) => v,
+                .None => fail PoolError.NotFound,
+            }
+            resolved_slot_idx = .Some(sidx)
+            let known_ip: Option<std.sys.IpAddr> = if st.slots[sidx].spec.rotating {
+                .None
+            } else {
+                st.slots[sidx].public_ip
+            }
+            if input.public_ip is .Some(rep_ip) && known_ip is .Some(kip) && rep_ip != kip {
+                fail PoolError.IdentityMismatch
+            }
+        } else if input.public_ip is .None {
+            fail PoolError.InvalidInput { msg: "report requires slot, session, or public_ip" }
+        }
+
+        let resolved_ip: Option<std.sys.IpAddr> = match input.public_ip {
+            .Some(ip) => .Some(ip),
+            .None => match resolved_slot_idx {
+                .Some(sidx) => if st.slots[sidx].spec.rotating { .None } else { st.slots[sidx].public_ip },
+                .None => .None,
+            },
+        }
+
+        let affected_slots: u64 = 0
+        let cooldown_until: Option<str> = .None
+        let is_healthy: bool = status == "ok" || status == "healthy"
+
+        if is_healthy {
+            if resolved_slot_idx is .Some(sidx) {
+                if target.is_empty() {
+                    st.slots[sidx].has_disabled_until = false
+                    st.slots[sidx].disabled_until_wall = .None
+                    st.slots[sidx].cooldowns.clear()
+                    st.slots[sidx].cooldowns_wall.clear()
+                } else {
+                    let _ = st.slots[sidx].cooldowns.remove(target)
+                    let _ = st.slots[sidx].cooldowns_wall.remove(target)
+                }
+                affected_slots = 1
+            }
+            if resolved_ip is .Some(ip) && !target.is_empty() {
+                let _ = st.ip_cooldowns.modify(target, { mut m =>
+                    let _ = m.remove(ip)
+                })
+                let _ = st.ip_cooldowns_wall.modify(target, { mut wm =>
+                    let _ = wm.remove(ip)
+                })
+            }
+        } else {
+            let raw_cd: u64 = match input.cooldown_ns {
+                .Some(c) => c,
+                .None => st.opts.default_report_cooldown_ns,
+            }
+            let cd: u64 = if st.opts.max_report_cooldown_ns > 0 && raw_cd > st.opts.max_report_cooldown_ns {
+                st.opts.max_report_cooldown_ns
+            } else {
+                raw_cd
+            }
+            let until: u64 = now_ns.saturating_add(cd)
+            let until_wall: i64 = wall_now.saturating_add(cd.to_i64())
+            cooldown_until = .Some(egress.util.format_rfc3339(until_wall))
+
+            if resolved_slot_idx is .Some(sidx) {
+                if target.is_empty() {
+                    st.slots[sidx].disabled_until_ns = until
+                    st.slots[sidx].has_disabled_until = true
+                    st.slots[sidx].disabled_until_wall = .Some(until_wall)
+                } else {
+                    st.slots[sidx].cooldowns.insert(target.clone(), until)
+                    st.slots[sidx].cooldowns_wall.insert(target.clone(), until_wall)
+                }
+                affected_slots += 1
+            }
+
+            if resolved_ip is .Some(ip) {
+                if !target.is_empty() {
+                    let _ = st.ip_cooldowns.update_or_insert_str(
+                        target,
+                        { =>
+                            let m: Map<std.sys.IpAddr, u64> = Map.new()
+                            m.insert(ip, until)
+                            m
+                        },
+                        { mut m => m.insert(ip, until) },
+                    )
+                    let _ = st.ip_cooldowns_wall.update_or_insert_str(
+                        target,
+                        { =>
+                            let wm: Map<std.sys.IpAddr, i64> = Map.new()
+                            wm.insert(ip, until_wall)
+                            wm
+                        },
+                        { mut wm => wm.insert(ip, until_wall) },
+                    )
+                    let _ = st.preferred.modify(target, { mut ps =>
+                        preferred_remove_ip(mut ps, ip)
+                    })
+                }
+                // Also cool down sibling non-rotating slots sharing this public IP.
+                for idx in st.order {
+                    if !st.slots[idx].spec.rotating && st.slots[idx].public_ip == .Some(ip) && st.slots[idx].spec.id != slot_id {
+                        if target.is_empty() {
+                            st.slots[idx].disabled_until_ns = until
+                            st.slots[idx].has_disabled_until = true
+                            st.slots[idx].disabled_until_wall = .Some(until_wall)
+                        } else {
+                            st.slots[idx].cooldowns.insert(target.clone(), until)
+                            st.slots[idx].cooldowns_wall.insert(target.clone(), until_wall)
+                        }
+                        affected_slots += 1
+                    }
+                }
+            }
+
+            if !target.is_empty() && !slot_id.is_empty() {
+                let _ = st.preferred.modify(target, { mut ps =>
+                    preferred_remove_slot(mut ps, slot_id)
+                })
+            }
+        }
+
+        let session_rotated: bool = false
+        if input.rotate_session && !input.session.is_empty() {
+            if st.sessions.remove(input.session) is .Some(binding) {
+                evict_dynamic_tor_session_locked(mut st, binding)
+                st.rotations += 1
+                session_rotated = true
+            }
+        }
+        st.reports += 1
+
+        let pub_ip_str: str = match resolved_ip {
+            .Some(ip) => ip.text(),
+            .None => "",
+        }
+        ReportResult {
+            slot: move slot_id,
+            public_ip: move pub_ip_str,
+            target: move target,
+            status: move status,
+            cooldown_until: move cooldown_until,
+            session_rotated,
+            affected_slots,
+        }
+    }
+}
+
+/// Remembers a known-good slot/IP in a target's preferred ring (`POST /v1/prefer`).
+pub fn Pool.prefer(p: Pool, input: PreferInput) -> PreferResult needs { std.sys.Clock } fails { PoolError } {
+    let target_view: view str = input.target.trim_view()
+    let target: str = egress.util.to_ascii_lower(target_view.to_owned())
+    if target.is_empty() {
+        fail PoolError.InvalidInput { msg: "prefer requires target" }
+    }
+    let now_ns: u64 = std.sys.Clock.now()
+    let wall_now: i64 = std.sys.Clock.wall().ns
+
+    p.inner.with_mutex { mut st =>
+        let slot_id: str = input.slot.trim_view().to_owned()
+        if slot_id.is_empty() && !input.session.is_empty() {
+            if lookup_live_session_slot_id(st, input.session, now_ns) is .Some(sid) {
+                slot_id = move sid
+            }
+        }
+        if slot_id.is_empty() && input.public_ip is .Some(ip) {
+            for idx in st.order {
+                if !st.slots[idx].spec.rotating && st.slots[idx].public_ip == .Some(ip) {
+                    slot_id = st.slots[idx].spec.id.clone()
+                    break
+                }
+            }
+        }
+        if slot_id.is_empty() {
+            fail PoolError.NotFound
+        }
+        let sidx: u64 = match lookup_slot_idx(st, slot_id) {
+            .Some(v) => v,
+            .None => fail PoolError.NotFound,
+        }
+        let known_ip: Option<std.sys.IpAddr> = if st.slots[sidx].spec.rotating {
+            .None
+        } else {
+            st.slots[sidx].public_ip
+        }
+        if input.public_ip is .Some(rep_ip) && known_ip is .Some(kip) && rep_ip != kip {
+            fail PoolError.IdentityMismatch
+        }
+        let public_ip: Option<std.sys.IpAddr> = match input.public_ip {
+            .Some(ip) => .Some(ip),
+            .None => known_ip,
+        }
+        let default_ttl: u64 = if st.opts.preferred_ttl_ns > 0 {
+            st.opts.preferred_ttl_ns
+        } else {
+            st.opts.default_report_cooldown_ns
+        }
+        let raw_ttl: u64 = match input.ttl_ns {
+            .Some(t) => t,
+            .None => default_ttl,
+        }
+        let ttl: u64 = if st.opts.max_report_cooldown_ns > 0 && raw_ttl > st.opts.max_report_cooldown_ns {
+            st.opts.max_report_cooldown_ns
+        } else {
+            raw_ttl
+        }
+        let until: u64 = now_ns.saturating_add(ttl)
+        let until_wall: i64 = wall_now.saturating_add(ttl.to_i64())
+        let max_items: u64 = st.opts.max_preferred_per_target
+
+        let _ = st.preferred.update_or_insert_str(
+            target,
+            { =>
+                let ps: PreferredSet = new_preferred_set()
+                preferred_remember(mut ps, slot_id.clone(), public_ip, until, until_wall, max_items)
+                ps
+            },
+            { mut ps =>
+                preferred_prune(mut ps, now_ns)
+                preferred_remember(mut ps, slot_id.clone(), public_ip, until, until_wall, max_items)
+            },
+        )
+        let count_out: u64 = match st.preferred.get_view_str(target) {
+            .Some(ps) => ps.items.len(),
+            .None => 0,
+        }
+
+        let pub_ip_str: str = match public_ip {
+            .Some(ip) => ip.text(),
+            .None => "",
+        }
+        PreferResult {
+            slot: move slot_id,
+            public_ip: move pub_ip_str,
+            target: move target,
+            expires_at: egress.util.format_rfc3339(until_wall),
+            preferred_count: count_out,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Control API Read Snapshots (all remaining /v1/* routes)
+// ---------------------------------------------------------------------------
+
+/// Filtered slot snapshots (`GET /v1/slots`).
+pub fn Pool.slots(p: Pool, filter: SlotFilter) -> Vec<SlotInfo> needs { std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    p.inner.with_mutex { mut st =>
+        let out: Vec<SlotInfo> = Vec.with_capacity<SlotInfo>(st.order.len())
+        for idx in st.order {
+            let s: view SlotState = st.slots[idx]
+            if !filter.provider.is_empty() && !egress.util.eq_ignore_ascii_case(s.spec.provider, filter.provider) {
+                continue
+            }
+            if !filter.country.is_empty() && !egress.util.eq_ignore_ascii_case(s.spec.country, filter.country) {
+                continue
+            }
+            if !filter.city.is_empty() && !egress.util.eq_ignore_ascii_case(s.spec.city, filter.city) {
+                continue
+            }
+            if filter.open_only && !slot_is_open(s) {
+                continue
+            }
+            let pub_ip: Option<std.sys.IpAddr> = if s.spec.rotating { .None } else { s.public_ip }
+            let checked_wall: Option<i64> = if s.spec.rotating { .None } else { s.ip_checked_at_wall }
+            if filter.with_ip && (pub_ip is .None) {
+                continue
+            }
+            let active_cds: u64 = 0
+            s.cooldowns.for_each { _t, u =>
+                if now_ns < u { active_cds += 1 }
+            }
+            let pub_ip_str: str = match pub_ip {
+                .Some(ip) => ip.text(),
+                .None => "",
+            }
+            let checked_str: Option<str> = match checked_wall {
+                .Some(ts) => .Some(egress.util.format_rfc3339(ts)),
+                .None => .None,
+            }
+            let disabled_str: Option<str> = if slot_is_disabled(s, now_ns) {
+                match s.disabled_until_wall {
+                    .Some(ts) => .Some(egress.util.format_rfc3339(ts)),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+            out.push(SlotInfo {
+                id: s.spec.id.clone(),
+                provider: s.spec.provider.clone(),
+                country: s.spec.country.clone(),
+                city: s.spec.city.clone(),
+                kind: s.spec.kind.as_str(),
+                target: s.spec.target(),
+                rotating: s.spec.rotating,
+                open: slot_is_open(s),
+                leases: s.leases,
+                public_ip: move pub_ip_str,
+                ip_checked_at: move checked_str,
+                failures: s.failures,
+                bytes_sent: s.bytes_sent,
+                bytes_received: s.bytes_received,
+                last_error: s.last_error.clone(),
+                disabled_until: move disabled_str,
+                cooldowns: active_cds,
+            })
+        }
+        out
+    }
+}
+
+/// Shared WireGuard entry tunnel snapshots (`GET /v1/entries`).
+pub fn Pool.entries(p: Pool) -> Vec<EntryInfo> needs { std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    p.inner.with_mutex { mut st =>
+        let out: Vec<EntryInfo> = Vec.with_capacity<EntryInfo>(st.entries.len())
+        for e in st.entries {
+            out.push(e.to_info(now_ns))
+        }
+        out
+    }
+}
+
+/// Sorted list of distinct known non-rotating public IP strings (`GET /v1/ips`).
+pub fn Pool.unique_public_ips(p: Pool) -> Vec<str> {
+    p.inner.with_mutex { mut st =>
+        let seen: Set<str> = Set.new()
+        let out: Vec<str> = []
+        for idx in st.order {
+            let s: view SlotState = st.slots[idx]
+            if !s.spec.rotating {
+                if s.public_ip is .Some(ip) {
+                    let txt: str = ip.text()
+                    if seen.insert(txt.clone()) {
+                        out.push(move txt)
+                    }
+                }
+            }
+        }
+        out.sort()
+        out
+    }
+}
+
+/// Provider summaries & declared capabilities sorted by provider ID (`GET /v1/providers`).
+pub fn Pool.providers(p: Pool) -> Vec<ProviderInfo> {
+    p.inner.with_mutex { mut st =>
+        let kinds: Map<str, str> = Map.new()
+        let caps: Map<str, egress.config.ProviderCapabilities> = Map.new()
+        let counts: Map<str, u64> = Map.new()
+        let known_counts: Map<str, u64> = Map.new()
+        let uniq_ips: Map<str, Set<std.sys.IpAddr>> = Map.new()
+
+        for idx in st.order {
+            let s: view SlotState = st.slots[idx]
+            let pid: str = if s.spec.provider.is_empty() { "default" } else { s.spec.provider.clone() }
+            if !kinds.contains_str(pid) {
+                kinds.insert(pid.clone(), s.spec.kind.as_str())
+                caps.insert(pid.clone(), s.spec.capabilities)
+            }
+            let _ = counts.update_or_insert_str(pid, { => 1u64 }, { mut c => c += 1 })
+            if !s.spec.rotating {
+                if s.public_ip is .Some(ip) {
+                    let _ = known_counts.update_or_insert_str(pid, { => 1u64 }, { mut c => c += 1 })
+                    let _ = uniq_ips.update_or_insert_str(
+                        pid,
+                        { =>
+                            let set: Set<std.sys.IpAddr> = Set.new()
+                            let _ = set.insert(ip)
+                            set
+                        },
+                        { mut set => let _ = set.insert(ip) },
+                    )
+                }
+            }
+        }
+
+        let pids: Vec<str> = Vec.with_capacity<str>(kinds.len())
+        kinds.for_each { k, _v => pids.push(k.clone()) }
+        pids.sort()
+
+        let out: Vec<ProviderInfo> = Vec.with_capacity<ProviderInfo>(pids.len())
+        for pid in move pids {
+            let kind_str: str = match kinds.get_view_str(pid) {
+                .Some(k) => k.to_owned(),
+                .None => "",
+            }
+            let slot_cnt: u64 = match counts.get_view_str(pid) {
+                .Some(c) => c.to_owned(),
+                .None => 0,
+            }
+            let known_cnt: u64 = match known_counts.get_view_str(pid) {
+                .Some(c) => c.to_owned(),
+                .None => 0,
+            }
+            let uniq_cnt: u64 = match uniq_ips.get_view_str(pid) {
+                .Some(set) => set.len(),
+                .None => 0,
+            }
+            let cap: egress.config.ProviderCapabilities = match caps.get_view_str(pid) {
+                .Some(c) => c.to_owned(),
+                .None => egress.config.ProviderCapabilities {
+                    country_filter: false,
+                    city_filter: false,
+                    sticky_session: false,
+                    strict_unique_ip: false,
+                    rotating_exit: false,
+                    zero_credential: false,
+                },
+            }
+            out.push(ProviderInfo {
+                id: move pid,
+                kind: move kind_str,
+                slots: slot_cnt,
+                known_ips: known_cnt,
+                unique_ips: uniq_cnt,
+                capabilities: cap,
+            })
+        }
+        out
+    }
+}
+
+/// Per-country acquisition counts sorted by `(acquisitions desc, country asc)` (`GET /v1/country-acquisitions`).
+pub fn Pool.country_acquisitions(p: Pool) -> Vec<CountryAcquisition> {
+    p.inner.with_mutex { mut st =>
+        let out: Vec<CountryAcquisition> = Vec.with_capacity<CountryAcquisition>(st.country_acquisitions.len())
+        st.country_acquisitions.for_each { cc, count =>
+            out.push(CountryAcquisition { country: cc.clone(), acquisitions: count })
+        }
+        out.sort_by { a, b =>
+            if a.acquisitions > b.acquisitions {
+                .Less
+            } else if a.acquisitions < b.acquisitions {
+                .Greater
+            } else {
+                std.Ord.cmp(a.country, b.country)
+            }
+        }
+        out
+    }
+}
+
+/// Pool summary snapshot (`GET /v1/stats`).
+pub fn Pool.stats(p: Pool) -> Stats needs { std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    p.inner.with_mutex { mut st =>
+        prune_tunnel_opens_locked(mut st, now_ns)
+        let open_tunnels: u64 = 0
+        let disabled_slots: u64 = 0
+        let slots_with_known_ip: u64 = 0
+        let bytes_sent_total: u64 = 0
+        let bytes_received_total: u64 = 0
+        let unique_ips: Set<std.sys.IpAddr> = Set.new()
+        let countries: Set<str> = Set.new()
+        let cities: Set<str> = Set.new()
+        let providers: Set<str> = Set.new()
+
+        for idx in st.order {
+            let s: view SlotState = st.slots[idx]
+            if slot_is_open(s) { open_tunnels += 1 }
+            if slot_is_disabled(s, now_ns) { disabled_slots += 1 }
+            if !s.spec.rotating {
+                if s.public_ip is .Some(ip) {
+                    slots_with_known_ip += 1
+                    let _ = unique_ips.insert(ip)
+                }
+            }
+            if !s.spec.country.is_empty() { let _ = countries.insert(s.spec.country.clone()) }
+            if !s.spec.city.is_empty() { let _ = cities.insert(s.spec.city.clone()) }
+            if !s.spec.provider.is_empty() { let _ = providers.insert(s.spec.provider.clone()) }
+            bytes_sent_total = bytes_sent_total.saturating_add(s.bytes_sent)
+            bytes_received_total = bytes_received_total.saturating_add(s.bytes_received)
+        }
+
+        let entries_open: u64 = 0
+        for e in st.entries {
+            if e.open { entries_open += 1 }
+        }
+        let sticky_sessions: u64 = 0
+        st.sessions.for_each { _k, b =>
+            if now_ns < b.expires_at_ns { sticky_sessions += 1 }
+        }
+        let unique_batches: u64 = 0
+        st.batches.for_each { _k, b =>
+            if now_ns < b.expires_at_ns { unique_batches += 1 }
+        }
+
+        Stats {
+            slots: st.order.len(),
+            open_tunnels,
+            active_leases: st.active_leases,
+            disabled_slots,
+            slots_with_known_ip,
+            unique_public_ips: unique_ips.len(),
+            countries: countries.len(),
+            cities: cities.len(),
+            providers: providers.len(),
+            sticky_sessions,
+            unique_batches,
+            max_active: st.opts.max_active,
+            entries: st.entries.len(),
+            entries_open,
+            max_conns_per_exit: st.opts.max_conns_per_exit,
+            max_concurrent_conns: st.opts.max_concurrent_conns,
+            refused_busy: st.refused_busy,
+            new_tunnels_used: st.tunnel_opens_window.len(),
+            new_tunnel_budget: st.opts.new_tunnel_budget,
+            new_tunnel_window: egress.policy.format_go_duration(st.opts.new_tunnel_window_ns),
+            acquisitions: st.acquisitions,
+            rotations: st.rotations,
+            reports: st.reports,
+            failures: st.failures,
+            bytes_sent_total,
+            bytes_received_total,
+        }
+    }
+}
+
+/// Builds a point-in-time `MetricsSnapshot` including live entry & unique-batch gauges.
+pub fn Pool.metrics_snapshot(p: Pool) -> MetricsSnapshot needs { std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    p.inner.with_mutex { mut st =>
+        let open_e: u64 = 0
+        let idle_e: u64 = 0
+        let disabled_e: u64 = 0
+        for e in st.entries {
+            match e.health(now_ns) {
+                .Open => open_e += 1,
+                .Idle => idle_e += 1,
+                .Disabled => disabled_e += 1,
+            }
+        }
+        let active_batches: u64 = 0
+        let burned_exits: u64 = 0
+        st.batches.for_each { _k, b =>
+            if now_ns < b.expires_at_ns {
+                active_batches += 1
+                burned_exits += b.used_slots.len()
+            }
+        }
+        let selectable_exits: u64 = 0
+        for idx in st.order {
+            let s: view SlotState = st.slots[idx]
+            if !s.spec.rotating && !slot_is_disabled(s, now_ns) {
+                selectable_exits += 1
+            }
+        }
+        st.metrics.snapshot(
+            open_e,
+            idle_e,
+            disabled_e,
+            active_batches,
+            burned_exits,
+            selectable_exits,
+        )
+    }
+}
+
+/// Renders Prometheus 0.0.4 metrics text for `GET /v1/metrics`.
+pub fn Pool.render_metrics(p: Pool) -> str needs { std.sys.Clock } {
+    render_prometheus(p.metrics_snapshot())
+}
+
+// ---------------------------------------------------------------------------
+// Inventory Persistence, Known-IP Tracking, Maintenance & Reconciliation
+// ---------------------------------------------------------------------------
+
+/// Records a verified public IP for a non-rotating slot (rotating slots silently ignore it).
+pub fn Pool.set_known_ip(p: Pool, slot_id: str, ip: std.sys.IpAddr) needs { std.sys.Clock } {
+    let wall_now: i64 = std.sys.Clock.wall().ns
+    p.set_known_ip_at(slot_id, ip, wall_now)
+}
+
+/// Records a verified public IP with an explicit wall timestamp (nanoseconds since epoch).
+pub fn Pool.set_known_ip_at(p: Pool, slot_id: str, ip: std.sys.IpAddr, checked_at_wall: i64) {
+    p.inner.with_mutex { mut st =>
+        if lookup_slot_idx(st, slot_id) is .Some(idx) {
+            if !st.slots[idx].spec.rotating {
+                st.slots[idx].public_ip = .Some(ip)
+                st.slots[idx].ip_checked_at_wall = .Some(checked_at_wall)
+            }
+        }
+    }
+}
+
+/// Returns non-rotating slot IDs whose cached IP is missing or older than `max_age_ns`.
+pub fn Pool.stale_ip_slots(p: Pool, max_age_ns: u64) -> Vec<str> needs { std.sys.Clock } {
+    p.stale_ip_slot_ids(max_age_ns, 0)
+}
+
+/// Builds a deterministic schema v2 `InventoryFile` snapshot from live pool state.
+pub fn Pool.build_inventory(p: Pool) -> InventoryFile needs { std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    let wall_now: i64 = std.sys.Clock.wall().ns
+    p.inner.with_mutex { mut st =>
+        let inv_slots: Map<str, InventoryIp> = Map.new()
+        for idx in st.order {
+            let s: view SlotState = st.slots[idx]
+            if s.spec.rotating { continue }
+            if s.public_ip is .Some(ip) {
+                let checked: i64 = match s.ip_checked_at_wall {
+                    .Some(ts) => ts,
+                    .None => wall_now,
+                }
+                inv_slots.insert(
+                    s.spec.id.clone(),
+                    InventoryIp {
+                        public_ip: ip.text(),
+                        checked_at: egress.util.format_rfc3339(checked),
+                    },
+                )
+            }
+        }
+
+        // Collect all health targets (from both preferred and ip_cooldowns_wall) in sorted order.
+        let targets_set: Set<str> = Set.new()
+        let targets: Vec<str> = []
+        st.preferred.for_each { t, _ps =>
+            if targets_set.insert(t.clone()) { targets.push(t.clone()) }
+        }
+        st.ip_cooldowns_wall.for_each { t, _m =>
+            if targets_set.insert(t.clone()) { targets.push(t.clone()) }
+        }
+        targets.sort()
+
+        let health: Map<str, InventoryHealth> = Map.new()
+        for t in move targets {
+            let pref_list: Vec<InventoryPreferred> = []
+            if st.preferred.get_view_str(t) is .Some(ps) {
+                for item in ps.items {
+                    if now_ns < item.expires_at_ns && item.expires_at_wall > wall_now {
+                        let ip_str: str = match item.public_ip {
+                            .Some(ip) => ip.text(),
+                            .None => "",
+                        }
+                        pref_list.push(InventoryPreferred {
+                            slot: item.slot_id.clone(),
+                            public_ip: move ip_str,
+                            expires_at: egress.util.format_rfc3339(item.expires_at_wall),
+                        })
+                    }
+                }
+            }
+
+            let cd_keys: Vec<str> = []
+            let cd_vals: Map<str, str> = Map.new()
+            if st.ip_cooldowns_wall.get_view_str(t) is .Some(wm) {
+                wm.for_each { ip, until_wall =>
+                    if until_wall > wall_now {
+                        let k: str = ip.text()
+                        cd_keys.push(k.clone())
+                        cd_vals.insert(move k, egress.util.format_rfc3339(until_wall))
+                    }
+                }
+            }
+            cd_keys.sort()
+            let sorted_cds: Map<str, str> = Map.with_capacity<str, str>(cd_keys.len())
+            for k in move cd_keys {
+                let val_opt: Option<str> = match cd_vals.get_view_str(k) {
+                    .Some(v) => .Some(v.to_owned()),
+                    .None => .None,
+                }
+                if val_opt is .Some(val) {
+                    sorted_cds.insert(move k, move val)
+                }
+            }
+
+            if !pref_list.is_empty() || !sorted_cds.is_empty() {
+                health.insert(
+                    move t,
+                    InventoryHealth {
+                        preferred: move pref_list,
+                        cooldowns: move sorted_cds,
+                    },
+                )
+            }
+        }
+
+        InventoryFile {
+            version: INVENTORY_SCHEMA_VERSION,
+            saved_at: egress.util.format_rfc3339(wall_now),
+            ip_check_url: st.opts.ip_check_url.clone(),
+            slots: move inv_slots,
+            health: move health,
+        }
+    }
+}
+
+/// Persists inventory JSON (schema v2) atomically to `path`.
+pub fn Pool.save_inventory(p: Pool, path: str) needs { std.sys.Clock, std.sys.Fs } fails { PoolError } {
+    let inv: InventoryFile = p.build_inventory()
+    write_inventory_file(path, inv)?
+}
+
+/// Applies a decoded `InventoryFile` into the pool, returning the number of slot IPs loaded.
+pub fn Pool.apply_inventory(p: Pool, file: InventoryFile) -> u64 needs { std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    let wall_now: i64 = std.sys.Clock.wall().ns
+    p.inner.with_mutex { mut st =>
+        let loaded: u64 = 0
+        file.slots.for_each { sid, rec =>
+            let .Some(sidx) = lookup_slot_idx(st, sid) else { return }
+            if st.slots[sidx].spec.rotating { return }
+            let ip_opt: Option<std.sys.IpAddr> = try {
+                .Some(std.sys.IpAddr.parse(rec.public_ip)?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            let .Some(ip) = ip_opt else { return }
+            let ts_wall: i64 = try {
+                std.time.parse_rfc3339(rec.checked_at)?.ns
+            } catch {
+                std.Malformed { .. } => wall_now,
+            }
+            st.slots[sidx].public_ip = .Some(ip)
+            st.slots[sidx].ip_checked_at_wall = .Some(ts_wall)
+            loaded += 1
+        }
+
+        file.health.for_each { raw_target, h =>
+            let target: str = egress.util.to_ascii_lower(raw_target.trim_view().to_owned())
+            if target.is_empty() { return }
+
+            for pref in h.preferred {
+                let .Some(sidx) = lookup_slot_idx(st, pref.slot) else { continue }
+                if st.slots[sidx].spec.rotating { continue }
+                let exp_opt: Option<i64> = try {
+                    .Some(std.time.parse_rfc3339(pref.expires_at)?.ns)
+                } catch {
+                    std.Malformed { .. } => .None,
+                }
+                let .Some(exp_wall) = exp_opt else { continue }
+                if exp_wall <= wall_now { continue }
+                let rem_ns: u64 = (exp_wall - wall_now).to_u64()
+                let exp_mono: u64 = now_ns.saturating_add(rem_ns)
+                let pip: Option<std.sys.IpAddr> = if pref.public_ip.is_empty() {
+                    st.slots[sidx].public_ip
+                } else {
+                    try {
+                        .Some(std.sys.IpAddr.parse(pref.public_ip)?)
+                    } catch {
+                        std.Malformed { .. } => st.slots[sidx].public_ip,
+                    }
+                }
+                let max_items: u64 = st.opts.max_preferred_per_target
+                let _ = st.preferred.update_or_insert_str(
+                    target,
+                    { =>
+                        let ps: PreferredSet = new_preferred_set()
+                        preferred_remember(mut ps, pref.slot.clone(), pip, exp_mono, exp_wall, max_items)
+                        ps
+                    },
+                    { mut ps =>
+                        preferred_remember(mut ps, pref.slot.clone(), pip, exp_mono, exp_wall, max_items)
+                    },
+                )
+            }
+
+            h.cooldowns.for_each { ip_str, exp_str =>
+                let ip_opt: Option<std.sys.IpAddr> = try {
+                    .Some(std.sys.IpAddr.parse(ip_str)?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                }
+                let .Some(ip) = ip_opt else { return }
+                let exp_opt: Option<i64> = try {
+                    .Some(std.time.parse_rfc3339(exp_str)?.ns)
+                } catch {
+                    std.Malformed { .. } => .None,
+                }
+                let .Some(exp_wall) = exp_opt else { return }
+                if exp_wall <= wall_now { return }
+                let rem_ns: u64 = (exp_wall - wall_now).to_u64()
+                let exp_mono: u64 = now_ns.saturating_add(rem_ns)
+                let _ = st.ip_cooldowns.update_or_insert_str(
+                    target,
+                    { =>
+                        let m: Map<std.sys.IpAddr, u64> = Map.new()
+                        m.insert(ip, exp_mono)
+                        m
+                    },
+                    { mut m => m.insert(ip, exp_mono) },
+                )
+                let _ = st.ip_cooldowns_wall.update_or_insert_str(
+                    target,
+                    { =>
+                        let wm: Map<std.sys.IpAddr, i64> = Map.new()
+                        wm.insert(ip, exp_wall)
+                        wm
+                    },
+                    { mut wm => wm.insert(ip, exp_wall) },
+                )
+            }
+        }
+        loaded
+    }
+}
+
+/// Loads schema v2 inventory JSON from `path` (missing file returns `0`).
+pub fn Pool.load_inventory(p: Pool, path: str) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { PoolError } {
+    match read_inventory_file(path)? {
+        .None => 0,
+        .Some(inv) => p.apply_inventory(inv),
+    }
+}
+
+/// Runs periodic maintenance: expires stale sessions/batches/cooldowns and closes idle tunnels.
+pub fn Pool.maintain(p: Pool) needs { std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    p.inner.with_mutex { mut st =>
+        expire_locked(mut st, now_ns)
+        let idle_ns: u64 = st.opts.idle_timeout_ns
+        if idle_ns > 0 {
+            for idx in st.order {
+                let s: view SlotState = st.slots[idx]
+                if (s.spec.kind is .WireGuard)
+                    && s.open
+                    && s.leases == 0
+                    && s.has_last_used
+                    && now_ns.saturating_sub(s.last_used_ns) >= idle_ns
+                {
+                    let sid: str = s.spec.id.clone()
+                    st.slots[idx].open = false
+                    queue_slot_tunnel_close_locked(mut st, sid)
+                }
+            }
+        }
+    }
+}
+
+/// Reconciles `Kind.RelaySocks` slots for `provider` against a fresh relay catalog snapshot.
+/// Non-matching providers and non-`RelaySocks` slots are preserved untouched.
+pub fn Pool.reconcile_relay_slots(
+    p: Pool,
+    provider: str,
+    move next_specs: Vec<SlotSpec>,
+) -> RelayReconcileResult {
+    p.inner.with_mutex { mut st =>
+        let desired: Set<str> = Set.new()
+        let added: u64 = 0
+        let updated: u64 = 0
+        let removed: u64 = 0
+
+        for spec in move next_specs {
+            let sid: str = spec.id.clone()
+            let _ = desired.insert(sid.clone())
+            if lookup_slot_idx(st, sid) is .Some(idx) {
+                let changed: bool = st.slots[idx].spec.socks_addr != spec.socks_addr
+                    || st.slots[idx].spec.country != spec.country
+                    || st.slots[idx].spec.city != spec.city
+                st.slots[idx].spec = move spec
+                if changed { updated += 1 }
+            } else {
+                let gen: u64 = st.next_slot_gen
+                st.next_slot_gen += 1
+                // Reuse tombstoned idle slot if available to bound Vec growth.
+                let reuse_opt: Option<u64> = .None
+                for fi in 0..st.free_slot_indices.len() {
+                    let cand: u64 = st.free_slot_indices[fi]
+                    if st.slots[cand].removed && st.slots[cand].leases == 0 {
+                        reuse_opt = .Some(cand)
+                        let _ = try st.free_slot_indices.swap_remove(fi)
+                        break
+                    }
+                }
+                match reuse_opt {
+                    .Some(ridx) => {
+                        st.slots[ridx] = new_slot_state(move spec, gen)
+                        st.slot_index.insert(move sid, ridx)
+                    }
+                    .None => {
+                        let new_idx: u64 = st.slots.len()
+                        st.slots.push(new_slot_state(move spec, gen))
+                        st.slot_index.insert(move sid, new_idx)
+                    }
+                }
+                added += 1
+            }
+        }
+
+        let to_remove: Vec<u64> = []
+        for idx in st.order {
+            let s: view SlotState = st.slots[idx]
+            if (s.spec.kind is .RelaySocks)
+                && egress.util.eq_ignore_ascii_case(s.spec.provider, provider)
+                && !desired.contains(s.spec.id)
+            {
+                to_remove.push(idx)
+            }
+        }
+        for idx in to_remove {
+            let sid: str = st.slots[idx].spec.id.clone()
+            let _ = st.slot_index.remove(sid)
+            st.slots[idx].removed = true
+            st.slots[idx].open = false
+            queue_slot_tunnel_close_locked(mut st, sid)
+            // Evict any sticky session pinned to the removed slot.
+            let dead_sess: Vec<str> = []
+            st.sessions.for_each { sname, binding =>
+                if binding.slot_id == sid {
+                    dead_sess.push(sname.clone())
+                }
+            }
+            for sname in dead_sess {
+                if st.sessions.remove(sname) is .Some(binding) {
+                    evict_dynamic_tor_session_locked(mut st, binding)
+                }
+            }
+            if !st.preferred.is_empty() {
+                st.preferred.for_each_mut { _t, mut ps =>
+                    preferred_remove_slot(mut ps, sid)
+                }
+            }
+            st.free_slot_indices.push(idx)
+            removed += 1
+        }
+
+        rebuild_order_locked(mut st)
+        RelayReconcileResult {
+            added,
+            updated,
+            removed,
+            total: st.order.len(),
+        }
+    }
+}
+
+/// Reconciles shared WireGuard entry tunnels against a refreshed entry list.
+pub fn Pool.reconcile_entries(p: Pool, move next_entries: Vec<EntrySpec>) -> EntryReconcileResult {
+    p.inner.with_mutex { mut st =>
+        let desired_ids: Set<str> = Set.new()
+        let added: u64 = 0
+        let updated: u64 = 0
+        let removed: u64 = 0
+
+        for es in move next_entries {
+            let _ = desired_ids.insert(es.id.clone())
+            let match_idx: Option<u64> = .None
+            for i in 0..st.entries.len() {
+                if st.entries[i].spec.id == es.id {
+                    match_idx = .Some(i)
+                    break
+                }
+            }
+            match match_idx {
+                .Some(i) => {
+                    let changed: bool = st.entries[i].spec.endpoint != es.endpoint
+                        || st.entries[i].spec.country != es.country
+                        || st.entries[i].spec.city != es.city
+                        || st.entries[i].spec.wg != es.wg
+                    let eid: str = st.entries[i].spec.id.clone()
+                    st.entries[i].spec = move es
+                    if changed {
+                        st.entries[i].open = false
+                        st.entries[i].opened_at_wall = .None
+                        queue_entry_tunnel_close_locked(mut st, eid)
+                        updated += 1
+                    }
+                }
+                .None => {
+                    st.entries.push(EntryState.new(move es))
+                    added += 1
+                }
+            }
+        }
+
+        let removed_ids: Vec<str> = []
+        for e in st.entries {
+            if !desired_ids.contains(e.spec.id) {
+                removed_ids.push(e.spec.id.clone())
+            }
+        }
+        for eid in removed_ids {
+            queue_entry_tunnel_close_locked(mut st, eid)
+        }
+        let before: u64 = st.entries.len()
+        st.entries.retain { e => desired_ids.contains(e.spec.id) }
+        removed = before.saturating_sub(st.entries.len())
+        st.entries.sort_by { a, b => std.Ord.cmp(a.spec.id, b.spec.id) }
+
+        EntryReconcileResult {
+            added,
+            updated,
+            removed,
+            total: st.entries.len(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live Transport Handle Registry, Teardown, Probing & Background IP Refresh
+// ---------------------------------------------------------------------------
+
+/// Registers a live embedded `TorBackend` for `provider_id` (used by `Kind.Tor` slots).
+pub fn Pool.register_tor_backend(p: Pool, provider_id: str, backend: egress.tor.TorBackend) {
+    let copied: egress.tor.TorBackend = backend
+    p.inner.with_mutex { mut st =>
+        st.tor_backends.insert(provider_id.clone(), move copied)
+    }
+}
+
+/// Retains and returns a shared handle to the registered `TorBackend` for `provider_id`,
+/// or `.None` when absent or closed. Caller must call `TorBackend.release` when done.
+pub fn Pool.get_tor_backend(p: Pool, provider_id: str) -> Option<egress.tor.TorBackend> needs { egress.tor.TorNative } {
+    p.inner.with_mutex { mut st =>
+        if st.tor_backends.get_view_str(provider_id) is .Some(b) {
+            if b.open {
+                return .Some(b.retain())
+            }
+        }
+        .None
+    }
+}
+
+/// Flushes queued dynamic Tor session evictions by calling `TorBackend.rotate_session`
+/// outside the pool mutex.
+pub fn Pool.flush_tor_rotations(p: Pool) needs { egress.tor.TorNative } {
+    let work: Vec<(egress.tor.TorBackend, str)> = p.inner.with_mutex { mut st =>
+        if st.pending_tor_rotations.is_empty() {
+            return []
+        }
+        let queued: Vec<(str, str)> = std.mem.replace<Vec<(str, str)>>(mut st.pending_tor_rotations, [])
+        let out: Vec<(egress.tor.TorBackend, str)> = Vec.with_capacity<(egress.tor.TorBackend, str)>(queued.len())
+        for (pid, tor_key) in move queued {
+            if st.tor_backends.get_view_str(pid) is .Some(b) {
+                if b.open {
+                    out.push((b.retain(), move tor_key))
+                }
+            }
+        }
+        out
+    }
+    for (backend, tor_key) in move work {
+        let b: egress.tor.TorBackend = move backend
+        let _ = b.rotate_session(tor_key)
+        b.release()
+    }
+}
+
+/// Drains and closes all WireGuard `TunnelHandle`s queued for teardown outside the pool mutex.
+pub fn Pool.flush_closed_tunnels(p: Pool) needs { egress.wgtunnel.WgNative } {
+    let to_close: Vec<egress.wgtunnel.TunnelHandle> = p.inner.with_mutex { mut st =>
+        std.mem.replace<Vec<egress.wgtunnel.TunnelHandle>>(mut st.pending_wg_closes, [])
+    }
+    for h in move to_close {
+        let tun: egress.wgtunnel.TunnelHandle = move h
+        tun.close()
+    }
+}
+
+/// Marks the pool closing and drains & closes every registered WireGuard slot tunnel,
+/// shared entry tunnel, pending teardown handle, and embedded Tor backend outside the mutex.
+pub fn Pool.close_transports(p: Pool) needs { egress.wgtunnel.WgNative, egress.tor.TorNative } {
+    let drained: (Vec<egress.wgtunnel.TunnelHandle>, Vec<egress.tor.TorBackend>) = p.inner.with_mutex { mut st =>
+        st.closing = true
+        for i in 0..st.slots.len() {
+            st.slots[i].open = false
+        }
+        for i in 0..st.entries.len() {
+            st.entries[i].open = false
+            st.entries[i].opened_at_wall = .None
+        }
+        st.pending_tor_rotations.clear()
+
+        let wg_list: Vec<egress.wgtunnel.TunnelHandle> = std.mem.replace<Vec<egress.wgtunnel.TunnelHandle>>(
+            mut st.pending_wg_closes,
+            [],
+        )
+        let slot_keys: Vec<str> = Vec.with_capacity<str>(st.slot_tunnels.len())
+        st.slot_tunnels.for_each { k, _v => slot_keys.push(k.clone()) }
+        for k in move slot_keys {
+            if st.slot_tunnels.remove(k) is .Some(h) {
+                wg_list.push(move h)
+            }
+        }
+        let entry_keys: Vec<str> = Vec.with_capacity<str>(st.entry_tunnels.len())
+        st.entry_tunnels.for_each { k, _v => entry_keys.push(k.clone()) }
+        for k in move entry_keys {
+            if st.entry_tunnels.remove(k) is .Some(h) {
+                wg_list.push(move h)
+            }
+        }
+
+        let tor_list: Vec<egress.tor.TorBackend> = Vec.with_capacity<egress.tor.TorBackend>(st.tor_backends.len())
+        let tor_keys: Vec<str> = Vec.with_capacity<str>(st.tor_backends.len())
+        st.tor_backends.for_each { k, _v => tor_keys.push(k.clone()) }
+        for k in move tor_keys {
+            if st.tor_backends.remove(k) is .Some(b) {
+                tor_list.push(move b)
+            }
+        }
+
+        (move wg_list, move tor_list)
+    }
+
+    let (wg_handles, tor_handles) = move drained
+    for h in move wg_handles {
+        let tun: egress.wgtunnel.TunnelHandle = move h
+        tun.close()
+    }
+    for b in move tor_handles {
+        let tb: egress.tor.TorBackend = move b
+        tb.close()
+    }
+}
+
+/// No-op hook preserving `record_traffic` as the single authoritative traffic counter
+/// (avoids double-counting WireGuard byte totals).
+pub fn Pool.sync_tunnel_stats(_p: Pool) needs { egress.wgtunnel.WgNative } {
+}
+
+/// Returns a retained handle to an open direct WireGuard slot tunnel for `slot_id`,
+/// lazily opening it outside the mutex if not yet open (with race-safe deduplication).
+/// Caller must call `TunnelHandle.release` when done.
+pub fn Pool.ensure_slot_tunnel(
+    p: Pool,
+    slot_id: str,
+) -> egress.wgtunnel.TunnelHandle needs { std.sys.Clock, egress.wgtunnel.WgNative } fails { PoolError } {
+    let lookup: (Option<egress.wgtunnel.TunnelHandle>, Option<egress.wgtunnel.TunnelConfig>) = p.inner.with_mutex { mut st =>
+        if st.closing {
+            fail PoolError.Closed
+        }
+        if st.slot_tunnels.get_view_str(slot_id) is .Some(existing) {
+            if existing.open {
+                return (.Some(existing.retain()), .None)
+            }
+        }
+        let .Some(sidx) = lookup_slot_idx(st, slot_id) else {
+            fail PoolError.NotFound
+        }
+        if st.slots[sidx].removed {
+            fail PoolError.NotFound
+        }
+        let .Some(wg_spec) = st.slots[sidx].spec.wg else {
+            fail PoolError.Upstream { msg: "slot $slot_id has no WireGuard configuration" }
+        }
+        if wg_spec.private_key.is_empty() || wg_spec.public_key.is_empty() || wg_spec.endpoint.is_empty() {
+            fail PoolError.Upstream { msg: "slot $slot_id has incomplete WireGuard credentials" }
+        }
+        st.pending_tunnel_opens += 1
+        (.None, .Some(wg_spec.to_tunnel_config()))
+    }
+
+    let (fast_opt, cfg_opt) = move lookup
+    if fast_opt is .Some(h) {
+        return move h
+    }
+    let .Some(cfg) = move cfg_opt else {
+        fail PoolError.Upstream { msg: "slot $slot_id missing WireGuard configuration" }
+    }
+
+    let t0: u64 = std.sys.Clock.now()
+    let open_res: Result<egress.wgtunnel.TunnelHandle, egress.wgtunnel.WgError> = try {
+        egress.wgtunnel.TunnelHandle.open(cfg)?
+    }
+    let elapsed_ns: u64 = std.sys.Clock.now().saturating_sub(t0)
+
+    match move open_res {
+        .Err(err) => {
+            p.inner.with_mutex { mut st =>
+                st.pending_tunnel_opens = st.pending_tunnel_opens.saturating_sub(1)
+                st.metrics.observe_tunnel_open(.Direct, .Failure, elapsed_ns)
+            }
+            fail PoolError.Upstream { msg: err.msg.clone() }
+        }
+        .Ok(opened) => {
+            let now_ns: u64 = std.sys.Clock.now()
+            let outcome: (Option<egress.wgtunnel.TunnelHandle>, Option<egress.wgtunnel.TunnelHandle>) = p.inner.with_mutex { mut st =>
+                st.pending_tunnel_opens = st.pending_tunnel_opens.saturating_sub(1)
+                if st.closing {
+                    return (.None, .Some(move opened))
+                }
+                if st.slot_tunnels.get_view_str(slot_id) is .Some(winner) {
+                    if winner.open {
+                        return (.Some(winner.retain()), .Some(move opened))
+                    }
+                }
+                let retained: egress.wgtunnel.TunnelHandle = opened.retain()
+                st.slot_tunnels.insert(slot_id.clone(), move opened)
+                if lookup_slot_idx(st, slot_id) is .Some(idx) {
+                    st.slots[idx].open = true
+                    st.slots[idx].failures = 0
+                    st.slots[idx].last_error = ""
+                    st.slots[idx].has_disabled_until = false
+                    st.slots[idx].disabled_until_wall = .None
+                }
+                st.tunnel_opens_window.push(now_ns)
+                st.metrics.observe_tunnel_open(.Direct, .Success, elapsed_ns)
+                (.Some(move retained), .None)
+            }
+            let (ret_opt, dup_opt) = move outcome
+            if dup_opt is .Some(dup) {
+                let d: egress.wgtunnel.TunnelHandle = move dup
+                d.close()
+            }
+            match move ret_opt {
+                .Some(h) => move h,
+                .None => fail PoolError.Closed,
+            }
+        }
+    }
+}
+
+/// Returns a retained handle to an open shared WireGuard entry tunnel for `entry_id`,
+/// lazily opening it outside the mutex if not yet open (with race-safe deduplication and
+/// 3-strike isolation on open failure). Caller must call `TunnelHandle.release` when done.
+pub fn Pool.ensure_entry_tunnel(
+    p: Pool,
+    entry_id: str,
+) -> egress.wgtunnel.TunnelHandle needs { std.sys.Clock, egress.wgtunnel.WgNative } fails { PoolError } {
+    let lookup: (Option<egress.wgtunnel.TunnelHandle>, Option<egress.wgtunnel.TunnelConfig>) = p.inner.with_mutex { mut st =>
+        if st.closing {
+            fail PoolError.Closed
+        }
+        if st.entry_tunnels.get_view_str(entry_id) is .Some(existing) {
+            if existing.open {
+                return (.Some(existing.retain()), .None)
+            }
+        }
+        let found_idx: Option<u64> = .None
+        for i in 0..st.entries.len() {
+            if st.entries[i].spec.id == entry_id {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(eidx) = found_idx else {
+            fail PoolError.NotFound
+        }
+        let .Some(wg_spec) = st.entries[eidx].spec.wg else {
+            fail PoolError.Upstream { msg: "entry $entry_id has no WireGuard configuration" }
+        }
+        if wg_spec.private_key.is_empty() || wg_spec.public_key.is_empty() || wg_spec.endpoint.is_empty() {
+            fail PoolError.Upstream { msg: "entry $entry_id has incomplete WireGuard credentials" }
+        }
+        (.None, .Some(wg_spec.to_tunnel_config()))
+    }
+
+    let (fast_opt, cfg_opt) = move lookup
+    if fast_opt is .Some(h) {
+        return move h
+    }
+    let .Some(cfg) = move cfg_opt else {
+        fail PoolError.Upstream { msg: "entry $entry_id missing WireGuard configuration" }
+    }
+
+    let t0: u64 = std.sys.Clock.now()
+    let open_res: Result<egress.wgtunnel.TunnelHandle, egress.wgtunnel.WgError> = try {
+        egress.wgtunnel.TunnelHandle.open(cfg)?
+    }
+    let elapsed_ns: u64 = std.sys.Clock.now().saturating_sub(t0)
+
+    match move open_res {
+        .Err(err) => {
+            let now_ns: u64 = std.sys.Clock.now()
+            p.inner.with_mutex { mut st =>
+                st.metrics.observe_tunnel_open(.Entry, .Failure, elapsed_ns)
+                st.metrics.observe_entry_failure(.Open)
+                let isolated: bool = false
+                for i in 0..st.entries.len() {
+                    if st.entries[i].spec.id == entry_id {
+                        isolated = st.entries[i].penalize(err.msg, st.opts.failure_cooldown_ns, now_ns)
+                        break
+                    }
+                }
+                if isolated {
+                    queue_entry_tunnel_close_locked(mut st, entry_id)
+                }
+            }
+            fail PoolError.Upstream { msg: err.msg.clone() }
+        }
+        .Ok(opened) => {
+            let now_ns: u64 = std.sys.Clock.now()
+            let wall_now: i64 = std.sys.Clock.wall().ns
+            let outcome: (Option<egress.wgtunnel.TunnelHandle>, Option<egress.wgtunnel.TunnelHandle>) = p.inner.with_mutex { mut st =>
+                if st.closing {
+                    return (.None, .Some(move opened))
+                }
+                if st.entry_tunnels.get_view_str(entry_id) is .Some(winner) {
+                    if winner.open {
+                        return (.Some(winner.retain()), .Some(move opened))
+                    }
+                }
+                let retained: egress.wgtunnel.TunnelHandle = opened.retain()
+                st.entry_tunnels.insert(entry_id.clone(), move opened)
+                for i in 0..st.entries.len() {
+                    if st.entries[i].spec.id == entry_id {
+                        st.entries[i].open = true
+                        st.entries[i].opened_at_wall = .Some(wall_now)
+                        st.entries[i].failures = 0
+                        st.entries[i].last_error = ""
+                        st.entries[i].has_disabled_until = false
+                        break
+                    }
+                }
+                st.tunnel_opens_window.push(now_ns)
+                st.metrics.observe_tunnel_open(.Entry, .Success, elapsed_ns)
+                (.Some(move retained), .None)
+            }
+            let (ret_opt, dup_opt) = move outcome
+            if dup_opt is .Some(dup) {
+                let d: egress.wgtunnel.TunnelHandle = move dup
+                d.close()
+            }
+            match move ret_opt {
+                .Some(h) => move h,
+                .None => fail PoolError.Closed,
+            }
+        }
+    }
+}
+
+priv fn clone_slot_spec(s: SlotSpec) -> SlotSpec {
+    let wg_copy: Option<WgPeerSpec> = match s.wg {
+        .Some(w) => {
+            let addrs: Vec<str> = Vec.with_capacity<str>(w.addresses.len())
+            for a in w.addresses { addrs.push(a.clone()) }
+            let dns: Vec<str> = Vec.with_capacity<str>(w.dns.len())
+            for d in w.dns { dns.push(d.clone()) }
+            .Some(WgPeerSpec {
+                id: w.id.clone(),
+                country: w.country.clone(),
+                city: w.city.clone(),
+                endpoint: w.endpoint.clone(),
+                public_key: w.public_key.clone(),
+                private_key: w.private_key.clone(),
+                preshared_key: w.preshared_key.clone(),
+                address: w.address.clone(),
+                addresses: move addrs,
+                dns: move dns,
+                mtu: w.mtu,
+                keepalive: w.keepalive,
+            })
+        }
+        .None => .None,
+    }
+    let auth_copy: Option<SocksAuth> = match s.socks_auth {
+        .Some(a) => .Some(SocksAuth {
+            username: a.username.clone(),
+            password: a.password.clone(),
+        }),
+        .None => .None,
+    }
+    SlotSpec {
+        id: s.id.clone(),
+        country: s.country.clone(),
+        city: s.city.clone(),
+        provider: s.provider.clone(),
+        rotating: s.rotating,
+        kind: s.kind,
+        capabilities: s.capabilities,
+        wg: move wg_copy,
+        socks_addr: s.socks_addr.clone(),
+        socks_auth: move auth_copy,
+        tor_session: clone_opt_str(s.tor_session),
+    }
+}
+
+priv fn remaining_timeout_ms(deadline_ns: u64, now_ns: u64) -> i64 {
+    if now_ns >= deadline_ns {
+        return 0i64
+    }
+    let rem_ms: u64 = (deadline_ns - now_ns) / 1_000_000u64
+    if rem_ms == 0u64 { 1i64 } else { rem_ms.to_i64() }
+}
+
+/// Probes a single slot's live public egress IP over its real transport (`DirectSocks`,
+/// `WireGuard`, `RelaySocks`, or embedded `Tor`), updating cached IP / failure streak /
+/// entry RTT telemetry on success or attributing failures accurately on error.
+pub fn Pool.probe_slot(
+    p: Pool,
+    slot_id: str,
+    ip_check_url: str,
+    timeout_ms: i64,
+) -> ProbeResult needs { std.sys.Clock, std.os.Libc, egress.native.CoreNative, egress.wgtunnel.WgNative, egress.tor.TorNative } {
+    let started_ns: u64 = std.sys.Clock.now()
+    let eff_timeout_ms: i64 = if timeout_ms > 0i64 { timeout_ms } else { 15_000i64 }
+    let deadline_ns: u64 = started_ns.saturating_add(eff_timeout_ms.to_u64() * 1_000_000u64)
+
+    let snap: (Option<SlotSpec>, str) = p.inner.with_mutex { mut st =>
+        let url: str = if !ip_check_url.trim_view().is_empty() {
+            ip_check_url.clone()
+        } else {
+            st.opts.ip_check_url.clone()
+        }
+        let spec_opt: Option<SlotSpec> = match lookup_slot_idx(st, slot_id) {
+            .Some(idx) => if !st.slots[idx].removed {
+                .Some(clone_slot_spec(st.slots[idx].spec))
+            } else {
+                .None
+            },
+            .None => .None,
+        }
+        (move spec_opt, move url)
+    }
+    let (spec_opt, url_str) = move snap
+    let .Some(spec) = move spec_opt else {
+        return ProbeResult {
+            slot: slot_id.clone(),
+            endpoint: "",
+            latency_ms: std.sys.Clock.now().saturating_sub(started_ns) / 1_000_000u64,
+            error: PoolError.NotFound.message(),
+        }
+    }
+
+    let endpoint_str: str = spec.target()
+    let target_res: Result<IpCheckTarget, PoolError> = try parse_ip_check_url(url_str)
+    let target: IpCheckTarget = match move target_res {
+        .Ok(t) => move t,
+        .Err(e) => return ProbeResult {
+            slot: spec.id.clone(),
+            country: spec.country.clone(),
+            city: spec.city.clone(),
+            endpoint: move endpoint_str,
+            latency_ms: std.sys.Clock.now().saturating_sub(started_ns) / 1_000_000u64,
+            error: e.message(),
+        },
+    }
+
+    let used_entry_id: str = ""
+    let entry_rtt_ns: u64 = 0u64
+    let proved_entry_alive: bool = false
+    let already_penalized: bool = false
+    let dialed_fd: i32 = -1i32
+    let dial_err_msg: str = ""
+
+    match spec.kind {
+        .DirectSocks => {
+            let hp_res: Result<egress.util.HostPort, egress.util.UtilError> = try {
+                egress.util.split_host_port(spec.socks_addr)?
+            }
+            match move hp_res {
+                .Err(e) => dial_err_msg = e.msg.clone(),
+                .Ok(hp) => {
+                    let rem1: i64 = remaining_timeout_ms(deadline_ns, std.sys.Clock.now())
+                    if rem1 <= 0i64 {
+                        dial_err_msg = "direct socks5 connect timed out"
+                    } else {
+                        let fd_res: Result<i32, egress.native.NativeError> = try {
+                            egress.native.tcp_connect(hp.host, hp.port, rem1)?
+                        }
+                        match move fd_res {
+                            .Err(ne) => dial_err_msg = ne.msg.clone(),
+                            .Ok(fd) => {
+                                let rem_ns: u64 = deadline_ns.saturating_sub(std.sys.Clock.now())
+                                if rem_ns == 0u64 {
+                                    egress.native.close_fd(fd)
+                                    dial_err_msg = "direct socks5 dial timed out"
+                                } else {
+                                    let auth: Option<egress.socksdial.SocksAuth> = match spec.socks_auth {
+                                        .Some(a) => if a.username.is_empty() && a.password.is_empty() {
+                                            .None
+                                        } else {
+                                            .Some(egress.socksdial.SocksAuth {
+                                                username: a.username.clone(),
+                                                password: a.password.clone(),
+                                            })
+                                        },
+                                        .None => .None,
+                                    }
+                                    let neg_res: Result<Vec<u8>, egress.socksdial.SocksDialError> = try {
+                                        egress.socksdial.negotiate_on_raw_fd(fd, target.host, target.port, auth, rem_ns)?
+                                    }
+                                    match neg_res {
+                                        .Ok(_) => dialed_fd = fd,
+                                        .Err(se) => {
+                                            egress.native.close_fd(fd)
+                                            dial_err_msg = se.message()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .WireGuard => {
+            let tun_res: Result<egress.wgtunnel.TunnelHandle, PoolError> = try {
+                p.ensure_slot_tunnel(spec.id)?
+            }
+            match move tun_res {
+                .Err(pe) => dial_err_msg = pe.message(),
+                .Ok(tun) => {
+                    let h: egress.wgtunnel.TunnelHandle = move tun
+                    defer h.release()
+                    let rem: i64 = remaining_timeout_ms(deadline_ns, std.sys.Clock.now())
+                    if rem <= 0i64 {
+                        dial_err_msg = "wireguard dial timed out"
+                    } else {
+                        let fd_res: Result<i32, egress.wgtunnel.WgError> = try {
+                            h.dial_tcp(target.host, target.port, rem)?
+                        }
+                        match move fd_res {
+                            .Ok(fd) => dialed_fd = fd,
+                            .Err(we) => dial_err_msg = we.msg.clone(),
+                        }
+                    }
+                }
+            }
+        }
+        .RelaySocks => {
+            let hp_res: Result<egress.util.HostPort, egress.util.UtilError> = try {
+                egress.util.split_host_port(spec.socks_addr)?
+            }
+            match move hp_res {
+                .Err(e) => dial_err_msg = e.msg.clone(),
+                .Ok(hp) => {
+                    let entry_ids: Vec<str> = p.ordered_entry_ids_for(spec.country, spec.city, Set.new(), false)
+                    if entry_ids.is_empty() {
+                        dial_err_msg = "no WireGuard entry tunnels available"
+                    } else {
+                        used_entry_id = entry_ids[0].clone()
+                        let tun_res: Result<egress.wgtunnel.TunnelHandle, PoolError> = try {
+                            p.ensure_entry_tunnel(used_entry_id)?
+                        }
+                        match move tun_res {
+                            .Err(pe) => {
+                                already_penalized = true
+                                dial_err_msg = pe.message()
+                            }
+                            .Ok(tun) => {
+                                let h: egress.wgtunnel.TunnelHandle = move tun
+                                defer h.release()
+                                let rem: i64 = remaining_timeout_ms(deadline_ns, std.sys.Clock.now())
+                                let connect_cap_ms: i64 = (RELAY_CONNECT_TIMEOUT_NS / 1_000_000u64).to_i64()
+                                let conn_ms: i64 = if rem < connect_cap_ms { rem } else { connect_cap_ms }
+                                if conn_ms <= 0i64 {
+                                    dial_err_msg = "relay socks5 connect timed out"
+                                } else {
+                                    let fd_res: Result<(i32, u64), egress.wgtunnel.WgError> = try {
+                                        h.dial_tcp_measured(hp.host, hp.port, conn_ms, RELAY_DNS_CACHE_TTL_MS)?
+                                    }
+                                    match move fd_res {
+                                        .Err(we) => dial_err_msg = we.msg.clone(),
+                                        .Ok((fd, tcp_rtt_ns)) => {
+                                            entry_rtt_ns = tcp_rtt_ns
+                                            let rem_ns: u64 = deadline_ns.saturating_sub(std.sys.Clock.now())
+                                            if rem_ns == 0u64 {
+                                                egress.native.close_fd(fd)
+                                                dial_err_msg = "relay socks5 dial timed out"
+                                            } else {
+                                                let neg_res: Result<Vec<u8>, egress.socksdial.SocksDialError> = try {
+                                                    egress.socksdial.negotiate_on_raw_fd(fd, target.host, target.port, .None, rem_ns)?
+                                                }
+                                                match neg_res {
+                                                    .Ok(_) => {
+                                                        proved_entry_alive = true
+                                                        dialed_fd = fd
+                                                    }
+                                                    .Err(se) => {
+                                                        egress.native.close_fd(fd)
+                                                        if se.proved_proxy_alive() {
+                                                            proved_entry_alive = true
+                                                            p.record_entry_latency_for(used_entry_id, spec.country, spec.city, entry_rtt_ns)
+                                                        }
+                                                        dial_err_msg = se.message()
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Tor => {
+            let b_opt: Option<egress.tor.TorBackend> = p.get_tor_backend(spec.provider)
+            match move b_opt {
+                .None => dial_err_msg = "tor backend not registered for provider ${spec.provider}",
+                .Some(backend) => {
+                    let tb: egress.tor.TorBackend = move backend
+                    defer tb.release()
+                    let rem: i64 = remaining_timeout_ms(deadline_ns, std.sys.Clock.now())
+                    if rem <= 0i64 {
+                        dial_err_msg = "tor dial timed out"
+                    } else {
+                        let sess_key: str = match spec.tor_session {
+                            .Some(s) => s.clone(),
+                            .None => "",
+                        }
+                        let fd_res: Result<i32, egress.tor.TorError> = try {
+                            tb.dial(target.host, target.port, sess_key, spec.country, rem)?
+                        }
+                        match move fd_res {
+                            .Ok(fd) => dialed_fd = fd,
+                            .Err(te) => dial_err_msg = te.msg.clone(),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if dialed_fd < 0i32 {
+        if !already_penalized {
+            p.note_dial_failure(spec.id, used_entry_id, proved_entry_alive)
+        }
+        return ProbeResult {
+            slot: spec.id.clone(),
+            country: spec.country.clone(),
+            city: spec.city.clone(),
+            endpoint: move endpoint_str,
+            latency_ms: std.sys.Clock.now().saturating_sub(started_ns) / 1_000_000u64,
+            error: move dial_err_msg,
+        }
+    }
+
+    let rem_fetch_ms: i64 = remaining_timeout_ms(deadline_ns, std.sys.Clock.now())
+    let ip_res: Result<std.sys.IpAddr, PoolError> = if rem_fetch_ms <= 0i64 {
+        .Err(PoolError.Upstream { msg: "ip check timed out" })
+    } else {
+        try fetch_public_ip_over_fd(dialed_fd, target, rem_fetch_ms)
+    }
+    egress.native.close_fd(dialed_fd)
+
+    let latency_ms: u64 = std.sys.Clock.now().saturating_sub(started_ns) / 1_000_000u64
+    match ip_res {
+        .Ok(ip) => {
+            let now_ns: u64 = std.sys.Clock.now()
+            let wall_now: i64 = std.sys.Clock.wall().ns
+            p.inner.with_mutex { mut st =>
+                let stored_static: bool = false
+                if lookup_slot_idx(st, spec.id) is .Some(idx) {
+                    if !st.slots[idx].spec.rotating {
+                        st.slots[idx].public_ip = .Some(ip)
+                        st.slots[idx].ip_checked_at_wall = .Some(wall_now)
+                        stored_static = true
+                    } else {
+                        st.slots[idx].public_ip = .None
+                        st.slots[idx].ip_checked_at_wall = .None
+                    }
+                    st.slots[idx].failures = 0
+                    st.slots[idx].last_error = ""
+                }
+                if stored_static && !st.batches.is_empty() {
+                    st.batches.retain { _k, b => now_ns < b.expires_at_ns }
+                    st.batches.for_each_mut { _k, mut b =>
+                        if b.used_slots.contains(spec.id) {
+                            batch_record_use(mut b, spec.id, .Some(ip), now_ns)
+                        }
+                    }
+                }
+            }
+            p.note_dial_success_for(spec.id, used_entry_id, spec.country, spec.city, entry_rtt_ns)
+            ProbeResult {
+                slot: spec.id.clone(),
+                country: spec.country.clone(),
+                city: spec.city.clone(),
+                endpoint: move endpoint_str,
+                public_ip: ip.text(),
+                latency_ms,
+                error: "",
+            }
+        }
+        .Err(pe) => {
+            // Transport connected and completed handshake; record entry RTT (if RelaySocks)
+            // and blame the exit slot rather than the healthy entry tunnel.
+            if !used_entry_id.is_empty() && entry_rtt_ns > 0u64 {
+                p.record_entry_latency_for(used_entry_id, spec.country, spec.city, entry_rtt_ns)
+            }
+            p.note_dial_failure(spec.id, used_entry_id, true)
+            ProbeResult {
+                slot: spec.id.clone(),
+                country: spec.country.clone(),
+                city: spec.city.clone(),
+                endpoint: move endpoint_str,
+                latency_ms,
+                error: pe.message(),
+            }
+        }
+    }
+}
+
+/// Returns slot IDs matching optional `country` / `city` filters (up to `limit`, `0` = all),
+/// for `global-egress probe` and manual inspection.
+pub fn Pool.slot_ids_for_probe(p: Pool, country: str, city: str, limit: u64) -> Vec<str> {
+    p.inner.with_mutex { mut st =>
+        let out: Vec<str> = []
+        for idx in st.order {
+            let s: view SlotState = st.slots[idx]
+            if !country.is_empty() && !egress.util.eq_ignore_ascii_case(s.spec.country, country) {
+                continue
+            }
+            if !city.is_empty() && !egress.util.eq_ignore_ascii_case(s.spec.city, city) {
+                continue
+            }
+            out.push(s.spec.id.clone())
+            if limit > 0 && out.len() >= limit {
+                break
+            }
+        }
+        out
+    }
+}
+
+priv fn slot_supports_background_ip_refresh(s: SlotState, now_ns: u64) -> bool {
+    if s.spec.rotating || (s.spec.kind is .Tor) || !s.spec.capabilities.strict_unique_ip {
+        return false
+    }
+    if (s.spec.kind is .WireGuard) && !slot_is_open(s) {
+        return false
+    }
+    if slot_is_disabled(s, now_ns) {
+        return false
+    }
+    true
+}
+
+priv struct DueIpSlot {
+    has_ts: bool,
+    checked_wall: i64,
+    slot_id: str,
+}
+
+/// Returns eligible non-rotating slot IDs needing proactive background IP refresh
+/// (ordered missing-IP first, then oldest `ip_checked_at_wall` first, up to `limit`, `0` = all),
+/// matching Rust `Pool::stale_ip_slots` + `slot_supports_background_ip_refresh`.
+pub fn Pool.stale_ip_slot_ids(p: Pool, max_age_ns: u64, limit: u64) -> Vec<str> needs { std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    let wall_now: i64 = std.sys.Clock.wall().ns
+    p.inner.with_mutex { mut st =>
+        let due: Vec<DueIpSlot> = []
+        for idx in st.order {
+            let s: view SlotState = st.slots[idx]
+            if !slot_supports_background_ip_refresh(s, now_ns) {
+                continue
+            }
+            let is_due: bool = match s.public_ip {
+                .None => true,
+                .Some(_) => match s.ip_checked_at_wall {
+                    .None => true,
+                    .Some(ts) => if wall_now >= ts {
+                        (wall_now - ts).to_u64() >= max_age_ns
+                    } else {
+                        false
+                    },
+                },
+            }
+            if is_due {
+                let (has_ts, checked_wall): (bool, i64) = if s.public_ip is .None {
+                    (false, 0i64)
+                } else {
+                    match s.ip_checked_at_wall {
+                        .Some(ts) => (true, ts),
+                        .None => (false, 0i64),
+                    }
+                }
+                due.push(DueIpSlot {
+                    has_ts,
+                    checked_wall,
+                    slot_id: s.spec.id.clone(),
+                })
+            }
+        }
+        due.sort_by { a, b =>
+            if !a.has_ts && b.has_ts {
+                .Less
+            } else if a.has_ts && !b.has_ts {
+                .Greater
+            } else if a.has_ts && b.has_ts && a.checked_wall != b.checked_wall {
+                if a.checked_wall < b.checked_wall { .Less } else { .Greater }
+            } else {
+                std.Ord.cmp(a.slot_id, b.slot_id)
+            }
+        }
+        let cap: u64 = if limit > 0 && limit < due.len() { limit } else { due.len() }
+        let out: Vec<str> = Vec.with_capacity<str>(cap)
+        for i in 0..cap {
+            out.push(due[i].slot_id.clone())
+        }
+        out
+    }
+}
+
+/// Returns all configured shared WireGuard entry IDs in deterministic sorted order
+/// (used for startup warmup).
+pub fn Pool.entry_ids(p: Pool) -> Vec<str> {
+    p.inner.with_mutex { mut st =>
+        let out: Vec<str> = Vec.with_capacity<str>(st.entries.len())
+        for e in st.entries {
+            out.push(e.spec.id.clone())
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn mk_direct_slot(id: str, country: str, city: str, provider: str, rotating: bool) -> SlotSpec {
+    SlotSpec {
+        id: id.clone(),
+        country: country.clone(),
+        city: city.clone(),
+        provider: provider.clone(),
+        rotating,
+        kind: .DirectSocks,
+        capabilities: egress.config.ProviderCapabilities {
+            country_filter: !country.is_empty(),
+            city_filter: !city.is_empty(),
+            sticky_session: true,
+            strict_unique_ip: !rotating,
+            rotating_exit: rotating,
+            zero_credential: false,
+        },
+        wg: .None,
+        socks_addr: "127.0.0.1:9000",
+        socks_auth: .None,
+        tor_session: .None,
+    }
+}
+
+priv fn mk_relay_slot(id: str, country: str, city: str, socks_addr: str) -> SlotSpec {
+    SlotSpec {
+        id: id.clone(),
+        country: country.clone(),
+        city: city.clone(),
+        provider: "mullvad",
+        rotating: false,
+        kind: .RelaySocks,
+        capabilities: egress.config.ProviderCapabilities {
+            country_filter: true,
+            city_filter: true,
+            sticky_session: true,
+            strict_unique_ip: true,
+            rotating_exit: false,
+            zero_credential: false,
+        },
+        wg: .None,
+        socks_addr: socks_addr.clone(),
+        socks_auth: .None,
+        tor_session: .None,
+    }
+}
+
+priv fn must_ip(s: str) -> std.sys.IpAddr {
+    try {
+        std.sys.IpAddr.parse(s)?
+    } catch {
+        std.Malformed { .. } => std.sys.IpAddr.V4(std.sys.Ipv4Addr.UNSPECIFIED),
+    }
+}
+
+test "5-step pick cascade: sticky, explicit slot, preferred ring, candidate scan, and brecycle" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let specs: Vec<SlotSpec> = [
+            mk_direct_slot("jp-1", "jp", "jp-tyo", "mullvad", false),
+            mk_direct_slot("jp-2", "jp", "jp-tyo", "mullvad", false),
+            mk_direct_slot("us-1", "us", "us-lax", "mullvad", false),
+        ]
+        let pool: Pool = Pool.new_with_specs(move specs, [], PoolOptions.default())
+        defer Pool.release(move pool)
+
+        pool.set_known_ip("jp-1", must_ip("198.51.100.1"))
+        pool.set_known_ip("jp-2", must_ip("198.51.100.2"))
+        pool.set_known_ip("us-1", must_ip("198.51.100.3"))
+
+        // Step 2: explicit slot= pin.
+        let p_slot: egress.policy.Policy = egress.policy.Policy.parse("slot=us-1")?
+        let r_slot: PickResult = pool.acquire_direct(p_slot, "example.com")?
+        assert r_slot.meta.slot_id == "us-1"
+        pool.release_lease(r_slot.lease)
+
+        // Step 1: sticky sess= stays pinned across requests, then rotates cleanly.
+        let p_sess: egress.policy.Policy = egress.policy.Policy.parse("cc=jp;sess=job-a;ttl=10m")?
+        let r1: PickResult = pool.acquire_direct(p_sess, "example.com")?
+        let pinned_id: str = r1.meta.slot_id.clone()
+        pool.release_lease(r1.lease)
+        let r2: PickResult = pool.acquire_direct(p_sess, "example.com")?
+        assert r2.meta.slot_id == pinned_id
+        pool.release_lease(r2.lease)
+        assert pool.session("job-a") is .Some(sinfo) && sinfo.slot == pinned_id
+        assert pool.rotate("job-a")
+        assert pool.session("job-a") is .None
+
+        // Step 3: preferred ring rotates round-robin when target is set and uniq/sess are empty.
+        let _ = pool.prefer(PreferInput { slot: "jp-1", target: "api.example.com" })?
+        let _ = pool.prefer(PreferInput { slot: "jp-2", target: "api.example.com" })?
+        let p_jp: egress.policy.Policy = egress.policy.Policy.parse("cc=jp")?
+        let pr1: PickResult = pool.acquire_direct(p_jp, "api.example.com")?
+        let pr2: PickResult = pool.acquire_direct(p_jp, "api.example.com")?
+        let pr3: PickResult = pool.acquire_direct(p_jp, "api.example.com")?
+        assert pr1.meta.slot_id == "jp-1"
+        assert pr2.meta.slot_id == "jp-2"
+        assert pr3.meta.slot_id == "jp-1"
+        pool.release_lease(pr1.lease)
+        pool.release_lease(pr2.lease)
+        pool.release_lease(pr3.lease)
+
+        // Step 4 + Step 5: uniq= exhausts both JP exits, fails BatchFull without brecycle,
+        // and recycles oldest-used IP with brecycle=1.
+        let p_uniq: egress.policy.Policy = egress.policy.Policy.parse("cc=jp;uniq=b1;bttl=5m")?
+        let u1: PickResult = pool.acquire_direct(p_uniq, "shop.example.com")?
+        let first_burned: str = u1.meta.slot_id.clone()
+        pool.release_lease(u1.lease)
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        let u2: PickResult = pool.acquire_direct(p_uniq, "shop.example.com")?
+        assert u2.meta.slot_id != first_burned
+        pool.release_lease(u2.lease)
+
+        let exhausted_res: Result<PickResult, PoolError> = try pool.acquire_direct(p_uniq, "shop.example.com")
+        assert exhausted_res is .Err(PoolError.BatchFull)
+
+        let p_rec: egress.policy.Policy = egress.policy.Policy.parse("cc=jp;uniq=b1;bttl=5m;brecycle=1")?
+        let u3: PickResult = pool.acquire_direct(p_rec, "shop.example.com")?
+        assert u3.meta.slot_id == first_burned
+        pool.release_lease(u3.lease)
+    }
+}
+
+test "sticky session dispersion balances across slots and shared public IPs even while pending" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let specs: Vec<SlotSpec> = [
+            mk_direct_slot("s1", "us", "us-lax", "p", false),
+            mk_direct_slot("s2", "us", "us-lax", "p", false),
+            mk_direct_slot("s3", "us", "us-lax", "p", false),
+        ]
+        let pool: Pool = Pool.new_with_specs(move specs, [], PoolOptions.default())
+        defer Pool.release(move pool)
+
+        // s1 and s2 share an IP; s3 has a distinct IP.
+        pool.set_known_ip("s1", must_ip("198.51.100.10"))
+        pool.set_known_ip("s2", must_ip("198.51.100.10"))
+        pool.set_known_ip("s3", must_ip("198.51.100.20"))
+
+        // Reserve s1 via pending pick (not yet committed!).
+        let p1: egress.policy.Policy = egress.policy.Policy.parse("slot=s1;sess=a")?
+        let r1: PickResult = pool.pick(p1, "example.com")?
+        assert r1.meta.slot_id == "s1"
+
+        // Second session MUST pick s3 (unique IP count 0) over s2 (shared IP count 1).
+        let p2: egress.policy.Policy = egress.policy.Policy.parse("cc=us;sess=b")?
+        let r2: PickResult = pool.pick(p2, "example.com")?
+        assert r2.meta.slot_id == "s3"
+
+        pool.rollback_pick(r1.reservation)
+        pool.rollback_pick(r2.reservation)
+    }
+}
+
+test "reserve-before-dial rollback restores unique batch only when generation matches" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let specs: Vec<SlotSpec> = [mk_direct_slot("jp-1", "jp", "jp-tyo", "mullvad", false)]
+        let pool: Pool = Pool.new_with_specs(move specs, [], PoolOptions.default())
+        defer Pool.release(move pool)
+        pool.set_known_ip("jp-1", must_ip("198.51.100.1"))
+
+        let pol: egress.policy.Policy = egress.policy.Policy.parse("cc=jp;uniq=b-roll;bttl=2s")?
+        let r1: PickResult = pool.pick(pol, "example.com")?
+        // Immediate rollback releases both lease and batch so retry succeeds.
+        pool.rollback_pick(r1.reservation)
+        assert pool.stats().active_leases == 0
+        assert pool.stats().unique_batches == 0
+
+        // Generation guard: pick gen=2, let batch expire, pick gen=3, then roll back stale gen=2 -> gen=3 stays intact.
+        let r2: PickResult = pool.pick(pol, "example.com")?
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        let r3: PickResult = pool.acquire_direct(pol, "example.com")?
+        pool.rollback_pick(r2.reservation)
+        // Batch gen=3 must still block a second pick of jp-1!
+        let blocked: Result<PickResult, PoolError> = try pool.pick(pol, "example.com")
+        assert blocked is .Err(PoolError.BatchFull)
+        pool.release_lease(r3.lease)
+    }
+}
+
+test "report cooldowns, sibling IP propagation, IdentityMismatch, healthy clear, and prefer removal" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let specs: Vec<SlotSpec> = [
+            mk_direct_slot("s1", "jp", "jp-tyo", "p", false),
+            mk_direct_slot("s2", "jp", "jp-tyo", "p", false),
+            mk_direct_slot("s3", "jp", "jp-tyo", "p", false),
+        ]
+        let pool: Pool = Pool.new_with_specs(move specs, [], PoolOptions.default())
+        defer Pool.release(move pool)
+
+        let ip1: std.sys.IpAddr = must_ip("203.0.113.1")
+        let ip2: std.sys.IpAddr = must_ip("203.0.113.2")
+        pool.set_known_ip("s1", ip1)
+        pool.set_known_ip("s2", ip1) // shares IP with s1
+        pool.set_known_ip("s3", ip2)
+
+        // IdentityMismatch when reported IP disagrees with slot's known IP.
+        let bad: Result<ReportResult, PoolError> = try pool.report(ReportInput {
+            slot: "s1",
+            public_ip: .Some(ip2),
+            target: "target.example",
+            status: "blocked",
+        })
+        assert bad is .Err(PoolError.IdentityMismatch)
+
+        let _ = pool.prefer(PreferInput { slot: "s1", target: "target.example" })?
+        // Blocking s1 also cools down sibling s2 (same IP) and removes s1 from preferred ring.
+        let rep: ReportResult = pool.report(ReportInput {
+            slot: "s1",
+            target: "target.example",
+            status: "rate_limited",
+            cooldown_ns: .Some(60_000_000_000),
+        })?
+        assert rep.affected_slots == 2
+        assert rep.public_ip == "203.0.113.1"
+
+        // Only s3 is healthy for target.example now.
+        let p_jp: egress.policy.Policy = egress.policy.Policy.parse("cc=jp")?
+        let r: PickResult = pool.acquire_direct(p_jp, "target.example")?
+        assert r.meta.slot_id == "s3"
+        pool.release_lease(r.lease)
+
+        // Healthy report clears cooldown on s1 & IP.
+        let ok_rep: ReportResult = pool.report(ReportInput {
+            slot: "s1",
+            target: "target.example",
+            status: "healthy",
+        })?
+        assert ok_rep.affected_slots == 1
+        let p_s1: egress.policy.Policy = egress.policy.Policy.parse("slot=s1")?
+        let r_s1: PickResult = pool.acquire_direct(p_s1, "target.example")?
+        assert r_s1.meta.slot_id == "s1"
+        pool.release_lease(r_s1.lease)
+    }
+}
+
+test "entry vs exit fault attribution, dynamic tor country filter, and inventory v2 persistence" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let tor_cfg: egress.config.TorConfig = egress.config.TorConfig.default()
+        let specs: Vec<SlotSpec> = [
+            mk_relay_slot("jp-relay-1", "jp", "jp-tyo", "10.64.0.1:1080"),
+        ]
+        let tor_specs: Vec<SlotSpec> = specs_from_tor_config("tor", tor_cfg)
+        for ts in move tor_specs {
+            specs.push(move ts)
+        }
+        let entries: Vec<EntrySpec> = [
+            EntrySpec { id: "entry-jp", country: "jp", endpoint: "198.51.100.10:51820" },
+            EntrySpec { id: "entry-us", country: "us", endpoint: "198.51.100.20:51820" },
+        ]
+        let opts: PoolOptions = PoolOptions.default()
+        opts.ip_refresh_interval_ns = 300_000_000_000 // 5m
+        let pool: Pool = Pool.new_with_specs(move specs, move entries, move opts)
+        defer Pool.release(move pool)
+
+        // Dynamic Tor matches any country code and exposes zero_credential capability.
+        let p_tor: egress.policy.Policy = egress.policy.Policy.parse("provider=tor;cc=de")?
+        let r_tor: PickResult = pool.acquire_direct(p_tor, "example.com")?
+        assert r_tor.meta.slot_id == "tor" && r_tor.meta.country == "de"
+        pool.release_lease(r_tor.lease)
+
+        // Rotating tor slot silently ignores set_known_ip.
+        pool.set_known_ip("tor", must_ip("198.51.100.99"))
+        assert pool.unique_public_ips().is_empty()
+
+        // Relay slot blames entry on non-DestinationRefused failures (3 strikes isolate entry-jp),
+        // and blames exit slot on DestinationRefused.
+        pool.note_dial_failure("jp-relay-1", "entry-jp", false)
+        pool.note_dial_failure("jp-relay-1", "entry-jp", false)
+        pool.note_dial_failure("jp-relay-1", "entry-jp", false)
+        let ents: Vec<EntryInfo> = pool.entries()
+        assert ents[0].id == "entry-jp" && ents[0].failures == 3 && !ents[0].open && ents[0].r#region == "east-asia"
+        assert ents[1].id == "entry-us" && ents[1].failures == 0 && ents[1].r#region == "north-america"
+        // Verify entry-jp is isolated in entry ordering (only healthy entry-us is preferred).
+        let ord_after: Vec<str> = pool.ordered_entry_ids("jp", Set.new(), false)
+        assert ord_after.len() == 1 && ord_after[0] == "entry-us"
+
+        // DestinationRefused blames the exit slot, not entry-us.
+        pool.note_dial_failure("jp-relay-1", "entry-us", true)
+        assert pool.entries()[1].failures == 0
+        assert pool.slots(SlotFilter { provider: "mullvad" })[0].failures == 1
+
+        // Inventory v2 save & reload round-trip including IP, preferred, and cooldowns.
+        pool.set_known_ip("jp-relay-1", must_ip("198.51.100.55"))
+        let _ = pool.prefer(PreferInput { slot: "jp-relay-1", target: "good.example" })?
+        let _ = pool.report(ReportInput {
+            public_ip: .Some(must_ip("203.0.113.88")),
+            target: "bad.example",
+            status: "blocked",
+            cooldown_ns: .Some(600_000_000_000),
+        })?
+        pool.save_inventory("/state/inventory.json")?
+
+        let specs2: Vec<SlotSpec> = [mk_relay_slot("jp-relay-1", "jp", "jp-tyo", "10.64.0.1:1080")]
+        let pool2: Pool = Pool.new_with_specs(move specs2, [], PoolOptions.default())
+        defer Pool.release(move pool2)
+        let loaded: u64 = pool2.load_inventory("/state/inventory.json")?
+        assert loaded == 1
+        assert pool2.unique_public_ips().len() == 1
+        assert pool2.unique_public_ips()[0] == "198.51.100.55"
+
+        // Stale IP freshness enforcement on uniq= / not=.
+        let p_uniq: egress.policy.Policy = egress.policy.Policy.parse("cc=jp;uniq=fresh-1")?
+        let r_fresh: PickResult = pool.acquire_direct(p_uniq, "example.com")?
+        assert r_fresh.meta.slot_id == "jp-relay-1"
+        pool.release_lease(r_fresh.lease)
+        std.sys.Clock.Test.advance(std.time.seconds(600)) // past 5m ip_refresh_interval
+        let p_not: egress.policy.Policy = egress.policy.Policy.parse("cc=jp;not=203.0.113.1")?
+        let stale_res: Result<PickResult, PoolError> = try pool.pick(p_not, "example.com")
+        assert stale_res is .Err(PoolError.NoCandidate)
+    }
+}
+
+test "M3-scale 256-slot pool pick and release hot path with throttled expiry" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let countries: [str; 8] = ["de", "us", "jp", "nl", "gb", "se", "sg", "ch"]
+        let specs: Vec<SlotSpec> = Vec.with_capacity<SlotSpec>(256)
+        for i in 0..256 {
+            let cc: str = countries[i % 8]
+            let city: str = "$cc-c${(i / 8) % 2}"
+            specs.push(mk_direct_slot("slot-$i", cc, city, "mullvad", false))
+        }
+        let opts: PoolOptions = PoolOptions.default()
+        opts.max_conns_per_exit = 32
+        opts.max_concurrent_conns = 512
+        let pool: Pool = Pool.new_with_specs(move specs, [], move opts)
+        defer Pool.release(move pool)
+
+        for i in 0..256 {
+            let o3: u64 = (i / 254) + 1
+            let o4: u64 = (i % 254) + 1
+            pool.set_known_ip("slot-$i", must_ip("198.51.$o3.$o4"))
+        }
+
+        let p_de: egress.policy.Policy = egress.policy.Policy.parse("cc=de")?
+        for _ in 0..64 {
+            let r: PickResult = pool.acquire_direct(p_de, "api.example.com")?
+            assert r.meta.country == "de"
+            pool.release_lease(r.lease)
+        }
+        assert pool.stats().acquisitions == 64
+        assert pool.stats().active_leases == 0
+        let ccs: Vec<CountryAcquisition> = pool.country_acquisitions()
+        assert ccs.len() == 1 && ccs[0].country == "de" && ccs[0].acquisitions == 64
+        let provs: Vec<ProviderInfo> = pool.providers()
+        assert provs.len() == 1 && provs[0].slots == 256 && provs[0].known_ips == 256
+    }
+}
+
+test "reconcile_relay_slots, reconcile_entries, tombstoned lease safety, and maintain idle eviction" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let wg1: SlotSpec = SlotSpec {
+            id: "wg-1",
+            country: "de",
+            city: "de-fra",
+            provider: "nord",
+            rotating: false,
+            kind: .WireGuard,
+            capabilities: egress.config.ProviderCapabilities {
+                country_filter: true,
+                city_filter: true,
+                sticky_session: true,
+                strict_unique_ip: true,
+                rotating_exit: false,
+                zero_credential: false,
+            },
+            wg: .Some(WgPeerSpec {
+                id: "wg-1",
+                country: "de",
+                city: "de-fra",
+                endpoint: "198.51.100.1:51820",
+                public_key: "pub1",
+                address: "10.0.0.2/32",
+            }),
+            socks_addr: "",
+            socks_auth: .None,
+            tor_session: .None,
+        }
+        let wg2: SlotSpec = SlotSpec {
+            id: "wg-2",
+            country: "de",
+            city: "de-ber",
+            provider: "nord",
+            rotating: false,
+            kind: .WireGuard,
+            capabilities: egress.config.ProviderCapabilities {
+                country_filter: true,
+                city_filter: true,
+                sticky_session: true,
+                strict_unique_ip: true,
+                rotating_exit: false,
+                zero_credential: false,
+            },
+            wg: .Some(WgPeerSpec {
+                id: "wg-2",
+                country: "de",
+                city: "de-ber",
+                endpoint: "198.51.100.2:51820",
+                public_key: "pub2",
+                address: "10.0.0.3/32",
+            }),
+            socks_addr: "",
+            socks_auth: .None,
+            tor_session: .None,
+        }
+        let specs: Vec<SlotSpec> = [
+            move wg1,
+            move wg2,
+            mk_relay_slot("r-1", "jp", "jp-tyo", "10.64.0.1:1080"),
+            mk_relay_slot("r-2", "jp", "jp-osa", "10.64.0.2:1080"),
+        ]
+        let entries: Vec<EntrySpec> = [
+            EntrySpec { id: "e-1", country: "jp", endpoint: "198.51.100.10:51820" },
+        ]
+        let opts: PoolOptions = PoolOptions.default()
+        opts.max_active = 1
+        opts.idle_timeout_ns = 30_000_000_000
+        let pool: Pool = Pool.new_with_specs(move specs, move entries, move opts)
+        defer Pool.release(move pool)
+
+        // Hold an active lease on r-1, then remove r-1 via reconcile_relay_slots.
+        let p_r1: egress.policy.Policy = egress.policy.Policy.parse("slot=r-1")?
+        let lease_r1: PickResult = pool.acquire_direct(p_r1, "example.com")?
+        let rec: RelayReconcileResult = pool.reconcile_relay_slots(
+            "mullvad",
+            [
+                mk_relay_slot("r-2", "jp", "jp-osa", "10.64.0.22:1080"),
+                mk_relay_slot("r-3", "us", "us-lax", "10.64.0.3:1080"),
+            ],
+        )
+        assert rec.added == 1 && rec.updated == 1 && rec.removed == 1 && rec.total == 4
+        assert pool.stats().active_leases == 1
+        // Releasing tombstoned lease handle succeeds cleanly and decrements active_leases to 0.
+        pool.release_lease(lease_r1.lease)
+        assert pool.stats().active_leases == 0
+
+        // Reconcile entries: update e-1 endpoint and add e-2.
+        let erec: EntryReconcileResult = pool.reconcile_entries([
+            EntrySpec { id: "e-1", country: "jp", endpoint: "198.51.100.11:51820" },
+            EntrySpec { id: "e-2", country: "us", endpoint: "198.51.100.20:51820" },
+        ])
+        assert erec.added == 1 && erec.updated == 1 && erec.removed == 0 && erec.total == 2
+
+        // Open wg-1, mark open, then pick wg-2 with max_active=1 -> LRU evicts idle wg-1!
+        let p_wg1: egress.policy.Policy = egress.policy.Policy.parse("slot=wg-1")?
+        let r_wg1: PickResult = pool.acquire_direct(p_wg1, "example.com")?
+        pool.record_tunnel_open(.Direct, .Success, 150_000_000, "wg-1")
+        pool.release_lease(r_wg1.lease)
+
+        let p_wg2: egress.policy.Policy = egress.policy.Policy.parse("slot=wg-2")?
+        let r_wg2: PickResult = pool.acquire_direct(p_wg2, "example.com")?
+        pool.record_tunnel_open(.Direct, .Success, 180_000_000, "wg-2")
+        // wg-1 was evicted when wg-2 opened.
+        assert pool.slots(SlotFilter { provider: "nord", open_only: true }).len() == 1
+        pool.release_lease(r_wg2.lease)
+
+        // Advance past idle_timeout_ns -> maintain() closes idle wg-2.
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        pool.maintain()
+        assert pool.slots(SlotFilter { provider: "nord", open_only: true }).is_empty()
+    }
+}
+
+test "metrics rendering end-to-end, TTL limits, and share/close lifecycle" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let specs: Vec<SlotSpec> = [mk_direct_slot("de-1", "de", "de-fra", "mullvad", false)]
+        let opts: PoolOptions = PoolOptions.default()
+        opts.max_session_ttl_ns = 60_000_000_000
+        opts.max_batch_ttl_ns = 120_000_000_000
+        let pool: Pool = Pool.new_with_specs(move specs, [], move opts)
+        let pool_ref: Pool = Pool.share(pool)
+        defer Pool.release(move pool)
+        defer Pool.release(move pool_ref)
+
+        // Oversized session/batch TTL rejected with PoolError.Policy.
+        let p_bad_sess: egress.policy.Policy = egress.policy.Policy.parse("sess=s1;ttl=5m")?
+        let r_bad_sess: Result<PickResult, PoolError> = try pool.pick(p_bad_sess, "example.com")
+        assert r_bad_sess is .Err(PoolError.Policy { .. })
+        let p_bad_batch: egress.policy.Policy = egress.policy.Policy.parse("uniq=b1;bttl=10m")?
+        let r_bad_batch: Result<PickResult, PoolError> = try pool.pick(p_bad_batch, "example.com")
+        assert r_bad_batch is .Err(PoolError.Policy { .. })
+
+        // Pick, traffic, request observation, and Prometheus rendering.
+        let p_ok: egress.policy.Policy = egress.policy.Policy.parse("cc=de")?
+        let pick: PickResult = pool.acquire_direct(p_ok, "example.com")?
+        pool.record_traffic(pick.meta, 4096, 8192)
+        pool.observe_request(RequestObservation {
+            result: .Success,
+            requested_country: "de",
+            selected_country: .Some("de"),
+            entry: .None,
+            has_lease: true,
+            duration_ns: 25_000_000,
+            timeout_phase: .Unknown,
+        })
+        pool.release_lease(pick.lease)
+
+        let prom: str = pool_ref.render_metrics()
+        assert prom.contains("global_egress_request_results_total{result=\"success\",country=\"de\",entry=\"direct\"} 1\n")
+        assert prom.contains("global_egress_payload_bytes_total{direction=\"sent\",country=\"de\",entry=\"direct\"} 4096\n")
+        assert prom.contains("global_egress_payload_bytes_total{direction=\"received\",country=\"de\",entry=\"direct\"} 8192\n")
+        assert prom.contains("global_egress_batch_selectable_exits 1\n")
+
+        // Closing pool rejects subsequent picks via shared handle.
+        pool.close()
+        let after_close: Result<PickResult, PoolError> = try pool_ref.pick(p_ok, "example.com")
+        assert after_close is .Err(PoolError.Closed)
+    }
+}
+
+test "session_still_bound_to, proved_entry_alive attribution, and per-city entry RTT" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let specs: Vec<SlotSpec> = [
+            mk_relay_slot("jp-tyo-1", "jp", "jp-tyo", "10.64.0.1:1080"),
+            mk_relay_slot("jp-osa-1", "jp", "jp-osa", "10.64.0.2:1080"),
+            mk_relay_slot("us-lax-1", "us", "us-lax", "10.64.0.3:1080"),
+        ]
+        let entries: Vec<EntrySpec> = [
+            EntrySpec { id: "entry-a", country: "jp", endpoint: "198.51.100.10:51820" },
+            EntrySpec { id: "entry-b", country: "jp", endpoint: "198.51.100.11:51820" },
+        ]
+        let opts: PoolOptions = PoolOptions.default()
+        opts.failure_threshold = 2
+        opts.failure_cooldown_ns = 30_000_000_000
+        let pool: Pool = Pool.new_with_specs(move specs, move entries, move opts)
+        defer Pool.release(move pool)
+
+        // Bind sticky session to jp-tyo-1.
+        let p_jp: egress.policy.Policy = egress.policy.Policy.parse("slot=jp-tyo-1;sess=s1;ttl=60s")?
+        let r1: PickResult = pool.acquire_direct(p_jp, "api.example.com")?
+        assert r1.meta.slot_id == "jp-tyo-1"
+        pool.release_lease(r1.lease)
+
+        assert pool.session_still_bound_to("s1", "jp-tyo-1", p_jp, "api.example.com")
+        assert !pool.session_still_bound_to("", "jp-tyo-1", p_jp, "api.example.com")
+        assert !pool.session_still_bound_to("s1", "", p_jp, "api.example.com")
+        assert !pool.session_still_bound_to("s1", "jp-osa-1", p_jp, "api.example.com")
+
+        // Policy mismatch (different country) returns false.
+        let p_us: egress.policy.Policy = egress.policy.Policy.parse("cc=us;sess=s1")?
+        assert !pool.session_still_bound_to("s1", "jp-tyo-1", p_us, "api.example.com")
+
+        // Target cooldown returns false for that target, still true for other targets.
+        let _ = pool.report(ReportInput {
+            slot: "jp-tyo-1",
+            target: "blocked.example",
+            status: "blocked",
+            cooldown_ns: .Some(30_000_000_000),
+        })?
+        assert !pool.session_still_bound_to("s1", "jp-tyo-1", p_jp, "blocked.example")
+        assert pool.session_still_bound_to("s1", "jp-tyo-1", p_jp, "other.example")
+
+        // Per-city EWMA via note_dial_success_for and record_entry_latency_for.
+        pool.note_dial_success_for("jp-tyo-1", "entry-a", "jp", "jp-tyo", 20_000_000)
+        pool.note_dial_success_for("jp-tyo-1", "entry-b", "jp", "jp-tyo", 180_000_000)
+        pool.record_entry_latency_for("entry-a", "jp", "jp-osa", 200_000_000)
+        pool.record_entry_latency_for("entry-b", "jp", "jp-osa", 25_000_000)
+
+        let tyo_ord: Vec<str> = pool.ordered_entry_ids_for("jp", "jp-tyo", Set.new(), false)
+        assert tyo_ord.len() == 2 && tyo_ord[0] == "entry-a"
+        let osa_ord: Vec<str> = pool.ordered_entry_ids_for("jp", "jp-osa", Set.new(), false)
+        assert osa_ord.len() == 2 && osa_ord[0] == "entry-b"
+
+        // proved_entry_alive=true blames exit slot (not entry); proved_entry_alive=false blames entry.
+        pool.note_dial_failure("jp-tyo-1", "entry-a", true)
+        assert pool.entries()[0].failures == 0
+        assert pool.slots(SlotFilter { city: "jp-tyo" })[0].failures == 1
+
+        pool.note_dial_failure("jp-tyo-1", "entry-a", false)
+        assert pool.entries()[0].failures == 1
+        assert pool.slots(SlotFilter { city: "jp-tyo" })[0].failures == 1
+
+        // Session TTL expiry makes session_still_bound_to return false.
+        std.sys.Clock.Test.advance(std.time.seconds(70))
+        assert !pool.session_still_bound_to("s1", "jp-tyo-1", p_jp, "other.example")
+    }
+}
+
+test "slot trip evicts sticky sessions and preferred ring, and pick prefers healthy over degraded" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let specs: Vec<SlotSpec> = [
+            mk_direct_slot("jp-1", "jp", "jp-tyo", "mullvad", false),
+            mk_direct_slot("jp-2", "jp", "jp-tyo", "mullvad", false),
+        ]
+        let opts: PoolOptions = PoolOptions.default()
+        opts.failure_threshold = 2
+        opts.failure_cooldown_ns = 30_000_000_000
+        let pool: Pool = Pool.new_with_specs(move specs, [], move opts)
+        defer Pool.release(move pool)
+
+        // Pin sticky session and preferred ring entry to jp-1.
+        let p_pin: egress.policy.Policy = egress.policy.Policy.parse("slot=jp-1;sess=sticky-a;ttl=10m")?
+        let r_pin: PickResult = pool.acquire_direct(p_pin, "api.example.com")?
+        assert r_pin.meta.slot_id == "jp-1"
+        pool.release_lease(r_pin.lease)
+        let _ = pool.prefer(PreferInput { slot: "jp-1", target: "api.example.com" })?
+        assert pool.session("sticky-a") is .Some(_)
+
+        // Trip jp-1 (2 failures >= threshold 2): immediately evicts sticky session & preferred ring.
+        pool.note_slot_failure("jp-1", "dial failed 1")
+        assert pool.session("sticky-a") is .Some(_)
+        pool.note_slot_failure("jp-1", "dial failed 2")
+        assert pool.session("sticky-a") is .None
+
+        // Advance past disabled_until (30s): jp-1 is selectable again, but degraded (failures == 2).
+        std.sys.Clock.Test.advance(std.time.seconds(45))
+
+        // Healthy jp-2 MUST win over degraded jp-1 across repeated picks (both plain & sticky).
+        let p_jp: egress.policy.Policy = egress.policy.Policy.parse("cc=jp")?
+        for _ in 0..8 {
+            let r: PickResult = pool.acquire_direct(p_jp, "api.example.com")?
+            assert r.meta.slot_id == "jp-2"
+            pool.release_lease(r.lease)
+        }
+        let p_sess: egress.policy.Policy = egress.policy.Policy.parse("cc=jp;sess=sticky-a;ttl=10m")?
+        let r_rebind: PickResult = pool.acquire_direct(p_sess, "api.example.com")?
+        assert r_rebind.meta.slot_id == "jp-2"
+        pool.release_lease(r_rebind.lease)
+
+        // If healthy jp-2 is cooled down, degraded jp-1 is still selectable as fallback,
+        // and note_dial_success_for restores jp-1 to healthy (failures == 0).
+        let _ = pool.report(ReportInput {
+            slot: "jp-2",
+            target: "fallback.example",
+            status: "blocked",
+            cooldown_ns: .Some(60_000_000_000),
+        })?
+        let r_fb: PickResult = pool.acquire_direct(p_jp, "fallback.example")?
+        assert r_fb.meta.slot_id == "jp-1"
+        pool.note_dial_success_for("jp-1", "", "jp", "jp-tyo", 10_000_000)
+        pool.release_lease(r_fb.lease)
+        assert pool.slots(SlotFilter { provider: "mullvad" })[0].failures == 0
+    }
+}
+
+test "dynamic Tor session keys queue eviction on rotate, report, expiry, and trip while static circuits stay intact" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let tor_rot_cfg: egress.config.TorConfig = egress.config.TorConfig {
+            state_dir: "",
+            cache_dir: "",
+            sessions: 0,
+            bootstrap_timeout_ns: 90_000_000_000,
+            country: "",
+        }
+        let tor_stat_cfg: egress.config.TorConfig = egress.config.TorConfig {
+            state_dir: "",
+            cache_dir: "",
+            sessions: 1,
+            bootstrap_timeout_ns: 90_000_000_000,
+            country: "de",
+        }
+        let specs: Vec<SlotSpec> = specs_from_tor_config("tor", tor_rot_cfg)
+        let stat_specs: Vec<SlotSpec> = specs_from_tor_config("tor-static", tor_stat_cfg)
+        for s in move stat_specs {
+            specs.push(move s)
+        }
+        let opts: PoolOptions = PoolOptions.default()
+        opts.failure_threshold = 2
+        let pool: Pool = Pool.new_with_specs(move specs, [], move opts)
+        defer Pool.release(move pool)
+
+        // 1. Dynamic Tor sticky session computes "sess:<name>" and queues eviction on rotate().
+        let p_j1: egress.policy.Policy = egress.policy.Policy.parse("slot=tor;cc=de;sess=job1;ttl=60s")?
+        let r1: PickResult = pool.acquire_direct(p_j1, "example.com")?
+        assert r1.reservation.tor_session_key == .Some("sess:job1")
+        assert r1.endpoint is .Tor { session_key: .Some("sess:job1"), country: "de" }
+        pool.release_lease(r1.lease)
+        assert pool.rotate("job1")
+
+        // 2. report(rotate_session: true) queues eviction.
+        let p_j2: egress.policy.Policy = egress.policy.Policy.parse("slot=tor;sess=job2;ttl=60s")?
+        let r2: PickResult = pool.acquire_direct(p_j2, "example.com")?
+        pool.release_lease(r2.lease)
+        let rep: ReportResult = pool.report(ReportInput {
+            session: "job2",
+            target: "site.example",
+            status: "blocked",
+            rotate_session: true,
+        })?
+        assert rep.session_rotated
+
+        // 3. Session TTL expiry via maintain() queues eviction.
+        let p_j3: egress.policy.Policy = egress.policy.Policy.parse("slot=tor;sess=job3;ttl=10s")?
+        let r3: PickResult = pool.acquire_direct(p_j3, "example.com")?
+        pool.release_lease(r3.lease)
+        std.sys.Clock.Test.advance(std.time.seconds(15))
+        pool.maintain()
+
+        // 4. Slot trip queues eviction for bound dynamic session.
+        let p_j4: egress.policy.Policy = egress.policy.Policy.parse("slot=tor;sess=job4;ttl=60s")?
+        let r4: PickResult = pool.acquire_direct(p_j4, "example.com")?
+        pool.release_lease(r4.lease)
+        pool.note_slot_failure("tor", "err 1")
+        pool.note_slot_failure("tor", "err 2")
+
+        // 5. Static Tor circuit slot uses its fixed tor_session and MUST NOT queue dynamic eviction on rotate().
+        let p_st: egress.policy.Policy = egress.policy.Policy.parse("slot=tor-static-circuit-001;sess=job-static;ttl=60s")?
+        let r_st: PickResult = pool.acquire_direct(p_st, "example.com")?
+        assert r_st.reservation.tor_session_key == .Some("tor-static-circuit-001")
+        pool.release_lease(r_st.lease)
+        assert pool.rotate("job-static")
+
+        let queued: Vec<(str, str)> = pool.inner.with_mutex { mut st =>
+            let out: Vec<(str, str)> = Vec.with_capacity<(str, str)>(st.pending_tor_rotations.len())
+            for (pid, tk) in st.pending_tor_rotations {
+                out.push((pid.clone(), tk.clone()))
+            }
+            out
+        }
+        assert queued.len() == 4
+        assert queued[0].0 == "tor" && queued[0].1 == "sess:job1"
+        assert queued[1].0 == "tor" && queued[1].1 == "sess:job2"
+        assert queued[2].0 == "tor" && queued[2].1 == "sess:job3"
+        assert queued[3].0 == "tor" && queued[3].1 == "sess:job4"
+    }
+}
+
+test "rollback cleanup on cancelled dial and probe/stale-ip/entry helper queries" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let wg_closed: SlotSpec = SlotSpec {
+            id: "wg-closed",
+            country: "de",
+            city: "de-fra",
+            provider: "nord",
+            rotating: false,
+            kind: .WireGuard,
+            capabilities: egress.config.ProviderCapabilities {
+                country_filter: true,
+                city_filter: true,
+                sticky_session: true,
+                strict_unique_ip: true,
+                rotating_exit: false,
+                zero_credential: false,
+            },
+            wg: .Some(WgPeerSpec {
+                id: "wg-closed",
+                country: "de",
+                city: "de-fra",
+                endpoint: "198.51.100.1:51820",
+                public_key: "pub1",
+                address: "10.0.0.2/32",
+            }),
+            socks_addr: "",
+            socks_auth: .None,
+            tor_session: .None,
+        }
+        let specs: Vec<SlotSpec> = [
+            mk_direct_slot("de-1", "de", "de-fra", "p", false),
+            mk_direct_slot("de-2", "de", "de-ber", "p", false),
+            mk_direct_slot("us-1", "us", "us-nyc", "p", false),
+            mk_direct_slot("rot-1", "us", "us-nyc", "p", true),
+            move wg_closed,
+        ]
+        let tor_specs: Vec<SlotSpec> = specs_from_tor_config("tor", egress.config.TorConfig.default())
+        for ts in move tor_specs {
+            specs.push(move ts)
+        }
+        let entries: Vec<EntrySpec> = [
+            EntrySpec { id: "z-entry", country: "us", endpoint: "198.51.100.20:51820" },
+            EntrySpec { id: "a-entry", country: "de", endpoint: "198.51.100.10:51820" },
+        ]
+        let pool: Pool = Pool.new_with_specs(move specs, move entries, PoolOptions.default())
+        defer Pool.release(move pool)
+
+        // entry_ids returns sorted entry list for startup warmup.
+        let eids: Vec<str> = pool.entry_ids()
+        assert eids.len() == 2 && eids[0] == "a-entry" && eids[1] == "z-entry"
+
+        // slot_ids_for_probe respects country, city, and limit.
+        let de_all: Vec<str> = pool.slot_ids_for_probe("DE", "", 0)
+        assert de_all.len() == 3
+        let de_lim: Vec<str> = pool.slot_ids_for_probe("de", "", 2)
+        assert de_lim.len() == 2
+        let fra_only: Vec<str> = pool.slot_ids_for_probe("de", "de-fra", 0)
+        assert fra_only.len() == 2
+
+        // stale_ip_slot_ids skips rotating, Tor, unopened WireGuard, and disabled slots;
+        // orders missing IP first, then oldest checked_at first.
+        let wall_now: i64 = std.sys.Clock.wall().ns
+        pool.set_known_ip_at("de-1", must_ip("198.51.100.1"), wall_now - 3_600_000_000_000i64) // 1h old (fresh for 3h)
+        pool.set_known_ip_at("de-2", must_ip("198.51.100.2"), wall_now - 14_400_000_000_000i64) // 4h old (stale)
+        // us-1 has no known IP (missing -> first!)
+
+        let due: Vec<str> = pool.stale_ip_slot_ids(10_800_000_000_000u64, 0) // 3h
+        assert due.len() == 2 && due[0] == "us-1" && due[1] == "de-2"
+
+        let due_lim: Vec<str> = pool.stale_ip_slot_ids(10_800_000_000_000u64, 1)
+        assert due_lim.len() == 1 && due_lim[0] == "us-1"
+
+        // Mid-dial rollback releases lease, pending session, and freshly created unique batch.
+        let p_cancel: egress.policy.Policy = egress.policy.Policy.parse("slot=de-1;sess=cancel-s;uniq=cancel-b;bttl=5m")?
+        let res: PickResult = pool.pick(p_cancel, "example.com")?
+        assert pool.stats().active_leases == 1
+        assert pool.stats().unique_batches == 1
+        pool.rollback_pick(res.reservation)
+        assert pool.stats().active_leases == 0
+        assert pool.stats().unique_batches == 0
+        assert pool.session("cancel-s") is .None
+    }
+}

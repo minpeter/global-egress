@@ -1,0 +1,281 @@
+/// Embedded Tor client + bundled IPv4 GeoIP FFI wrapper for `global-egress`.
+///
+/// Backed by `blood/csrc/ge_tor.c` + `blood/csrc/ge_tor_geoip.c` (OpenSSL 3.x + zlib).
+/// Zero `std.Unsafe` in Blood code; all C crossings live behind `priv` methods on `TorNative`.
+namespace egress.tor
+
+/// Raw C ABI binding to `ge_tor_*` symbols in `ge_tor.c` and `ge_tor_geoip.c`.
+pub shareable extern service TorNative {
+    priv fn geoip_lookup_str(
+        ip: [u8],
+        mut out_cc: [u8],
+    ) -> i32 = "ge_tor_geoip_lookup_str"
+
+    priv fn tor_open(
+        state_dir: [u8],
+        cache_dir: [u8],
+        bootstrap_timeout_ms: i64,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> Option<std.ffi.MutPtr<u8>> = "ge_tor_open"
+
+    priv fn tor_retain(handle: std.ffi.MutPtr<u8>) = "ge_tor_retain"
+    priv fn tor_release(handle: std.ffi.MutPtr<u8>) = "ge_tor_release"
+    priv fn tor_close(handle: std.ffi.MutPtr<u8>) = "ge_tor_close"
+
+    priv fn tor_dial(
+        handle: std.ffi.MutPtr<u8>,
+        host: [u8],
+        port: u16,
+        session_key: [u8],
+        exit_country: [u8],
+        timeout_ms: i64,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "ge_tor_dial"
+
+    priv fn tor_rotate_session(
+        handle: std.ffi.MutPtr<u8>,
+        session_key: [u8],
+    ) -> i32 = "ge_tor_rotate_session"
+
+    priv fn tor_inspect_consensus(
+        handle: std.ffi.MutPtr<u8>,
+        mut json_buf: [u8],
+        mut json_len: std.ffi.CSize,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "ge_tor_inspect_consensus"
+}
+
+/// Structured error category returned by `TorBackend` operations.
+@derive(Copy, Eq, Show)
+pub enum TorErrorKind {
+    Timeout,
+    ConnectionRefused,
+    ExitPolicy,
+    Bootstrap,
+    Other,
+}
+
+/// Error returned by embedded Tor bootstrap, dial, or consensus inspection.
+@derive(Eq, Show)
+pub struct TorError {
+    pub kind: TorErrorKind,
+    pub msg: str,
+}
+
+/// Per-country exit relay count in a Tor consensus summary.
+@derive(Eq, Show, std.Json)
+pub struct CountryExitCount {
+    pub country: str,
+    pub exits: u64,
+}
+
+/// Summary of the live verified Tor consensus held by `TorBackend`.
+@derive(Eq, Show, std.Json)
+pub struct TorConsensusSummary {
+    pub relays: u64,
+    pub exits: u64,
+    pub exit_countries: u64,
+    pub countries: Vec<CountryExitCount>,
+}
+
+/// Live embedded Tor client handle wrapping `ge_tor_client_t*`.
+pub struct TorBackend {
+    priv raw: std.ffi.MutPtr<u8>,
+    pub open: bool,
+}
+
+priv fn err_from_buf(buf: [u8], len: std.ffi.CSize, fallback: str) -> str {
+    let n: u64 = len.to_u64()
+    if n == 0u64 || n > buf.len() {
+        return fallback.clone()
+    }
+    std.text.from_utf8_slice(buf[0u64..n]) ?? fallback.clone()
+}
+
+priv fn dial_err_kind(rc: i32) -> TorErrorKind {
+    if rc == -2i32 {
+        TorErrorKind.Timeout
+    } else if rc == -3i32 {
+        TorErrorKind.ConnectionRefused
+    } else if rc == -4i32 {
+        TorErrorKind.ExitPolicy
+    } else {
+        TorErrorKind.Other
+    }
+}
+
+/// Looks up the two-letter lowercase ISO country code for an IPv4 literal
+/// using the bundled `tor-geoip-db` database.
+pub fn geoip_lookup(ip: str) -> Option<str> needs { TorNative } {
+    if ip.is_empty() {
+        return .None
+    }
+    let out: [u8; 4] = [0u8; 4]
+    let n: i32 = TorNative.geoip_lookup_str(ip, mut out)
+    if n != 2i32 {
+        return .None
+    }
+    let cc: str = std.text.from_utf8_slice(out[0u64..2u64]) ?? return .None
+    .Some(move cc)
+}
+
+/// Bootstraps and opens an embedded Tor client using private (`0700`) state
+/// and cache directories.
+pub fn TorBackend.open(
+    state_dir: str,
+    cache_dir: str,
+    bootstrap_timeout_ms: i64,
+) -> TorBackend needs { TorNative } fails { TorError } {
+    let err_buf: [u8; 512] = [0u8; 512]
+    let err_len: std.ffi.CSize = std.ffi.CSize.from_u64(0u64)
+    let handle_opt = TorNative.tor_open(
+        state_dir,
+        cache_dir,
+        bootstrap_timeout_ms,
+        mut err_buf,
+        mut err_len,
+    )
+    match handle_opt {
+        .Some(ptr) => TorBackend { raw: ptr, open: true },
+        .None => {
+            let msg: str = err_from_buf(err_buf, err_len, "tor bootstrap failed")
+            fail TorError { kind: TorErrorKind.Bootstrap, msg }
+        },
+    }
+}
+
+/// Creates a closed sentinel `TorBackend`.
+pub fn TorBackend.empty() -> TorBackend {
+    TorBackend { raw: std.ffi.MutPtr.null<u8>(), open: false }
+}
+
+/// Increments the underlying Tor client refcount and returns a shared handle clone.
+pub fn TorBackend.retain(b: TorBackend) -> TorBackend needs { TorNative } {
+    if !b.open || b.raw.is_null() {
+        return TorBackend.empty()
+    }
+    TorNative.tor_retain(b.raw)
+    TorBackend { raw: b.raw, open: true }
+}
+
+/// Decrements the underlying Tor client refcount without forcefully marking other holders closed.
+pub fn TorBackend.release(mut b: TorBackend) needs { TorNative } {
+    if b.open && !b.raw.is_null() {
+        TorNative.tor_release(b.raw)
+    }
+    b.raw = std.ffi.MutPtr.null<u8>()
+    b.open = false
+}
+
+/// Returns the raw C handle pointer for async dial helpers (null when closed).
+pub fn TorBackend.raw_ptr(b: TorBackend) -> std.ffi.MutPtr<u8> {
+    b.raw
+}
+
+/// Closes all active circuits, joins reactor threads, and frees native state.
+/// Idempotent if called on an already-closed `TorBackend`.
+pub fn TorBackend.close(mut b: TorBackend) needs { TorNative } {
+    if !b.open {
+        return
+    }
+    b.open = false
+    TorNative.tor_close(b.raw)
+    b.raw = std.ffi.MutPtr.null<u8>()
+}
+
+/// Dials `(host, port)` through a 3-hop Tor circuit, returning a non-blocking
+/// `AF_UNIX` `SOCK_STREAM` file descriptor owned by the caller.
+///
+/// - `session_key` non-empty reuses a dedicated sticky circuit per `(session_key, exit_country)`.
+/// - `session_key` empty isolates the stream onto a fresh circuit.
+/// - `exit_country` non-empty filters exit relays via bundled GeoIP (e.g. `"de"`).
+pub fn TorBackend.dial(
+    b: TorBackend,
+    host: str,
+    port: u16,
+    session_key: str,
+    exit_country: str,
+    timeout_ms: i64,
+) -> i32 needs { TorNative } fails { TorError } {
+    if !b.open {
+        fail TorError { kind: TorErrorKind.Other, msg: "tor backend is closed" }
+    }
+    let err_buf: [u8; 512] = [0u8; 512]
+    let err_len: std.ffi.CSize = std.ffi.CSize.from_u64(0u64)
+    let fd: i32 = TorNative.tor_dial(
+        b.raw,
+        host,
+        port,
+        session_key,
+        exit_country,
+        timeout_ms,
+        mut err_buf,
+        mut err_len,
+    )
+    if fd < 0i32 {
+        let msg: str = err_from_buf(err_buf, err_len, "tor dial failed")
+        fail TorError { kind: dial_err_kind(fd), msg }
+    }
+    fd
+}
+
+/// Evicts all cached sticky circuits for `session_key` so subsequent dials
+/// build a fresh circuit and obtain a new exit IP.
+pub fn TorBackend.rotate_session(b: TorBackend, session_key: str) -> i32 needs { TorNative } {
+    if !b.open || session_key.is_empty() {
+        return 0i32
+    }
+    TorNative.tor_rotate_session(b.raw, session_key)
+}
+
+/// Inspects the verified live Tor consensus and returns relay/exit/country stats.
+pub fn TorBackend.inspect_consensus(
+    b: TorBackend,
+) -> TorConsensusSummary needs { TorNative } fails { TorError } {
+    if !b.open {
+        fail TorError { kind: TorErrorKind.Other, msg: "tor backend is closed" }
+    }
+    let cap: u64 = 65536u64
+    let json_buf: Vec<u8> = Vec.with_capacity<u8>(cap)
+    for _ in 0u64..cap {
+        json_buf.push(0u8)
+    }
+    let json_len: std.ffi.CSize = std.ffi.CSize.from_u64(0u64)
+    let err_buf: [u8; 512] = [0u8; 512]
+    let err_len: std.ffi.CSize = std.ffi.CSize.from_u64(0u64)
+    let rc: i32 = TorNative.tor_inspect_consensus(
+        b.raw,
+        mut json_buf.slice_mut(0u64, cap),
+        mut json_len,
+        mut err_buf,
+        mut err_len,
+    )
+    if rc != 0i32 {
+        let msg: str = err_from_buf(err_buf, err_len, "tor consensus inspect failed")
+        fail TorError { kind: TorErrorKind.Other, msg }
+    }
+    let n: u64 = json_len.to_u64()
+    if n == 0u64 || n > cap {
+        fail TorError { kind: TorErrorKind.Other, msg: "tor consensus inspect returned invalid length" }
+    }
+    let json_str: str = try {
+        std.text.from_utf8_slice(json_buf.view_of()[0u64..n])?
+    } catch {
+        std.Malformed { .. } => {
+            fail TorError { kind: TorErrorKind.Other, msg: "tor consensus JSON was not valid UTF-8" }
+        },
+    }
+    try {
+        std.json.decode<TorConsensusSummary>(json_str)?
+    } catch {
+        std.json.Bad { at, expected, .. } => {
+            fail TorError {
+                kind: TorErrorKind.Other,
+                msg: "tor consensus JSON decode failed at byte $at (expected $expected)",
+            }
+        },
+    }
+}

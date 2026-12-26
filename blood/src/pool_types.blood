@@ -1,0 +1,632 @@
+/// Provider-neutral slot specs, upstream endpoints, lease/reservation handles,
+/// and unified pool error types with SOCKS5/HTTP/metrics mappings.
+///
+/// Exact port of Rust `src/pool/spec.rs` (`egress.pool`).
+namespace egress.pool
+
+/// Underlying transport mechanism for a pool slot.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Kind {
+    WireGuard,
+    RelaySocks,
+    DirectSocks,
+    Tor,
+}
+
+/// Canonical string identifier for a transport kind (matches `/v1/slots`, `/v1/providers`).
+pub fn Kind.as_str(k: Kind) -> str {
+    match k {
+        .WireGuard => "wireguard",
+        .RelaySocks => "relay-socks",
+        .DirectSocks => "direct-socks",
+        .Tor => "tor",
+    }
+}
+
+/// Reports whether traffic leaves through an upstream proxy or anonymity network
+/// whose remote peer address is not the resolved final destination.
+/// Matches Rust `src/pool/spec.rs` (`Kind::RelaySocks | Kind::DirectSocks | Kind::Tor`).
+pub fn Kind.is_chained(k: Kind) -> bool {
+    k is .RelaySocks || k is .DirectSocks || k is .Tor
+}
+
+/// Optional RFC 1929 username/password credentials for an upstream SOCKS5 proxy.
+/// Intentionally omits `Show` so credentials are never printed in diagnostics.
+@derive(Eq)
+pub struct SocksAuth {
+    pub username: str = "",
+    pub password: str = "",
+}
+
+/// Complete WireGuard peer configuration carried on `Kind.WireGuard` slots and shared entries.
+/// Intentionally omits `Show` so private/preshared keys are never printed in diagnostics.
+@derive(Eq)
+pub struct WgPeerSpec {
+    pub id: str,
+    pub country: str = "",
+    pub city: str = "",
+    pub endpoint: str = "",
+    pub public_key: str = "",
+    pub private_key: str = "",
+    pub preshared_key: str = "",
+    pub address: str = "",
+    pub addresses: Vec<str> = [],
+    pub dns: Vec<str> = [],
+    pub mtu: u16 = 1280u16,
+    pub keepalive: u16 = 25u16,
+}
+
+/// Converts a `WgPeerSpec` into a `wgtunnel.TunnelConfig` ready to open a real WireGuard tunnel.
+pub fn WgPeerSpec.to_tunnel_config(w: WgPeerSpec) -> egress.wgtunnel.TunnelConfig {
+    let addrs: Vec<str> = if !w.addresses.is_empty() {
+        let out: Vec<str> = Vec.with_capacity<str>(w.addresses.len())
+        for a in w.addresses {
+            out.push(a.clone())
+        }
+        out
+    } else if !w.address.is_empty() {
+        [w.address.clone()]
+    } else {
+        []
+    }
+    let dns_out: Vec<str> = Vec.with_capacity<str>(w.dns.len())
+    for d in w.dns {
+        dns_out.push(d.clone())
+    }
+    egress.wgtunnel.TunnelConfig {
+        private_key: w.private_key.clone(),
+        peer_public_key: w.public_key.clone(),
+        preshared_key: w.preshared_key.clone(),
+        endpoint: w.endpoint.clone(),
+        addresses: move addrs,
+        dns: move dns_out,
+        mtu: if w.mtu == 0u16 { egress.wgtunnel.DEFAULT_MTU } else { w.mtu },
+        keepalive_secs: if w.keepalive == 0u16 { egress.wgtunnel.DEFAULT_KEEPALIVE_SECS } else { w.keepalive },
+        local_port: 0u16,
+    }
+}
+
+/// Provider-neutral exit spec for `relay-socks` mode (Mullvad).
+@derive(Eq, Show)
+pub struct ExitSpec {
+    pub id: str,
+    pub country: str = "",
+    pub city: str = "",
+    pub provider: str = "",
+    pub socks_addr: str,
+}
+
+/// Provider-neutral specification for one pool slot.
+@derive(Eq)
+pub struct SlotSpec {
+    pub id: str,
+    pub country: str = "",
+    pub city: str = "",
+    pub provider: str = "",
+    /// True when the upstream rotates exit IPs dynamically (no single stable public IP).
+    pub rotating: bool = false,
+    pub kind: Kind = .DirectSocks,
+    pub capabilities: egress.config.ProviderCapabilities = egress.config.ProviderCapabilities {
+        country_filter: true,
+        city_filter: true,
+        sticky_session: true,
+        strict_unique_ip: true,
+        rotating_exit: false,
+        zero_credential: false,
+    },
+    pub wg: Option<WgPeerSpec> = .None,
+    pub socks_addr: str = "",
+    pub socks_auth: Option<SocksAuth> = .None,
+    pub tor_session: Option<str> = .None,
+}
+
+/// Human-readable target address shown in `/v1/slots` and logs (never contains credentials).
+pub fn SlotSpec.target(s: SlotSpec) -> str {
+    match s.kind {
+        .WireGuard => match s.wg {
+            .Some(w) => w.endpoint.clone(),
+            .None => "",
+        },
+        .RelaySocks | .DirectSocks => s.socks_addr.clone(),
+        .Tor => match s.tor_session {
+            .Some(sess) => "arti://session/$sess",
+            .None => "arti://rotating",
+        },
+    }
+}
+
+/// Concrete upstream dial target handed to the dataplane after `Pool.pick`.
+@derive(Eq)
+pub enum UpstreamEndpoint {
+    DirectSocks { addr: str, auth: Option<SocksAuth> },
+    RelaySocks { socks_addr: str, entry_id: str },
+    WireGuard { endpoint: str },
+    Tor { session_key: Option<str>, country: str },
+}
+
+/// Builds the concrete `UpstreamEndpoint` for `s` given a chosen entry ID, optional
+/// dynamic country override, and optional dynamic Tor session key.
+pub fn SlotSpec.upstream_endpoint_with_tor(
+    s: SlotSpec,
+    entry_id: str,
+    dynamic_country: str,
+    dynamic_tor_session: Option<str>,
+) -> UpstreamEndpoint {
+    match s.kind {
+        .DirectSocks => {
+            let auth: Option<SocksAuth> = match s.socks_auth {
+                .Some(a) => .Some(SocksAuth {
+                    username: a.username.clone(),
+                    password: a.password.clone(),
+                }),
+                .None => .None,
+            }
+            .DirectSocks {
+                addr: s.socks_addr.clone(),
+                auth,
+            }
+        }
+        .RelaySocks => .RelaySocks {
+            socks_addr: s.socks_addr.clone(),
+            entry_id: entry_id.clone(),
+        },
+        .WireGuard => {
+            let ep: str = match s.wg {
+                .Some(w) => w.endpoint.clone(),
+                .None => "",
+            }
+            .WireGuard { endpoint: move ep }
+        }
+        .Tor => {
+            let sk: Option<str> = match dynamic_tor_session {
+                .Some(k) => .Some(k.clone()),
+                .None => match s.tor_session {
+                    .Some(k) => .Some(k.clone()),
+                    .None => .None,
+                },
+            }
+            let cc: str = if !dynamic_country.is_empty() {
+                dynamic_country.clone()
+            } else {
+                s.country.clone()
+            }
+            .Tor {
+                session_key: move sk,
+                country: move cc,
+            }
+        }
+    }
+}
+
+/// Builds the concrete `UpstreamEndpoint` for `s` given a chosen entry ID and optional
+/// dynamic country override (used by dynamic Tor slots).
+pub fn SlotSpec.upstream_endpoint(s: SlotSpec, entry_id: str, dynamic_country: str) -> UpstreamEndpoint {
+    s.upstream_endpoint_with_tor(entry_id, dynamic_country, .None)
+}
+
+/// Formats a 1-based counter as a zero-padded 3-digit string (`001`, `012`, `1000`).
+priv fn pad3(n: u64) -> str {
+    if n < 10 {
+        "00$n"
+    } else if n < 100 {
+        "0$n"
+    } else {
+        "$n"
+    }
+}
+
+/// Turns WireGuard peer specs into `Kind.WireGuard` pool slots.
+pub fn specs_from_wg(provider: str, move peers: Vec<WgPeerSpec>) -> Vec<SlotSpec> {
+    let prov: str = if provider.is_empty() { "mullvad" } else { provider.clone() }
+    let caps: egress.config.ProviderCapabilities = egress.config.ProviderCapabilities {
+        country_filter: true,
+        city_filter: true,
+        sticky_session: true,
+        strict_unique_ip: true,
+        rotating_exit: false,
+        zero_credential: false,
+    }
+    let out: Vec<SlotSpec> = Vec.with_capacity<SlotSpec>(peers.len())
+    for peer in move peers {
+        let id: str = peer.id.clone()
+        let country: str = peer.country.clone()
+        let city: str = peer.city.clone()
+        out.push(SlotSpec {
+            id: move id,
+            country: move country,
+            city: move city,
+            provider: prov.clone(),
+            rotating: false,
+            kind: .WireGuard,
+            capabilities: caps,
+            wg: .Some(move peer),
+            socks_addr: "",
+            socks_auth: .None,
+            tor_session: .None,
+        })
+    }
+    out
+}
+
+/// Turns relay SOCKS exits into `Kind.RelaySocks` pool slots.
+pub fn specs_from_exits(move exits: Vec<ExitSpec>) -> Vec<SlotSpec> {
+    let caps: egress.config.ProviderCapabilities = egress.config.ProviderCapabilities {
+        country_filter: true,
+        city_filter: true,
+        sticky_session: true,
+        strict_unique_ip: true,
+        rotating_exit: false,
+        zero_credential: false,
+    }
+    let out: Vec<SlotSpec> = Vec.with_capacity<SlotSpec>(exits.len())
+    for e in move exits {
+        let prov: str = if e.provider.is_empty() { "mullvad" } else { e.provider }
+        out.push(SlotSpec {
+            id: e.id,
+            country: e.country,
+            city: e.city,
+            provider: move prov,
+            rotating: false,
+            kind: .RelaySocks,
+            capabilities: caps,
+            wg: .None,
+            socks_addr: e.socks_addr,
+            socks_auth: .None,
+            tor_session: .None,
+        })
+    }
+    out
+}
+
+/// Builds one rotating (`sessions == 0`) or `sessions` static `Kind.DirectSocks` slots from
+/// a `Socks5ProviderConfig`, matching Rust `specs_from_direct_socks`.
+pub fn specs_from_direct_socks(provider_id: str, cfg: egress.config.Socks5ProviderConfig) -> Vec<SlotSpec> {
+    let count: u64 = if cfg.sessions > 0 { cfg.sessions } else { 1 }
+    let rotating: bool = cfg.sessions == 0
+    let caps: egress.config.ProviderCapabilities = egress.config.ProviderCapabilities {
+        country_filter: !cfg.country.is_empty(),
+        city_filter: !cfg.city.is_empty(),
+        sticky_session: true,
+        strict_unique_ip: !rotating,
+        rotating_exit: rotating,
+        zero_credential: false,
+    }
+    let addr: str = if !cfg.host_port.is_empty() {
+        cfg.host_port.clone()
+    } else if !cfg.host.is_empty() && cfg.port != 0 {
+        "${cfg.host}:${cfg.port}"
+    } else {
+        ""
+    }
+    let out: Vec<SlotSpec> = Vec.with_capacity<SlotSpec>(count)
+    for i in 0..count {
+        let idx: str = pad3(i + 1)
+        let id: str = if count > 1 {
+            "$provider_id-session-$idx"
+        } else {
+            provider_id.clone()
+        }
+        let username: str = if count > 1 {
+            "${cfg.username}-session-ge$idx"
+        } else {
+            cfg.username.clone()
+        }
+        out.push(SlotSpec {
+            id: move id,
+            country: cfg.country.clone(),
+            city: cfg.city.clone(),
+            provider: provider_id.clone(),
+            rotating,
+            kind: .DirectSocks,
+            capabilities: caps,
+            wg: .None,
+            socks_addr: addr.clone(),
+            socks_auth: .Some(SocksAuth {
+                username: move username,
+                password: cfg.password.clone(),
+            }),
+            tor_session: .None,
+        })
+    }
+    out
+}
+
+/// Builds one rotating (`sessions == 0`) or `sessions` isolated sticky `Kind.Tor` slots
+/// from a `TorConfig`, matching Rust `specs_from_tor`.
+pub fn specs_from_tor_config(provider_id: str, cfg: egress.config.TorConfig) -> Vec<SlotSpec> {
+    let count: u64 = if cfg.sessions > 0 { cfg.sessions } else { 1 }
+    let rotating: bool = cfg.sessions == 0
+    let caps: egress.config.ProviderCapabilities = egress.config.ProviderCapabilities {
+        country_filter: true,
+        city_filter: false,
+        sticky_session: true,
+        strict_unique_ip: !rotating,
+        rotating_exit: rotating,
+        zero_credential: true,
+    }
+    let out: Vec<SlotSpec> = Vec.with_capacity<SlotSpec>(count)
+    for i in 0..count {
+        let idx: str = pad3(i + 1)
+        let id: str = if cfg.sessions > 0 {
+            "$provider_id-circuit-$idx"
+        } else {
+            provider_id.clone()
+        }
+        let tor_session: Option<str> = if cfg.sessions > 0 {
+            .Some(id.clone())
+        } else {
+            .None
+        }
+        out.push(SlotSpec {
+            id: move id,
+            country: cfg.country.clone(),
+            city: "",
+            provider: provider_id.clone(),
+            rotating,
+            kind: .Tor,
+            capabilities: caps,
+            wg: .None,
+            socks_addr: "",
+            socks_auth: .None,
+            tor_session: move tor_session,
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pool Error & Protocol Status Mapping
+// ---------------------------------------------------------------------------
+
+/// Unified error type for pool selection, mutation, and inventory operations.
+@derive(Eq, Show)
+pub enum PoolError {
+    NoCandidate,
+    Exhausted,
+    Capacity,
+    TunnelBudget,
+    Busy,
+    BatchFull,
+    Policy { msg: str },
+    SessionFull,
+    IdentityMismatch,
+    NotFound,
+    InvalidInput { msg: str },
+    Closed,
+    Upstream { msg: str },
+}
+
+/// Human-readable error message matching Rust `PoolError` `Display` strings.
+pub fn PoolError.message(e: PoolError) -> str {
+    match e {
+        .NoCandidate => "pool: no slot matches policy",
+        .Exhausted => "pool: all matching slots are temporarily disabled",
+        .Capacity => "pool: max active tunnels are all busy",
+        .TunnelBudget => "pool: new tunnel open budget exhausted",
+        .Busy => "pool: concurrency limit reached",
+        .BatchFull => "pool: unique batch has no unused matching exits left",
+        .Policy { msg } => "pool: policy error: $msg",
+        .SessionFull => "pool: max sticky sessions limit reached",
+        .IdentityMismatch => "pool: reported IP does not match slot",
+        .NotFound => "pool: not found",
+        .InvalidInput { msg } => "pool: invalid input: $msg",
+        .Closed => "pool: closed",
+        .Upstream { msg } => "pool: upstream error: $msg",
+    }
+}
+
+/// Reports whether `e` represents temporary capacity pressure
+/// (`Busy | Capacity | TunnelBudget | SessionFull`), matching Rust `PoolError::is_busy_like`.
+pub fn PoolError.is_busy_like(e: PoolError) -> bool {
+    e is .Busy || e is .Capacity || e is .TunnelBudget || e is .SessionFull
+}
+
+/// RFC 1928 SOCKS5 reply code for a pool failure (`0x02` ruleset / policy, `0x01` general failure).
+pub fn PoolError.socks5_reply_code(e: PoolError) -> u8 {
+    match e {
+        .NoCandidate | .Policy { .. } => 0x02u8,
+        _ => 0x01u8,
+    }
+}
+
+/// HTTP status code matching Rust `UpstreamError::http_status` and Control API handlers.
+pub fn PoolError.http_status(e: PoolError) -> u16 {
+    match e {
+        .Policy { .. } | .InvalidInput { .. } => 400u16,
+        .NotFound => 404u16,
+        .NoCandidate | .BatchFull | .IdentityMismatch => 409u16,
+        .Busy | .Capacity | .TunnelBudget | .SessionFull => 503u16,
+        .Exhausted | .Closed | .Upstream { .. } => 502u16,
+    }
+}
+
+/// Generic safe HTTP error body (never leaks destination or internal details).
+pub fn PoolError.http_message(e: PoolError) -> str {
+    match e {
+        .Policy { .. } | .InvalidInput { .. } => "invalid egress policy",
+        .NotFound => "not found",
+        .NoCandidate => "no matching egress slot",
+        .BatchFull => "unique-IP batch exhausted all known matching exits",
+        .IdentityMismatch => "reported IP does not match slot",
+        .Exhausted => "all matching egress slots temporarily unavailable",
+        .Busy | .Capacity | .TunnelBudget | .SessionFull => "egress pool temporarily busy",
+        .Closed | .Upstream { .. } => "egress pool error",
+    }
+}
+
+/// Maps a `PoolError` to its bounded-label Prometheus `RequestResult`.
+pub fn PoolError.to_request_result(e: PoolError) -> RequestResult {
+    match e {
+        .NoCandidate | .Policy { .. } => .NoCandidate,
+        .Busy | .Capacity | .TunnelBudget => .Busy,
+        .Exhausted => .Exhausted,
+        .BatchFull => .BatchFull,
+        .SessionFull => .SessionFull,
+        _ => .UpstreamFailure,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lease & Reservation Handles (non-linear / epoll-friendly)
+// ---------------------------------------------------------------------------
+
+/// Compact 16-byte generation-checked slot lease token.
+/// Safe to store inside epoll connection tables and release in O(1) via `Pool.release_lease`.
+@derive(Copy, Eq, Show)
+pub struct LeaseHandle {
+    pub slot_idx: u64,
+    pub slot_gen: u64,
+}
+
+/// Returns an invalid/empty `LeaseHandle` sentinel.
+pub fn LeaseHandle.none() -> LeaseHandle {
+    LeaseHandle { slot_idx: 0, slot_gen: 0 }
+}
+
+/// Reports whether `h` references an active lease reservation (`slot_gen != 0`).
+pub fn LeaseHandle.is_valid(h: LeaseHandle) -> bool {
+    h.slot_gen != 0
+}
+
+/// Tracks a reserved unique-IP batch slot/IP so a failed dial can roll it back safely
+/// only if the batch generation still matches.
+@derive(Eq, Show)
+pub struct BatchReservation {
+    pub batch_name: str,
+    pub generation: u64,
+    pub slot_id: str,
+    pub public_ip: Option<std.sys.IpAddr>,
+    pub previous_ip_used_at: Option<(std.sys.IpAddr, u64)>,
+    pub created_batch: bool,
+}
+
+/// Full pre-dial reservation returned by `Pool.pick` / `Pool.pick_avoiding_entries`.
+/// Pass to `Pool.commit_pick` once the upstream dial succeeds (keeping the `LeaseHandle`
+/// until connection close), or to `Pool.rollback_pick` if dialing fails (which also releases
+/// the lease).
+@derive(Eq, Show)
+pub struct PickReservation {
+    pub lease: LeaseHandle,
+    pub slot_id: str,
+    pub session_name: str,
+    pub session_ttl_ns: u64,
+    pub session_expires_ns: u64,
+    pub batch: Option<BatchReservation>,
+    pub requested_country: str,
+    pub selected_country: str,
+    pub dynamic_tor_country: str,
+    pub tor_session_key: Option<str> = .None,
+}
+
+/// Public metadata describing the selected exit slot (used for `X-Egress-*` headers,
+/// metrics, and traffic attribution).
+@derive(Eq, Show)
+pub struct PickMeta {
+    pub slot_id: str,
+    pub slot_idx: u64,
+    pub provider: str,
+    pub kind: Kind,
+    pub country: str,
+    pub city: str,
+    pub public_ip: Option<std.sys.IpAddr>,
+    pub entry_id: str,
+    pub rotating: bool,
+    pub chained: bool,
+    pub requested_country: str,
+}
+
+/// Complete output of `Pool.pick` / `Pool.pick_avoiding_entries`.
+@derive(Eq)
+pub struct PickResult {
+    pub meta: PickMeta,
+    pub endpoint: UpstreamEndpoint,
+    pub reservation: PickReservation,
+    pub lease: LeaseHandle,
+    /// Ordered candidate entry IDs when `meta.kind == Kind.RelaySocks` (empty otherwise).
+    pub entry_candidates: Vec<str>,
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "kind string and chained classification" {
+    assert Kind.WireGuard.as_str() == "wireguard"
+    assert Kind.RelaySocks.as_str() == "relay-socks"
+    assert Kind.DirectSocks.as_str() == "direct-socks"
+    assert Kind.Tor.as_str() == "tor"
+    assert Kind.RelaySocks.is_chained()
+    assert Kind.DirectSocks.is_chained()
+    assert !Kind.WireGuard.is_chained()
+    assert Kind.Tor.is_chained()
+}
+
+test "specs_from_direct_socks and specs_from_tor_config match Rust naming" {
+    let sc: egress.config.Socks5ProviderConfig = egress.config.Socks5ProviderConfig {
+        url: "socks5://user:pass@127.0.0.1:9000",
+        scheme: "socks5",
+        host: "127.0.0.1",
+        port: 9000u16,
+        host_port: "127.0.0.1:9000",
+        username: "acct",
+        password: "pw",
+        country: "us",
+        city: "us-nyc",
+        sessions: 2,
+    }
+    let direct: Vec<SlotSpec> = specs_from_direct_socks("resi", sc)
+    assert direct.len() == 2
+    assert direct[0].id == "resi-session-001"
+    assert direct[1].id == "resi-session-002"
+    assert !direct[0].rotating
+    assert direct[0].capabilities.strict_unique_ip
+    assert direct[0].target() == "127.0.0.1:9000"
+    let .Some(a0) = direct[0].socks_auth else { assert false; return }
+    assert a0.username == "acct-session-ge001" && a0.password == "pw"
+
+    let tc: egress.config.TorConfig = egress.config.TorConfig {
+        state_dir: "",
+        cache_dir: "",
+        sessions: 0,
+        bootstrap_timeout_ns: 90_000_000_000,
+        country: "",
+    }
+    let tor_rot: Vec<SlotSpec> = specs_from_tor_config("tor", tc)
+    assert tor_rot.len() == 1
+    assert tor_rot[0].id == "tor" && tor_rot[0].rotating
+    assert tor_rot[0].target() == "arti://rotating"
+    assert tor_rot[0].capabilities.zero_credential && tor_rot[0].capabilities.country_filter
+
+    let tc2: egress.config.TorConfig = egress.config.TorConfig {
+        state_dir: "",
+        cache_dir: "",
+        sessions: 2,
+        bootstrap_timeout_ns: 90_000_000_000,
+        country: "de",
+    }
+    let tor_stat: Vec<SlotSpec> = specs_from_tor_config("tor", tc2)
+    assert tor_stat.len() == 2
+    assert tor_stat[0].id == "tor-circuit-001"
+    assert tor_stat[0].target() == "arti://session/tor-circuit-001"
+    assert !tor_stat[0].rotating && tor_stat[0].capabilities.strict_unique_ip
+}
+
+test "pool error protocol status and metrics mappings" {
+    assert PoolError.NoCandidate.socks5_reply_code() == 0x02u8
+    assert PoolError.Policy { msg: "bad" }.socks5_reply_code() == 0x02u8
+    assert PoolError.Busy.socks5_reply_code() == 0x01u8
+    assert PoolError.NoCandidate.http_status() == 409u16
+    assert PoolError.BatchFull.http_status() == 409u16
+    assert PoolError.IdentityMismatch.http_status() == 409u16
+    assert PoolError.Exhausted.http_status() == 502u16
+    assert PoolError.Busy.http_status() == 503u16
+    assert PoolError.SessionFull.http_status() == 503u16
+    assert PoolError.NotFound.http_status() == 404u16
+    assert PoolError.InvalidInput { msg: "x" }.http_status() == 400u16
+    assert PoolError.Busy.is_busy_like()
+    assert PoolError.Capacity.is_busy_like()
+    assert PoolError.TunnelBudget.is_busy_like()
+    assert PoolError.SessionFull.is_busy_like()
+    assert !PoolError.Exhausted.is_busy_like()
+    assert PoolError.BatchFull.to_request_result() == .BatchFull
+}

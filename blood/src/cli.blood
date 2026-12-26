@@ -1,0 +1,2346 @@
+/// CLI subcommands (`import`, `inspect`, `relays`, `nordvpn`, `tor`, `probe`,
+/// `serve`, `healthcheck`, `bench-micro`, `version`, `help`) accepting both
+/// single-dash (`-config`) and double-dash (`--config`) flags.
+///
+/// Exact 100% CLI & operational parity with Rust `src/cli/mod.rs` (`egress.cli`).
+namespace egress.cli
+
+/// Version string matching `blood/package.blood` and Rust `CARGO_PKG_VERSION`.
+pub const VERSION: str = "0.3.0"
+
+/// Maintenance & inventory persistence interval during `serve` (30s).
+priv const MAINTAIN_INTERVAL_NS: u64 = 30_000_000_000u64
+
+/// Default `healthcheck` HTTP/HTTPS timeout (2s).
+priv const DEFAULT_HEALTHCHECK_TIMEOUT_NS: u64 = 2_000_000_000u64
+
+/// Default `healthcheck` URL.
+priv const DEFAULT_HEALTHCHECK_URL: str = "http://127.0.0.1:8080/healthz"
+
+/// Default Tor bootstrap timeout for CLI commands (90s).
+priv const DEFAULT_TOR_TIMEOUT_NS: u64 = 90_000_000_000u64
+
+/// Default public-IP probe URL.
+priv const DEFAULT_PROBE_URL: str = "https://am.i.mullvad.net/ip"
+
+/// Default public-IP probe timeout (30s).
+priv const DEFAULT_PROBE_TIMEOUT_NS: u64 = 30_000_000_000u64
+
+/// Background worker wake tick when sleeping for shutdown responsiveness (500ms).
+priv const BG_SLEEP_STEP_MS: i64 = 500i64
+
+/// Error returned by CLI parsing or subcommand execution.
+@derive(std.Eq, std.Show)
+pub struct CliError {
+    pub msg: str,
+    pub is_help: bool = false,
+}
+
+priv fn cli_err(msg: str) -> CliError {
+    CliError { msg: msg.clone(), is_help: false }
+}
+
+priv fn help_err() -> CliError {
+    CliError { msg: "help requested", is_help: true }
+}
+
+priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+    let out: str = line.clone()
+    out.push("\n")
+    let _ = try std.sys.Stdio.write_out(out)
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(
+        """
+        global-egress $VERSION
+
+        Usage: global-egress <command> [flags]
+
+        Commands:
+          import       Extract a WireGuard .zip bundle into a private catalog directory
+          inspect      Summarize a WireGuard catalog directory or .zip
+          relays       Fetch and inspect Mullvad's WireGuard/SOCKS5 relay list
+          nordvpn      Fetch NordVPN WireGuard servers and optionally write an owned catalog
+          tor          Bootstrap embedded Tor, inspect live consensus, or probe exits
+          probe        Discover public IPs across catalog/relay/Tor slots and write inventory JSON
+          serve        Start SOCKS5, HTTP, and Control API listeners from a TOML config
+          healthcheck  Probe the control server /healthz endpoint over HTTP or HTTPS
+          bench-micro  Run Suite C (M1-M5) deterministic microbenchmarks as JSON
+          version      Print version information
+        """
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Log Level Resolution (hot path is 100% silent at level <= warn)
+// ---------------------------------------------------------------------------
+
+priv const LOG_ERROR: u8 = 1u8
+priv const LOG_WARN: u8 = 2u8
+priv const LOG_INFO: u8 = 3u8
+priv const LOG_DEBUG: u8 = 4u8
+
+priv fn parse_log_level(raw: str) -> Option<u8> {
+    let trimmed: view str = egress.util.trim_ascii_view(raw)
+    if trimmed.is_empty() { return .None }
+    let lower: str = egress.util.to_ascii_lower(trimmed.to_owned())
+    let eff: str = if lower.contains("=") {
+        let parts: Vec<str> = lower.split(",")
+        let found: str = ""
+        for p in parts {
+            let pt: view str = egress.util.trim_ascii_view(p)
+            if pt.starts_with("global_egress=") {
+                found = pt[14u64..pt.len()].clone()
+                break
+            }
+            if !pt.contains("=") {
+                found = pt.to_owned()
+            }
+        }
+        found
+    } else {
+        lower
+    }
+    if eff == "error" || eff == "off" {
+        .Some(LOG_ERROR)
+    } else if eff == "warn" || eff == "warning" {
+        .Some(LOG_WARN)
+    } else if eff == "info" {
+        .Some(LOG_INFO)
+    } else if eff == "debug" || eff == "trace" {
+        .Some(LOG_DEBUG)
+    } else {
+        .None
+    }
+}
+
+priv fn effective_log_level(cfg_level: str) -> u8 needs { std.sys.Env } {
+    if std.sys.Env.var("GLOBAL_EGRESS_LOG") is .Some(v) {
+        if parse_log_level(v) is .Some(lv) { return lv }
+    }
+    if std.sys.Env.var("RUST_LOG") is .Some(v) {
+        if parse_log_level(v) is .Some(lv) { return lv }
+    }
+    parse_log_level(cfg_level) ?? LOG_INFO
+}
+
+priv fn log_info(level: u8, msg: str) needs { std.sys.Stdio } {
+    if level >= LOG_INFO {
+        std.sys.Stdio.eprintln("INFO $msg")
+    }
+}
+
+priv fn log_warn(level: u8, msg: str) needs { std.sys.Stdio } {
+    if level >= LOG_WARN {
+        std.sys.Stdio.eprintln("WARN $msg")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Single-Dash & Double-Dash Flag Parser (exact Rust Flags parity)
+// ---------------------------------------------------------------------------
+
+priv struct Flags {
+    values: Map<str, str>,
+    bools: Set<str>,
+    positionals: Vec<str>,
+}
+
+priv fn strip_leading_dashes(s: str) -> view str {
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    while i < bs.len() && bs[i] == '-' {
+        i += 1u64
+    }
+    s[i..bs.len()]
+}
+
+priv fn is_truthy_bool(s: str) -> bool {
+    egress.util.eq_ignore_ascii_case(s, "1")
+        || egress.util.eq_ignore_ascii_case(s, "true")
+        || egress.util.eq_ignore_ascii_case(s, "yes")
+}
+
+priv fn parse_flags(
+    args: [str],
+    bool_flags: [str],
+    allow_positionals: bool,
+) -> Flags fails { CliError } {
+    let bool_set: Set<str> = Set.new()
+    for bf in bool_flags {
+        let _ = bool_set.insert(bf.clone())
+    }
+    let values: Map<str, str> = Map.new()
+    let bools: Set<str> = Set.new()
+    let positionals: Vec<str> = []
+
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        let arg: str = args[i]
+        if arg == "-h" || arg == "--help" {
+            fail help_err()
+        }
+        if !arg.starts_with("-") || arg == "-" {
+            if allow_positionals {
+                positionals.push(arg.clone())
+                i += 1u64
+                continue
+            }
+            fail cli_err("unexpected positional argument \"$arg\"")
+        }
+        let stripped: view str = strip_leading_dashes(arg)
+        if stripped.is_empty() {
+            fail cli_err("unexpected flag \"$arg\"")
+        }
+        let s_bs: [u8] = stripped
+        let eq: u64 = std.bytes.find_byte(s_bs, 0u64, s_bs.len(), '=')
+        if eq < s_bs.len() {
+            let k: str = stripped[0..eq].clone()
+            let v: str = stripped[eq + 1u64..s_bs.len()].clone()
+            if bool_set.contains_str(k) {
+                if is_truthy_bool(v) {
+                    let _ = bools.insert(move k)
+                } else {
+                    let _ = bools.remove(k)
+                }
+            } else {
+                values.insert(move k, move v)
+            }
+            i += 1u64
+            continue
+        }
+        let key: str = stripped.to_owned()
+        if bool_set.contains_str(key) {
+            let _ = bools.insert(move key)
+            i += 1u64
+            continue
+        }
+        if i + 1u64 >= n {
+            fail cli_err("flag -$key requires a value")
+        }
+        values.insert(move key, args[i + 1u64].clone())
+        i += 2u64
+    }
+
+    Flags {
+        values: move values,
+        bools: move bools,
+        positionals: move positionals,
+    }
+}
+
+priv fn Flags.get(f: Flags, name: str) -> Option<str> {
+    match f.values.get_view_str(name) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn Flags.get_or(f: Flags, name: str, fallback: str) -> str {
+    f.get(name) ?? fallback.clone()
+}
+
+priv fn Flags.flag(f: Flags, name: str) -> bool {
+    f.bools.contains_str(name)
+}
+
+priv fn parse_u64_flag(f: Flags, name: str, fallback: u64) -> u64 fails { CliError } {
+    match f.get(name) {
+        .Some(s) => try {
+            std.num.parse_u64(s)?
+        } catch {
+            _ => fail cli_err("invalid -$name \"$s\""),
+        },
+        .None => fallback,
+    }
+}
+
+priv fn parse_duration_flag_ns(f: Flags, name: str, fallback_ns: u64) -> u64 fails { CliError } {
+    match f.get(name) {
+        .Some(s) => try {
+            egress.policy.parse_go_duration(s)?
+        } catch {
+            egress.policy.PolicyError { msg } => fail cli_err("invalid -$name: $msg"),
+        },
+        .None => fallback_ns,
+    }
+}
+
+priv fn ns_to_ms_i64(ns: u64) -> i64 {
+    let ms: u64 = ns / 1_000_000u64
+    if ms == 0u64 && ns > 0u64 {
+        1i64
+    } else if ms > 9_223_372_036_854_775_807u64 {
+        9_223_372_036_854_775_807i64
+    } else {
+        ms.to_i64()
+    }
+}
+
+priv fn make_temp_tor_root(prefix: str) -> str needs { std.sys.Clock, egress.native.CoreNative } fails { CliError } {
+    let pid: i32 = egress.native.getpid()
+    let now: u64 = std.sys.Clock.now()
+    let root: str = "/tmp/global-egress-$prefix-$pid-$now"
+    if !egress.native.mkdir_private_all(root, 0o700u32) {
+        fail cli_err("failed to create private temporary directory \"$root\"")
+    }
+    root
+}
+
+// ---------------------------------------------------------------------------
+// Catalog / Relay -> Pool Spec Conversion Helpers
+// ---------------------------------------------------------------------------
+
+priv fn catalog_slot_to_wg_peer(s: egress.catalog.Slot) -> egress.pool.WgPeerSpec {
+    let first_addr: str = if !s.addresses.is_empty() { s.addresses[0].clone() } else { "" }
+    let addrs: Vec<str> = Vec.with_capacity<str>(s.addresses.len())
+    for a in s.addresses {
+        addrs.push(a.clone())
+    }
+    let dns: Vec<str> = Vec.with_capacity<str>(s.dns.len())
+    for d in s.dns {
+        dns.push(d.clone())
+    }
+    egress.pool.WgPeerSpec {
+        id: s.id.clone(),
+        country: s.country.clone(),
+        city: s.city.clone(),
+        endpoint: s.endpoint.clone(),
+        public_key: s.public_key.clone(),
+        private_key: s.private_key.clone(),
+        preshared_key: s.preshared_key.clone(),
+        address: move first_addr,
+        addresses: move addrs,
+        dns: move dns,
+        mtu: s.mtu,
+        keepalive: s.keepalive,
+    }
+}
+
+priv fn specs_from_catalog(cat: egress.catalog.Catalog, provider_id: str) -> Vec<egress.pool.SlotSpec> {
+    let peers: Vec<egress.pool.WgPeerSpec> = Vec.with_capacity<egress.pool.WgPeerSpec>(cat.slots.len())
+    for s in cat.slots {
+        peers.push(catalog_slot_to_wg_peer(s))
+    }
+    egress.pool.specs_from_wg(provider_id, move peers)
+}
+
+priv fn entry_specs_from_catalog_slots(
+    slots: [egress.catalog.Slot],
+    provider_id: str,
+) -> Vec<egress.pool.EntrySpec> {
+    let out: Vec<egress.pool.EntrySpec> = Vec.with_capacity<egress.pool.EntrySpec>(slots.len())
+    for s in slots {
+        let wg: egress.pool.WgPeerSpec = catalog_slot_to_wg_peer(s)
+        out.push(egress.pool.EntrySpec {
+            id: s.id.clone(),
+            country: s.country.clone(),
+            city: s.city.clone(),
+            endpoint: s.endpoint.clone(),
+            provider: provider_id.clone(),
+            wg: .Some(move wg),
+        })
+    }
+    out
+}
+
+priv fn exits_from_mullvad_relays(
+    relays: [egress.mullvad.Relay],
+    provider_id: str,
+) -> Vec<egress.pool.ExitSpec> {
+    let usable_relays: Vec<egress.mullvad.Relay> = egress.mullvad.usable(relays)
+    let exits: Vec<egress.pool.ExitSpec> = Vec.with_capacity<egress.pool.ExitSpec>(usable_relays.len())
+    for r in usable_relays {
+        exits.push(egress.pool.ExitSpec {
+            id: r.slot_id(),
+            country: r.country_code.clone(),
+            city: r.city(),
+            provider: provider_id.clone(),
+            socks_addr: r.socks_addr(),
+        })
+    }
+    exits
+}
+
+// ---------------------------------------------------------------------------
+// Reactor Budget Partitioning (prevents PoolTasks carrier oversubscription)
+// ---------------------------------------------------------------------------
+
+priv fn compute_reactor_budgets(
+    cpus: u64,
+    carrier_limit: u64,
+    has_socks: bool,
+    has_http: bool,
+    has_ctrl: bool,
+    override_n: u64,
+) -> (u64, u64, u64) {
+    let enabled: u64 = (if has_socks { 1u64 } else { 0u64 })
+        + (if has_http { 1u64 } else { 0u64 })
+        + (if has_ctrl { 1u64 } else { 0u64 })
+    if enabled == 0u64 {
+        return (0u64, 0u64, 0u64)
+    }
+
+    let safe_total: u64 = if carrier_limit > 8u64 {
+        carrier_limit / 2u64
+    } else {
+        enabled
+    }
+    let max_per: u64 = {
+        let q: u64 = safe_total / enabled
+        if q < 1u64 { 1u64 } else { q }
+    }
+
+    let eff_cpus: u64 = if cpus < 1u64 { 1u64 } else { cpus }
+    if override_n > 0u64 {
+        let cap: u64 = if override_n > 8u64 { 8u64 } else { override_n }
+        let n: u64 = if cap > max_per { max_per } else { cap }
+        return (
+            if has_socks { n } else { 0u64 },
+            if has_http { n } else { 0u64 },
+            if has_ctrl { n } else { 0u64 },
+        )
+    }
+
+    let proxy_want: u64 = if eff_cpus > 8u64 { 8u64 } else { eff_cpus }
+    let ctrl_want: u64 = if eff_cpus > 4u64 { 4u64 } else { eff_cpus }
+    let proxy_n: u64 = if proxy_want > max_per { max_per } else { proxy_want }
+    let ctrl_n: u64 = if ctrl_want > max_per { max_per } else { ctrl_want }
+    (
+        if has_socks { proxy_n } else { 0u64 },
+        if has_http { proxy_n } else { 0u64 },
+        if has_ctrl { ctrl_n } else { 0u64 },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// `import` — Extract WireGuard .zip bundle into private 0700/0600 directory
+// ---------------------------------------------------------------------------
+
+priv fn cmd_import(
+    args: [str],
+) needs { std.sys.Fs, std.sys.Stdio, egress.native.CoreNative } fails { CliError } {
+    let f: Flags = parse_flags(args, [], false)?
+    let .Some(zip_path) = f.get("zip") else {
+        fail cli_err("import requires -zip <path>")
+    }
+    let dir_opt: Option<str> = match f.get("dir") {
+        .Some(d) => .Some(move d),
+        .None => f.get("out"),
+    }
+    let .Some(dir_path) = dir_opt else {
+        fail cli_err("import requires -dir <path>")
+    }
+    let count: u64 = try {
+        egress.catalog.extract_zip(zip_path, dir_path)?
+    } catch {
+        egress.catalog.CatalogError { msg } => fail cli_err(msg),
+    }
+    let bundle: egress.catalog.Catalog = try {
+        egress.catalog.load(dir_path)?
+    } catch {
+        egress.catalog.CatalogError { msg } => fail cli_err(msg),
+    }
+    write_stdout_line(
+        "imported $count files (${bundle.slots.len()} slots, ${bundle.countries().len()} countries, ${bundle.cities().len()} cities) into $dir_path"
+    )
+}
+
+// ---------------------------------------------------------------------------
+// `inspect` — Summarize WireGuard catalog directory or .zip bundle
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct InspectResp {
+    catalog: str,
+    slots: u64,
+    countries: Vec<str>,
+    cities: Vec<str>,
+    device: str,
+}
+
+priv fn cmd_inspect(
+    args: [str],
+) needs { std.sys.Fs, std.sys.Stdio, egress.native.CoreNative } fails { CliError } {
+    let f: Flags = parse_flags(args, ["json"], false)?
+    let .Some(path) = f.get("catalog") else {
+        fail cli_err("inspect requires -catalog <dir|zip>")
+    }
+    let bundle: egress.catalog.Catalog = try {
+        egress.catalog.load(path)?
+    } catch {
+        egress.catalog.CatalogError { msg } => fail cli_err(msg),
+    }
+    let countries: Vec<str> = bundle.countries()
+    let cities: Vec<str> = bundle.cities()
+    let device: str = if !bundle.slots.is_empty() {
+        bundle.slots[0].device.clone()
+    } else {
+        ""
+    }
+    let slot_count: u64 = bundle.slots.len()
+
+    if f.flag("json") {
+        let resp: InspectResp = InspectResp {
+            catalog: move path,
+            slots: slot_count,
+            countries: move countries,
+            cities: move cities,
+            device: move device,
+        }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+        std.json.encode_pretty_into(resp, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut buf)
+        buf.push_byte('\n')
+        let _ = try std.sys.Stdio.write_out(buf.view_of())
+    } else {
+        write_stdout_line("catalog:   $path")
+        write_stdout_line("slots:     $slot_count")
+        write_stdout_line("countries: ${countries.len()} (${std.text.join(countries, ", ")})")
+        write_stdout_line("cities:    ${cities.len()}")
+        if !device.is_empty() {
+            write_stdout_line("device:    $device")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `relays` — Fetch and inspect Mullvad's WireGuard/SOCKS5 relay list
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct RelayRowJson {
+    slot_id: str,
+    hostname: str,
+    country: str,
+    city: str,
+    socks_addr: str,
+    owned: bool,
+    network_port_speed: u64,
+}
+
+@derive(std.Json)
+priv struct RelaysRespJson {
+    total: u64,
+    usable: u64,
+    filtered: u64,
+    source: str,
+    countries: Vec<str>,
+    relays: Vec<RelayRowJson>,
+}
+
+priv fn cmd_relays(
+    args: [str],
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, egress.native.CoreNative } fails { CliError } {
+    let f: Flags = parse_flags(args, ["refresh", "list", "json"], false)?
+    let url: str = f.get_or("url", egress.mullvad.DEFAULT_URL)
+    let cache: str = f.get_or("cache", "")
+    let country: str = egress.util.to_ascii_lower(f.get_or("country", ""))
+    let city: str = egress.util.to_ascii_lower(f.get_or("city", ""))
+    let max_age_secs: u64 = if f.flag("refresh") {
+        0u64
+    } else {
+        let ns: u64 = parse_duration_flag_ns(f, "max-age", 24u64 * 3600u64 * 1_000_000_000u64)?
+        ns / 1_000_000_000u64
+    }
+
+    let (all_relays, fetched): (Vec<egress.mullvad.Relay>, bool) = try {
+        egress.mullvad.load_or_fetch_with_source(url, cache, max_age_secs)?
+    } catch {
+        egress.mullvad.MullvadError { msg } => fail cli_err(msg),
+    }
+
+    let all_usable: Vec<egress.mullvad.Relay> = egress.mullvad.usable(all_relays.view_of())
+    let filtered: Vec<egress.mullvad.Relay> = []
+    for r in all_usable {
+        let cc_ok: bool = country.is_empty() || egress.util.eq_ignore_ascii_case(r.country_code, country)
+        let city_ok: bool = city.is_empty() || egress.util.eq_ignore_ascii_case(r.city(), city)
+        if cc_ok && city_ok {
+            filtered.push(r.clone())
+        }
+    }
+    let source: str = if fetched { "network" } else { "cache" }
+
+    if f.flag("json") {
+        let rows: Vec<RelayRowJson> = Vec.with_capacity<RelayRowJson>(filtered.len())
+        for r in filtered {
+            rows.push(RelayRowJson {
+                slot_id: r.slot_id(),
+                hostname: r.hostname.clone(),
+                country: r.country_code.clone(),
+                city: r.city(),
+                socks_addr: r.socks_addr(),
+                owned: r.owned,
+                network_port_speed: r.network_port_speed,
+            })
+        }
+        let resp: RelaysRespJson = RelaysRespJson {
+            total: all_relays.len(),
+            usable: all_usable.len(),
+            filtered: filtered.len(),
+            source: move source,
+            countries: egress.mullvad.countries(filtered.view_of()),
+            relays: move rows,
+        }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+        std.json.encode_pretty_into(resp, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut buf)
+        buf.push_byte('\n')
+        let _ = try std.sys.Stdio.write_out(buf.view_of())
+        return
+    }
+
+    write_stdout_line(
+        "mullvad relays: ${all_relays.len()} total, ${all_usable.len()} usable (filtered=${filtered.len()}, source=$source)"
+    )
+    if f.flag("list") {
+        for r in filtered {
+            write_stdout_line("${r.slot_id()}\t${r.country_code}\t${r.city()}\t${r.socks_addr()}")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `nordvpn` — Fetch NordVPN WireGuard servers & optionally write owned catalog
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct NordServerRowJson {
+    slot_id: str,
+    hostname: str,
+    country: str,
+    city: str,
+    load: i32,
+    endpoint: str,
+}
+
+@derive(std.Json)
+priv struct NordRespJson {
+    total: u64,
+    usable: u64,
+    filtered: u64,
+    countries: Vec<str>,
+    servers: Vec<NordServerRowJson>,
+}
+
+priv fn cmd_nordvpn(
+    args: [str],
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, egress.native.CoreNative } fails { CliError } {
+    let f: Flags = parse_flags(args, ["refresh", "json"], false)?
+    let url: str = f.get_or("url", egress.nordvpn.DEFAULT_URL)
+    let cache: str = f.get_or("cache", "")
+    let country: str = egress.util.to_ascii_lower(f.get_or("country", ""))
+    let city: str = egress.util.to_ascii_lower(f.get_or("city", ""))
+    let max_load: u64 = parse_u64_flag(f, "max-load", 0u64)?
+    let limit: u64 = parse_u64_flag(f, "limit", 0u64)?
+    let max_age_secs: u64 = if f.flag("refresh") {
+        0u64
+    } else {
+        24u64 * 3600u64
+    }
+
+    let (all_servers, _fetched): (Vec<egress.nordvpn.Server>, bool) = try {
+        egress.nordvpn.load_or_fetch(url, cache, max_age_secs, false)?
+    } catch {
+        egress.nordvpn.NordError { msg } => fail cli_err(msg),
+    }
+
+    let all_usable: Vec<egress.nordvpn.Server> = egress.nordvpn.usable(all_servers.view_of(), "", "", 0u64, 0u64)
+    let filtered: Vec<egress.nordvpn.Server> = egress.nordvpn.usable(
+        all_servers.view_of(),
+        country,
+        city,
+        max_load,
+        limit,
+    )
+
+    let out_dir_opt: Option<str> = match f.get("dir") {
+        .Some(d) => .Some(move d),
+        .None => f.get("out"),
+    }
+
+    if out_dir_opt is .Some(dir) {
+        let key: str = match f.get("private-key") {
+            .Some(raw) => egress.util.trim_ascii_view(raw).to_owned(),
+            .None => {
+                let key_file_opt: Option<str> = match f.get("key") {
+                    .Some(kf) => .Some(move kf),
+                    .None => f.get("private-key-file"),
+                }
+                let .Some(kf) = key_file_opt else {
+                    fail cli_err("nordvpn -dir requires -key <private-key-file> (or -private-key)")
+                }
+                try {
+                    egress.util.trim_ascii_view(std.sys.Fs.read_text(kf)?).to_owned()
+                } catch {
+                    std.sys.IoError { kind, .. } => fail cli_err("read nordvpn key file: $kind"),
+                    std.Malformed { .. } => fail cli_err("read nordvpn key file: invalid UTF-8"),
+                }
+            }
+        }
+        let address: str = f.get_or("address", egress.nordvpn.DEFAULT_ADDRESS)
+        let dns_list: Vec<str> = match f.get("dns") {
+            .Some(raw) => {
+                let out: Vec<str> = []
+                for part in raw.split(",") {
+                    let t: view str = egress.util.trim_ascii_view(part)
+                    if !t.is_empty() {
+                        out.push(t.to_owned())
+                    }
+                }
+                out
+            }
+            .None => [egress.nordvpn.DEFAULT_DNS, egress.nordvpn.DEFAULT_DNS_SECONDARY],
+        }
+        let mtu_u64: u64 = parse_u64_flag(f, "mtu", egress.nordvpn.DEFAULT_MTU.to_u64())?
+        let keepalive_u64: u64 = parse_u64_flag(f, "keepalive", egress.nordvpn.DEFAULT_KEEPALIVE.to_u64())?
+        if mtu_u64 > 65535u64 || keepalive_u64 > 65535u64 {
+            fail cli_err("nordvpn: -mtu and -keepalive must fit in u16")
+        }
+        let slots: Vec<egress.catalog.Slot> = try {
+            egress.nordvpn.slots(
+                filtered.view_of(),
+                key,
+                address,
+                dns_list.view_of(),
+                mtu_u64.to_u16(),
+                keepalive_u64.to_u16(),
+            )?
+        } catch {
+            egress.nordvpn.NordError { msg } => fail cli_err(msg),
+        }
+        let report: egress.nordvpn_catalog.SyncReport = try {
+            egress.nordvpn_catalog.write_catalog_atomic(dir, slots.view_of())?
+        } catch {
+            egress.nordvpn_catalog.NordCatalogError { msg } => fail cli_err(msg),
+        }
+        write_stdout_line("wrote ${report.written} NordVPN WireGuard slots into $dir")
+        return
+    }
+
+    if f.flag("json") {
+        let rows: Vec<NordServerRowJson> = Vec.with_capacity<NordServerRowJson>(filtered.len())
+        for s in filtered {
+            rows.push(NordServerRowJson {
+                slot_id: s.slot_id(),
+                hostname: s.hostname.clone(),
+                country: s.country_code.clone(),
+                city: s.city(),
+                load: s.load,
+                endpoint: s.endpoint(),
+            })
+        }
+        let resp: NordRespJson = NordRespJson {
+            total: all_servers.len(),
+            usable: all_usable.len(),
+            filtered: filtered.len(),
+            countries: egress.nordvpn.countries(filtered.view_of()),
+            servers: move rows,
+        }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+        std.json.encode_pretty_into(resp, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut buf)
+        buf.push_byte('\n')
+        let _ = try std.sys.Stdio.write_out(buf.view_of())
+        return
+    }
+
+    write_stdout_line(
+        "nordvpn servers: ${all_servers.len()} total, ${all_usable.len()} usable WireGuard (filtered=${filtered.len()})"
+    )
+}
+
+// ---------------------------------------------------------------------------
+// `tor` — Bootstrap embedded Tor, inspect live consensus, or probe exits
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct TorProbeRowJson {
+    attempt: u64,
+    country: str,
+    @std.Json(omit_empty: true)
+    public_ip: str = "",
+    @std.Json(omit_empty: true)
+    error: str = "",
+    latency_ms: u64,
+}
+
+@derive(std.Json)
+priv struct TorCmdRespJson {
+    bootstrap_ms: u64,
+    consensus: egress.tor.TorConsensusSummary,
+    probes: Vec<TorProbeRowJson>,
+}
+
+priv fn cmd_tor(
+    args: [str],
+) needs { std.sys.Clock, std.sys.Stdio, egress.native.CoreNative, egress.tor.TorNative } fails { CliError } {
+    let f: Flags = parse_flags(args, ["json"], false)?
+    let tmp_root: str = ""
+    let has_state: bool = f.get("state-dir") is .Some(_)
+    let has_cache: bool = f.get("cache-dir") is .Some(_)
+    if !has_state || !has_cache {
+        tmp_root = make_temp_tor_root("tor")?
+    }
+    defer {
+        if !tmp_root.is_empty() {
+            let _ = egress.native.remove_dir_all(tmp_root)
+        }
+    }
+
+    let state_dir: str = match f.get("state-dir") {
+        .Some(d) => move d,
+        .None => "$tmp_root/state",
+    }
+    let cache_dir: str = match f.get("cache-dir") {
+        .Some(d) => move d,
+        .None => "$tmp_root/cache",
+    }
+    let country: str = egress.util.to_ascii_lower(f.get_or("country", ""))
+    let probe_url_opt: Option<str> = f.get("probe-url")
+    let count_raw: u64 = parse_u64_flag(f, "count", 1u64)?
+    let count: u64 = if count_raw == 0u64 { 1u64 } else { count_raw }
+    let timeout_ns: u64 = parse_duration_flag_ns(f, "timeout", DEFAULT_TOR_TIMEOUT_NS)?
+    let timeout_ms: i64 = ns_to_ms_i64(timeout_ns)
+
+    let t0: u64 = std.sys.Clock.now()
+    let backend: egress.tor.TorBackend = try {
+        egress.tor.TorBackend.open(state_dir, cache_dir, timeout_ms)?
+    } catch {
+        egress.tor.TorError { msg, .. } => fail cli_err("tor bootstrap failed: $msg"),
+    }
+    defer backend.close()
+
+    let summary: egress.tor.TorConsensusSummary = try {
+        backend.inspect_consensus()?
+    } catch {
+        egress.tor.TorError { msg, .. } => fail cli_err("tor consensus inspect failed: $msg"),
+    }
+    let bootstrap_ms: u64 = std.sys.Clock.now().saturating_sub(t0) / 1_000_000u64
+
+    let probes: Vec<TorProbeRowJson> = []
+    if probe_url_opt is .Some(url) {
+        let target: egress.pool.IpCheckTarget = try {
+            egress.pool.parse_ip_check_url(url)?
+        } catch {
+            e => fail cli_err("invalid -probe-url: ${e.message()}"),
+        }
+        for idx in 0u64..count {
+            let pt0: u64 = std.sys.Clock.now()
+            let dial_res: Result<i32, egress.tor.TorError> = try {
+                backend.dial(target.host, target.port, "", country, 45_000i64)?
+            }
+            match dial_res {
+                .Ok(fd) => {
+                    defer egress.native.close_fd(fd)
+                    let ip_res: Result<std.sys.IpAddr, egress.pool.PoolError> = try {
+                        egress.pool.fetch_public_ip_over_fd(fd, target, 45_000i64)?
+                    }
+                    let lat_ms: u64 = std.sys.Clock.now().saturating_sub(pt0) / 1_000_000u64
+                    match ip_res {
+                        .Ok(ip) => probes.push(TorProbeRowJson {
+                            attempt: idx + 1u64,
+                            country: country.clone(),
+                            public_ip: ip.text(),
+                            error: "",
+                            latency_ms: lat_ms,
+                        }),
+                        .Err(e) => probes.push(TorProbeRowJson {
+                            attempt: idx + 1u64,
+                            country: country.clone(),
+                            public_ip: "",
+                            error: e.message(),
+                            latency_ms: lat_ms,
+                        }),
+                    }
+                }
+                .Err(egress.tor.TorError { msg, .. }) => {
+                    let lat_ms: u64 = std.sys.Clock.now().saturating_sub(pt0) / 1_000_000u64
+                    probes.push(TorProbeRowJson {
+                        attempt: idx + 1u64,
+                        country: country.clone(),
+                        public_ip: "",
+                        error: move msg,
+                        latency_ms: lat_ms,
+                    })
+                }
+            }
+        }
+    }
+
+    if f.flag("json") {
+        let resp: TorCmdRespJson = TorCmdRespJson {
+            bootstrap_ms,
+            consensus: move summary,
+            probes: move probes,
+        }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+        std.json.encode_pretty_into(resp, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut buf)
+        buf.push_byte('\n')
+        let _ = try std.sys.Stdio.write_out(buf.view_of())
+        return
+    }
+
+    write_stdout_line(
+        "embedded Tor bootstrapped in ${bootstrap_ms}ms: ${summary.relays} relays, ${summary.exits} exits across ${summary.exit_countries} countries"
+    )
+    let show_n: u64 = if summary.countries.len() > 15u64 { 15u64 } else { summary.countries.len() }
+    for i in 0u64..show_n {
+        let c: view egress.tor.CountryExitCount = summary.countries[i]
+        write_stdout_line("  ${c.country}\t${c.exits} exit relays")
+    }
+    for p in probes {
+        if p.error.is_empty() {
+            write_stdout_line("  probe #${p.attempt}: ip=${p.public_ip} (${p.latency_ms}ms)")
+        } else {
+            write_stdout_line("  probe #${p.attempt}: err=${p.error} (${p.latency_ms}ms)")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `probe` — Discover public IPs across wireguard / relay-socks / tor slots
+// ---------------------------------------------------------------------------
+
+priv struct ProbeTaskItem {
+    slot_id: str,
+    start_at_ns: u64,
+}
+
+priv linear struct ProbeWorkerInit {
+    pool: egress.pool.Pool,
+    url: str,
+    timeout_ms: i64,
+}
+
+priv fn ProbeWorkerInit.release(move w: ProbeWorkerInit) {
+    let ProbeWorkerInit { pool, url: _, timeout_ms: _ } = move w
+    egress.pool.Pool.release(move pool)
+}
+
+priv fn enqueue_probe_worker(
+    ch: std.sync.Channel<ProbeWorkerInit>,
+    move item: ProbeWorkerInit,
+) {
+    match ch.try_send(move item) {
+        .Ok(_) => (),
+        .Err(.Full { item: x }) => ProbeWorkerInit.release(move x),
+        .Err(.Closed { item: x }) => ProbeWorkerInit.release(move x),
+    }
+}
+
+priv fn cmd_probe(
+    args: [str],
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    std.os.Libc,
+    egress.native.CoreNative,
+    egress.wgtunnel.WgNative,
+    egress.tor.TorNative,
+} fails { CliError } {
+    let f: Flags = parse_flags(args, ["json"], false)?
+    let mode: str = egress.util.to_ascii_lower(f.get_or("mode", "wireguard"))
+    let url: str = f.get_or("url", DEFAULT_PROBE_URL)
+    let state_path_opt: Option<str> = f.get("state")
+    let conc_raw: u64 = parse_u64_flag(f, "concurrency", 4u64)?
+    let concurrency: u64 = if conc_raw == 0u64 { 1u64 } else { conc_raw }
+    let limit: u64 = parse_u64_flag(f, "limit", 0u64)?
+    let country: str = egress.util.to_ascii_lower(f.get_or("country", ""))
+    let city: str = egress.util.to_ascii_lower(f.get_or("city", ""))
+    let timeout_ns: u64 = parse_duration_flag_ns(f, "timeout", DEFAULT_PROBE_TIMEOUT_NS)?
+    let handshake_timeout_ns: u64 = parse_duration_flag_ns(f, "handshake-timeout", 8_000_000_000u64)?
+    let interval_ns: u64 = parse_duration_flag_ns(f, "interval", 0u64)?
+
+    let tmp_tor_root: str = ""
+    defer {
+        if !tmp_tor_root.is_empty() {
+            let _ = egress.native.remove_dir_all(tmp_tor_root)
+        }
+    }
+
+    let specs: Vec<egress.pool.SlotSpec> = []
+    let entry_specs: Vec<egress.pool.EntrySpec> = []
+    let tor_backend_opt: Option<egress.tor.TorBackend> = .None
+    errdefer {
+        if tor_backend_opt is .Some(tb) {
+            let tb_close: egress.tor.TorBackend = tb
+            tb_close.close()
+        }
+    }
+
+    if mode == "tor" {
+        let has_sd: bool = f.get("tor-state-dir") is .Some(_)
+        let has_cd: bool = f.get("tor-cache-dir") is .Some(_)
+        if !has_sd || !has_cd {
+            tmp_tor_root = make_temp_tor_root("probe-tor")?
+        }
+        let sd: str = match f.get("tor-state-dir") {
+            .Some(d) => move d,
+            .None => "$tmp_tor_root/state",
+        }
+        let cd: str = match f.get("tor-cache-dir") {
+            .Some(d) => move d,
+            .None => "$tmp_tor_root/cache",
+        }
+        let sessions: u64 = if limit > 0u64 { limit } else { 1u64 }
+        let tc: egress.config.TorConfig = egress.config.TorConfig {
+            state_dir: sd.clone(),
+            cache_dir: cd.clone(),
+            sessions,
+            bootstrap_timeout_ns: DEFAULT_TOR_TIMEOUT_NS,
+            country: country.clone(),
+        }
+        let tb: egress.tor.TorBackend = try {
+            egress.tor.TorBackend.open(sd, cd, ns_to_ms_i64(DEFAULT_TOR_TIMEOUT_NS))?
+        } catch {
+            egress.tor.TorError { msg, .. } => fail cli_err("probe tor bootstrap failed: $msg"),
+        }
+        tor_backend_opt = .Some(move tb)
+        specs = egress.pool.specs_from_tor_config("tor", tc)
+    } else if mode == "wireguard" {
+        let .Some(cat_path) = f.get("catalog") else {
+            fail cli_err("probe requires -catalog <dir|zip>")
+        }
+        let bundle: egress.catalog.Catalog = try {
+            egress.catalog.load(cat_path)?
+        } catch {
+            egress.catalog.CatalogError { msg } => fail cli_err(msg),
+        }
+        specs = specs_from_catalog(bundle, "wireguard")
+    } else if mode == "relay-socks" {
+        let .Some(cat_path) = f.get("catalog") else {
+            fail cli_err("probe requires -catalog <dir|zip>")
+        }
+        let bundle: egress.catalog.Catalog = try {
+            egress.catalog.load(cat_path)?
+        } catch {
+            egress.catalog.CatalogError { msg } => fail cli_err(msg),
+        }
+        let relay_url: str = match f.get("relay-url") {
+            .Some(u) => move u,
+            .None => f.get_or("relays-url", egress.mullvad.DEFAULT_URL),
+        }
+        let relay_cache: str = match f.get("relay-cache") {
+            .Some(c) => move c,
+            .None => f.get_or("relays", ""),
+        }
+        let (relays, _fetched): (Vec<egress.mullvad.Relay>, bool) = try {
+            egress.mullvad.load_or_fetch_with_source(relay_url, relay_cache, 24u64 * 3600u64)?
+        } catch {
+            egress.mullvad.MullvadError { msg } => fail cli_err(msg),
+        }
+        let entry_raw_opt: Option<str> = match f.get("entries") {
+            .Some(e) => .Some(move e),
+            .None => f.get("entry"),
+        }
+        let entry_names: Vec<str> = []
+        if entry_raw_opt is .Some(raw) {
+            for part in raw.split(",") {
+                let t: view str = egress.util.trim_ascii_view(part)
+                if !t.is_empty() {
+                    entry_names.push(t.to_owned())
+                }
+            }
+        }
+        let entries_auto: u64 = parse_u64_flag(f, "entries-auto", 4u64)?
+        let ecfg: egress.config.EntryConfig = egress.config.EntryConfig {
+            slots: move entry_names,
+            auto: if entries_auto == 0u64 { 1u64 } else { entries_auto },
+        }
+        let resolved: egress.entries.ResolvedEntries = try {
+            egress.entries.resolve_active_entries(bundle, relays.view_of(), ecfg)?
+        } catch {
+            egress.entries.EntriesError { msg } => fail cli_err(msg),
+        }
+        entry_specs = entry_specs_from_catalog_slots(resolved.slots.view_of(), "mullvad")
+        let exits: Vec<egress.pool.ExitSpec> = exits_from_mullvad_relays(relays.view_of(), "mullvad")
+        specs = egress.pool.specs_from_exits(move exits)
+    } else {
+        fail cli_err("unsupported probe mode \"$mode\"")
+    }
+
+    let pool_opts: egress.pool.PoolOptions = egress.pool.PoolOptions.default()
+    pool_opts.ip_check_url = url.clone()
+    let _handshake_timeout_ns: u64 = handshake_timeout_ns
+
+    let pool: egress.pool.Pool = egress.pool.Pool.new_with_specs(
+        move specs,
+        move entry_specs,
+        move pool_opts,
+    )
+    defer {
+        pool.close_transports()
+        pool.close()
+        egress.pool.Pool.release(move pool)
+    }
+
+    if tor_backend_opt is .Some(tb) {
+        pool.register_tor_backend("tor", tb)
+        tor_backend_opt = .None
+    }
+
+    if state_path_opt is .Some(sp) {
+        let _ = try pool.load_inventory(sp)
+    }
+
+    let targets: Vec<str> = pool.slot_ids_for_probe(country, city, limit)
+    let timeout_ms: i64 = ns_to_ms_i64(timeout_ns)
+    let results: Vec<egress.pool.ProbeResult> = Vec.with_capacity<egress.pool.ProbeResult>(targets.len())
+
+    if concurrency <= 1u64 || targets.len() <= 1u64 {
+        let base_ns: u64 = std.sys.Clock.now()
+        for idx in 0u64..targets.len() {
+            if idx > 0u64 && interval_ns > 0u64 {
+                let target_ns: u64 = base_ns.saturating_add(idx * interval_ns)
+                let now_ns: u64 = std.sys.Clock.now()
+                if target_ns > now_ns {
+                    egress.native.sleep_ms(ns_to_ms_i64(target_ns - now_ns))
+                }
+            }
+            results.push(pool.probe_slot(targets[idx], url, timeout_ms))
+        }
+    } else {
+        let n_workers: u64 = if concurrency < targets.len() { concurrency } else { targets.len() }
+        let work_ch: std.sync.Channel<ProbeTaskItem> = std.sync.Channel.unbounded<ProbeTaskItem>()
+        defer std.sync.Channel.close_drain<ProbeTaskItem>(move work_ch) { move _x => () }
+
+        let res_ch: std.sync.Channel<egress.pool.ProbeResult> = std.sync.Channel.unbounded<egress.pool.ProbeResult>()
+        defer std.sync.Channel.close_drain<egress.pool.ProbeResult>(move res_ch) { move _x => () }
+
+        let init_ch: std.sync.Channel<ProbeWorkerInit> = std.sync.Channel.unbounded<ProbeWorkerInit>()
+        defer std.sync.Channel.close_drain<ProbeWorkerInit>(move init_ch) { move w => ProbeWorkerInit.release(move w) }
+
+        let base_ns: u64 = std.sys.Clock.now()
+        for idx in 0u64..targets.len() {
+            let start_at: u64 = base_ns.saturating_add(idx * interval_ns)
+            let _ = work_ch.try_send(ProbeTaskItem {
+                slot_id: targets[idx].clone(),
+                start_at_ns: start_at,
+            })
+        }
+        for _wi in 0u64..n_workers {
+            enqueue_probe_worker(init_ch, ProbeWorkerInit {
+                pool: pool.share(),
+                url: url.clone(),
+                timeout_ms,
+            })
+        }
+
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _wi in 0u64..n_workers {
+                let tk = fork {
+                    if init_ch.try_recv() is .Ok(winit) {
+                        let ProbeWorkerInit { pool: wp, url: wurl, timeout_ms: wto } = move winit
+                        defer egress.pool.Pool.release(move wp)
+                        loop {
+                            match work_ch.try_recv() {
+                                .Ok(item) => {
+                                    let now_ns: u64 = std.sys.Clock.now()
+                                    if item.start_at_ns > now_ns {
+                                        egress.native.sleep_ms(ns_to_ms_i64(item.start_at_ns - now_ns))
+                                    }
+                                    let pr: egress.pool.ProbeResult = wp.probe_slot(item.slot_id, wurl, wto)
+                                    let _ = res_ch.try_send(move pr)
+                                }
+                                .Err(_) => break,
+                            }
+                        }
+                    }
+                }
+                tasks.push_linear(move tk)
+            }
+            tasks.drain_with { move tk => std.tasks.Task.join_ok(move tk) }
+        }
+
+        loop {
+            match res_ch.try_recv() {
+                .Ok(r) => results.push(move r),
+                .Err(_) => break,
+            }
+        }
+        results.sort_by { a, b => std.Ord.cmp(a.slot, b.slot) }
+    }
+
+    if state_path_opt is .Some(sp) {
+        try {
+            pool.save_inventory(sp)?
+        } catch {
+            e => fail cli_err("save inventory failed: ${e.message()}"),
+        }
+    }
+
+    if f.flag("json") {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+        std.json.encode_pretty_into(results, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut buf)
+        buf.push_byte('\n')
+        let _ = try std.sys.Stdio.write_out(buf.view_of())
+        return
+    }
+
+    let ok_count: u64 = 0u64
+    let err_count: u64 = 0u64
+    for res in results {
+        if res.error.is_empty() {
+            ok_count += 1u64
+            write_stdout_line("ok  ${res.slot}\tip=${res.public_ip}\t(${res.latency_ms}ms)")
+        } else {
+            err_count += 1u64
+            write_stdout_line("err ${res.slot}\t(${res.latency_ms}ms): ${res.error}")
+        }
+    }
+    write_stdout_line("probe complete: $ok_count ok, $err_count errors")
+}
+
+// ---------------------------------------------------------------------------
+// HTTP + HTTPS Healthcheck Client (`healthcheck`, OpenSSL 3.x SSL_VERIFY_PEER)
+// ---------------------------------------------------------------------------
+
+priv fn validate_healthcheck_url(raw: str) -> str fails { CliError } {
+    let trimmed: view str = egress.util.trim_ascii_view(raw)
+    let is_http: bool = egress.util.starts_with_ignore_ascii_case(trimmed, "http://")
+    let is_https: bool = egress.util.starts_with_ignore_ascii_case(trimmed, "https://")
+    if !is_http && !is_https {
+        fail cli_err("healthcheck URL must start with http:// or https:// (got \"$raw\")")
+    }
+    let scheme_len: u64 = if is_https { 8u64 } else { 7u64 }
+    let rest: view str = trimmed[scheme_len..trimmed.len()]
+    let r_bs: [u8] = rest
+    let slash: u64 = std.bytes.find_byte(r_bs, 0u64, r_bs.len(), '/')
+    let authority: view str = rest[0u64..slash]
+    if authority.is_empty() {
+        fail cli_err("healthcheck URL missing host")
+    }
+    trimmed.to_owned()
+}
+
+/// Performs a single direct HTTP/1.1 or HTTPS GET probe against `url` within `timeout_ns`
+/// via OpenSSL 3.x (`SSL_VERIFY_PEER`, `SSL_CERT_FILE`/`SSL_CERT_DIR`, proxy-free).
+pub fn probe_healthcheck(
+    url: str,
+    token: str,
+    timeout_ns: u64,
+) -> u16 needs { egress.native.CoreNative } fails { CliError } {
+    let clean_url: str = validate_healthcheck_url(url)?
+    let timeout_ms: i64 = ns_to_ms_i64(timeout_ns)
+    let ua: str = "global-egress-healthcheck/$VERSION"
+    let resp: egress.native.HttpResponse = try {
+        egress.native.http_request(
+            "GET",
+            clean_url,
+            token,
+            ua,
+            timeout_ms,
+            65_536u64,
+            0i32,
+            false,
+        )?
+    } catch {
+        egress.native.NativeError { msg } => fail cli_err("healthcheck failed: $msg"),
+    }
+    if resp.status < 0i32 || resp.status > 999i32 {
+        fail cli_err("healthcheck failed: invalid HTTP status ${resp.status}")
+    }
+    resp.status.to_u16()
+}
+
+priv fn cmd_healthcheck(
+    args: [str],
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, egress.native.CoreNative } fails { CliError } {
+    let f: Flags = parse_flags(args, [], false)?
+    let url: str = match f.get("url") {
+        .Some(u) => move u,
+        .None => match f.get("addr") {
+            .Some(addr) => {
+                if egress.util.starts_with_ignore_ascii_case(addr, "http://")
+                    || egress.util.starts_with_ignore_ascii_case(addr, "https://")
+                {
+                    move addr
+                } else {
+                    "http://$addr/healthz"
+                }
+            }
+            .None => DEFAULT_HEALTHCHECK_URL,
+        },
+    }
+    let timeout_ns: u64 = parse_duration_flag_ns(f, "timeout", DEFAULT_HEALTHCHECK_TIMEOUT_NS)?
+    let token: str = match f.get("token-file") {
+        .Some(tf) => try {
+            egress.util.trim_ascii_view(std.sys.Fs.read_text(tf)?).to_owned()
+        } catch {
+            std.sys.IoError { kind, .. } => fail cli_err("read token file: $kind"),
+            std.Malformed { .. } => fail cli_err("read token file: invalid UTF-8"),
+        },
+        .None => std.sys.Env.var("GLOBAL_EGRESS_CONTROL_TOKEN") ?? "",
+    }
+    let status: u16 = probe_healthcheck(url, token, timeout_ns)?
+    if status < 200u16 || status >= 300u16 {
+        fail cli_err("healthcheck returned HTTP $status")
+    }
+    write_stdout_line("ok")
+}
+
+// ---------------------------------------------------------------------------
+// Suite C Microbenchmark Subcommand (`bench-micro`)
+// ---------------------------------------------------------------------------
+
+priv fn cmd_bench_micro(args: [str]) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { CliError } {
+    let f: Flags = parse_flags(args, [], true)?
+    let scale_raw: str = match f.get("scale") {
+        .Some(v) => move v,
+        .None => if !f.positionals.is_empty() {
+            f.positionals[0].clone()
+        } else {
+            "1"
+        },
+    }
+    let scale: u64 = try {
+        std.num.parse_u64(scale_raw)?
+    } catch {
+        _ => fail cli_err("bench-micro: invalid scale \"$scale_raw\""),
+    }
+    if scale == 0u64 {
+        fail cli_err("bench-micro: scale must be >= 1")
+    }
+    let json_out: str = try {
+        egress.microbench.run_all_json(scale)?
+    } catch {
+        egress.microbench.MicroError { msg } => fail cli_err("bench-micro failed: $msg"),
+    }
+    let _ = try std.sys.Stdio.write_out(json_out)
+}
+
+// ---------------------------------------------------------------------------
+// Server Subcommand (`serve`) — All 4 Providers + Background Maintenance Loops
+// ---------------------------------------------------------------------------
+
+priv struct TorProviderInit {
+    provider_id: str,
+    state_dir: str,
+    cache_dir: str,
+    bootstrap_timeout_ms: i64,
+}
+
+priv struct MullvadRefreshSpec {
+    provider_id: str,
+    bundle: egress.catalog.Catalog,
+    entry_cfg: egress.config.EntryConfig,
+    relays_url: str,
+    relays_cache: str,
+    interval_ns: u64,
+}
+
+priv struct BuiltProviders {
+    specs: Vec<egress.pool.SlotSpec>,
+    entry_specs: Vec<egress.pool.EntrySpec>,
+    tor_inits: Vec<TorProviderInit>,
+    mullvad_refresh: Option<MullvadRefreshSpec>,
+}
+
+priv fn build_provider_specs(
+    cfg: egress.config.Config,
+    log_lv: u8,
+) -> BuiltProviders needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, egress.native.CoreNative } fails { CliError } {
+    let specs: Vec<egress.pool.SlotSpec> = []
+    let entry_specs: Vec<egress.pool.EntrySpec> = []
+    let tor_inits: Vec<TorProviderInit> = []
+    let mullvad_refresh: Option<MullvadRefreshSpec> = .None
+
+    for prov in cfg.providers {
+        if !prov.enabled { continue }
+        match prov.provider_type {
+            .Socks5 => {
+                let .Some(s5) = prov.socks5 else {
+                    fail cli_err("provider \"${prov.id}\": missing [providers.socks5]")
+                }
+                let batch: Vec<egress.pool.SlotSpec> = egress.pool.specs_from_direct_socks(prov.id, s5)
+                for s in move batch {
+                    specs.push(move s)
+                }
+            }
+            .Wireguard => {
+                let .Some(cat_cfg) = prov.wireguard else {
+                    fail cli_err("provider \"${prov.id}\": missing WireGuard catalog config")
+                }
+                let bundle: egress.catalog.Catalog = try {
+                    egress.catalog.load(cat_cfg.path)?
+                } catch {
+                    egress.catalog.CatalogError { msg } => fail cli_err("provider \"${prov.id}\": $msg"),
+                }
+                let batch: Vec<egress.pool.SlotSpec> = specs_from_catalog(bundle, prov.id)
+                for s in move batch {
+                    specs.push(move s)
+                }
+            }
+            .Mullvad => {
+                let .Some(mcfg) = prov.mullvad else {
+                    fail cli_err("provider \"${prov.id}\": missing Mullvad config")
+                }
+                let bundle: egress.catalog.Catalog = try {
+                    egress.catalog.load(mcfg.catalog.path)?
+                } catch {
+                    egress.catalog.CatalogError { msg } => fail cli_err("provider \"${prov.id}\": $msg"),
+                }
+                if cfg.mode is .Wireguard {
+                    let batch: Vec<egress.pool.SlotSpec> = specs_from_catalog(bundle, prov.id)
+                    for s in move batch {
+                        specs.push(move s)
+                    }
+                } else {
+                    let cache_path: str = cfg.relay_cache_path(mcfg.relays)
+                    let max_age_secs: u64 = mcfg.relays.refresh_ns / 1_000_000_000u64
+                    let (relays, fetched): (Vec<egress.mullvad.Relay>, bool) = try {
+                        egress.mullvad.load_or_fetch_with_source(
+                            mcfg.relays.url,
+                            cache_path,
+                            max_age_secs,
+                        )?
+                    } catch {
+                        egress.mullvad.MullvadError { msg } => fail cli_err("provider \"${prov.id}\": $msg"),
+                    }
+                    let usable_count: u64 = egress.mullvad.usable(relays.view_of()).len()
+                    log_info(
+                        log_lv,
+                        "loaded Mullvad relay list provider=${prov.id} relays=${relays.len()} usable=$usable_count fetched=$fetched"
+                    )
+                    let exits: Vec<egress.pool.ExitSpec> = exits_from_mullvad_relays(relays.view_of(), prov.id)
+                    let batch: Vec<egress.pool.SlotSpec> = egress.pool.specs_from_exits(move exits)
+                    for s in move batch {
+                        specs.push(move s)
+                    }
+                    let ecfg: egress.config.EntryConfig = egress.config.EntryConfig {
+                        slots: mcfg.entries.slots.clone(),
+                        auto: if mcfg.entries.auto == 0u64 { 1u64 } else { mcfg.entries.auto },
+                    }
+                    let resolved: egress.entries.ResolvedEntries = try {
+                        egress.entries.resolve_active_entries(bundle, relays.view_of(), ecfg)?
+                    } catch {
+                        egress.entries.EntriesError { msg } => fail cli_err("provider \"${prov.id}\": $msg"),
+                    }
+                    let es: Vec<egress.pool.EntrySpec> = entry_specs_from_catalog_slots(
+                        resolved.slots.view_of(),
+                        prov.id,
+                    )
+                    for e in move es {
+                        entry_specs.push(move e)
+                    }
+                    if mcfg.relays.refresh_ns > 0u64 {
+                        mullvad_refresh = .Some(MullvadRefreshSpec {
+                            provider_id: prov.id.clone(),
+                            bundle: move bundle,
+                            entry_cfg: move ecfg,
+                            relays_url: mcfg.relays.url.clone(),
+                            relays_cache: move cache_path,
+                            interval_ns: mcfg.relays.refresh_ns,
+                        })
+                    }
+                }
+            }
+            .Tor => {
+                let tc: egress.config.TorConfig = match prov.tor {
+                    .Some(t) => t,
+                    .None => egress.config.TorConfig.default(),
+                }
+                let state_dir: str = if !tc.state_dir.is_empty() {
+                    tc.state_dir.clone()
+                } else if !cfg.state_dir.is_empty() {
+                    "${cfg.state_dir}/tor/${prov.id}/state"
+                } else {
+                    "/tmp/global-egress-tor-${prov.id}/state"
+                }
+                let cache_dir: str = if !tc.cache_dir.is_empty() {
+                    tc.cache_dir.clone()
+                } else if !cfg.state_dir.is_empty() {
+                    "${cfg.state_dir}/tor/${prov.id}/cache"
+                } else {
+                    "/tmp/global-egress-tor-${prov.id}/cache"
+                }
+                let to_ns: u64 = if tc.bootstrap_timeout_ns > 0u64 {
+                    tc.bootstrap_timeout_ns
+                } else {
+                    DEFAULT_TOR_TIMEOUT_NS
+                }
+                tor_inits.push(TorProviderInit {
+                    provider_id: prov.id.clone(),
+                    state_dir: move state_dir,
+                    cache_dir: move cache_dir,
+                    bootstrap_timeout_ms: ns_to_ms_i64(to_ns),
+                })
+                let batch: Vec<egress.pool.SlotSpec> = egress.pool.specs_from_tor_config(prov.id, tc)
+                for s in move batch {
+                    specs.push(move s)
+                }
+            }
+        }
+    }
+
+    if specs.is_empty() {
+        fail cli_err("no enabled providers produced any egress slots")
+    }
+    BuiltProviders {
+        specs: move specs,
+        entry_specs: move entry_specs,
+        tor_inits: move tor_inits,
+        mullvad_refresh: move mullvad_refresh,
+    }
+}
+
+priv linear struct ProxyServeJob {
+    bound: egress.proxy_core.BoundListeners,
+    deps: egress.proxy_core.ProxyDeps,
+    shutdown: egress.proxy_core.ShutdownToken,
+    is_socks: bool,
+}
+
+priv fn ProxyServeJob.release(move j: ProxyServeJob) needs { std.sys.Net } {
+    let ProxyServeJob { bound, deps, shutdown, is_socks: _ } = move j
+    egress.proxy_core.BoundListeners.close_all(move bound)
+    egress.proxy_core.ProxyDeps.release(move deps)
+    egress.proxy_core.ShutdownToken.release(move shutdown)
+}
+
+priv fn enqueue_proxy_job(ch: std.sync.Channel<ProxyServeJob>, move job: ProxyServeJob) needs { std.sys.Net } {
+    match ch.try_send(move job) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => ProxyServeJob.release(move item),
+        .Err(.Closed { item }) => ProxyServeJob.release(move item),
+    }
+}
+
+priv linear struct ControlServeJob {
+    bound: egress.proxy_core.BoundListeners,
+    opts: egress.control.ControlOptions,
+    shutdown: egress.proxy_core.ShutdownToken,
+}
+
+priv fn ControlServeJob.release(move j: ControlServeJob) needs { std.sys.Net } {
+    let ControlServeJob { bound, opts, shutdown } = move j
+    egress.proxy_core.BoundListeners.close_all(move bound)
+    egress.control.ControlOptions.release(move opts)
+    egress.proxy_core.ShutdownToken.release(move shutdown)
+}
+
+priv fn enqueue_ctrl_job(ch: std.sync.Channel<ControlServeJob>, move job: ControlServeJob) needs { std.sys.Net } {
+    match ch.try_send(move job) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => ControlServeJob.release(move item),
+        .Err(.Closed { item }) => ControlServeJob.release(move item),
+    }
+}
+
+priv linear struct WarmupAndRefreshJob {
+    pool: egress.pool.Pool,
+    shutdown: egress.proxy_core.ShutdownToken,
+    tor_inits: Vec<TorProviderInit>,
+    preopen: u64,
+    ip_refresh_interval_ns: u64,
+    ip_check_url: str,
+    ip_check_timeout_ms: i64,
+    ip_check_concurrency: u64,
+    inv_path: str,
+    log_lv: u8,
+}
+
+priv fn WarmupAndRefreshJob.release(move j: WarmupAndRefreshJob) {
+    let WarmupAndRefreshJob { pool, shutdown, .. } = move j
+    egress.pool.Pool.release(move pool)
+    egress.proxy_core.ShutdownToken.release(move shutdown)
+}
+
+priv fn enqueue_warmup_job(ch: std.sync.Channel<WarmupAndRefreshJob>, move job: WarmupAndRefreshJob) {
+    match ch.try_send(move job) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => WarmupAndRefreshJob.release(move item),
+        .Err(.Closed { item }) => WarmupAndRefreshJob.release(move item),
+    }
+}
+
+priv linear struct MullvadRefreshJob {
+    pool: egress.pool.Pool,
+    shutdown: egress.proxy_core.ShutdownToken,
+    spec: MullvadRefreshSpec,
+    log_lv: u8,
+}
+
+priv fn MullvadRefreshJob.release(move j: MullvadRefreshJob) {
+    let MullvadRefreshJob { pool, shutdown, .. } = move j
+    egress.pool.Pool.release(move pool)
+    egress.proxy_core.ShutdownToken.release(move shutdown)
+}
+
+priv fn enqueue_mullvad_refresh_job(ch: std.sync.Channel<MullvadRefreshJob>, move job: MullvadRefreshJob) {
+    match ch.try_send(move job) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => MullvadRefreshJob.release(move item),
+        .Err(.Closed { item }) => MullvadRefreshJob.release(move item),
+    }
+}
+
+priv linear struct TestControlFdJob {
+    listener: std.os.Fd,
+    opts: egress.control.ControlOptions,
+    shutdown: egress.proxy_core.ShutdownToken,
+}
+
+priv fn TestControlFdJob.release(move j: TestControlFdJob) needs { std.sys.Net } {
+    let TestControlFdJob { listener, opts, shutdown } = move j
+    std.sys.Net.close_quiet(move listener)
+    egress.control.ControlOptions.release(move opts)
+    egress.proxy_core.ShutdownToken.release(move shutdown)
+}
+
+priv fn enqueue_test_ctrl_job(ch: std.sync.Channel<TestControlFdJob>, move job: TestControlFdJob) needs { std.sys.Net } {
+    match ch.try_send(move job) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => TestControlFdJob.release(move item),
+        .Err(.Closed { item }) => TestControlFdJob.release(move item),
+    }
+}
+
+/// Sleeps up to `total_ms` in responsive increments, returning `false` as soon as `shutdown` fires.
+priv fn sleep_until_shutdown(
+    shutdown: egress.proxy_core.ShutdownToken,
+    total_ms: i64,
+) -> bool needs { egress.native.CoreNative } {
+    let rem: i64 = total_ms
+    while rem > 0i64 {
+        if shutdown.is_shutdown() {
+            return false
+        }
+        let step: i64 = if rem > BG_SLEEP_STEP_MS { BG_SLEEP_STEP_MS } else { rem }
+        egress.native.sleep_ms(step)
+        rem -= step
+    }
+    !shutdown.is_shutdown()
+}
+
+priv fn run_warmup_and_ip_refresh(
+    move job: WarmupAndRefreshJob,
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.os.Libc,
+    egress.native.CoreNative,
+    egress.wgtunnel.WgNative,
+    egress.tor.TorNative,
+} {
+    let WarmupAndRefreshJob {
+        pool,
+        shutdown,
+        tor_inits,
+        preopen,
+        ip_refresh_interval_ns,
+        ip_check_url,
+        ip_check_timeout_ms,
+        ip_check_concurrency,
+        inv_path,
+        log_lv,
+    } = move job
+    defer egress.pool.Pool.release(move pool)
+    defer egress.proxy_core.ShutdownToken.release(move shutdown)
+
+    // 1. Warm up shared WireGuard entry tunnels.
+    let warmed_tunnels: u64 = 0u64
+    let eids: Vec<str> = pool.entry_ids()
+    for eid in eids {
+        if shutdown.is_shutdown() { return }
+        match (try pool.ensure_entry_tunnel(eid)) {
+            .Ok(th) => {
+                th.release()
+                warmed_tunnels += 1u64
+            }
+            .Err(e) => {
+                log_warn(log_lv, "entry warmup failed entry=$eid: ${e.message()}")
+            }
+        }
+    }
+
+    // 2. Preopen direct WireGuard slots if configured.
+    if preopen > 0u64 && !shutdown.is_shutdown() {
+        let sids: Vec<str> = pool.slot_ids_for_probe("", "", preopen)
+        for sid in sids {
+            if shutdown.is_shutdown() { return }
+            match (try pool.ensure_slot_tunnel(sid)) {
+                .Ok(th) => {
+                    th.release()
+                    warmed_tunnels += 1u64
+                }
+                .Err(_) => (),
+            }
+        }
+    }
+
+    // 3. Bootstrap & register embedded Tor backends.
+    let warmed_tor: u64 = 0u64
+    for ti in tor_inits {
+        if shutdown.is_shutdown() { return }
+        log_info(log_lv, "bootstrapping embedded Tor provider=${ti.provider_id}")
+        match (try egress.tor.TorBackend.open(ti.state_dir, ti.cache_dir, ti.bootstrap_timeout_ms)) {
+            .Ok(tb) => {
+                if shutdown.is_shutdown() {
+                    let mut_tb: egress.tor.TorBackend = move tb
+                    mut_tb.close()
+                    return
+                }
+                pool.register_tor_backend(ti.provider_id, tb)
+                warmed_tor += 1u64
+                log_info(log_lv, "embedded Tor ready provider=${ti.provider_id}")
+            }
+            .Err(egress.tor.TorError { msg, .. }) => {
+                log_warn(log_lv, "embedded Tor bootstrap failed provider=${ti.provider_id}: $msg")
+            }
+        }
+    }
+
+    if warmed_tunnels > 0u64 || warmed_tor > 0u64 {
+        log_info(
+            log_lv,
+            "background warmup complete tunnels=$warmed_tunnels tor=$warmed_tor"
+        )
+    }
+
+    // 4. Proactive background IP refresh loop.
+    if ip_refresh_interval_ns == 0u64 || egress.util.trim_ascii_view(ip_check_url).is_empty() {
+        return
+    }
+    let batch_limit: u64 = if ip_check_concurrency > 0u64 { ip_check_concurrency } else { 4u64 }
+    let refresh_max_age: u64 = (ip_refresh_interval_ns * 3u64) / 4u64
+    loop {
+        if shutdown.is_shutdown() { return }
+        let stale: Vec<str> = pool.stale_ip_slot_ids(refresh_max_age, batch_limit)
+        if stale.is_empty() {
+            if !sleep_until_shutdown(shutdown, 30_000i64) { return }
+            continue
+        }
+        let updated: u64 = 0u64
+        for sid in stale {
+            if shutdown.is_shutdown() { return }
+            let pr: egress.pool.ProbeResult = pool.probe_slot(sid, ip_check_url, ip_check_timeout_ms)
+            if pr.error.is_empty() {
+                updated += 1u64
+            }
+            if !sleep_until_shutdown(shutdown, 1_500i64) { return }
+        }
+        if updated > 0u64 && !inv_path.is_empty() {
+            let _ = try pool.save_inventory(inv_path)
+        }
+        if !sleep_until_shutdown(shutdown, 5_000i64) { return }
+    }
+}
+
+priv fn run_mullvad_refresh_loop(
+    move job: MullvadRefreshJob,
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    egress.native.CoreNative,
+    egress.wgtunnel.WgNative,
+    egress.tor.TorNative,
+} {
+    let MullvadRefreshJob { pool, shutdown, spec, log_lv } = move job
+    defer egress.pool.Pool.release(move pool)
+    defer egress.proxy_core.ShutdownToken.release(move shutdown)
+
+    let wait_ms: i64 = ns_to_ms_i64(spec.interval_ns)
+    if wait_ms <= 0i64 { return }
+
+    loop {
+        if !sleep_until_shutdown(shutdown, wait_ms) {
+            return
+        }
+        let fetch_res: Result<Vec<u8>, egress.mullvad.MullvadError> = try {
+            egress.mullvad.fetch(spec.relays_url)?
+        }
+        match fetch_res {
+            .Ok(blob) => {
+                match (try egress.mullvad.parse_blob(blob.view_of())) {
+                    .Ok(relays) => {
+                        let exits: Vec<egress.pool.ExitSpec> = exits_from_mullvad_relays(
+                            relays.view_of(),
+                            spec.provider_id,
+                        )
+                        let next_specs: Vec<egress.pool.SlotSpec> = egress.pool.specs_from_exits(move exits)
+                        let rr: egress.pool.RelayReconcileResult = pool.reconcile_relay_slots(
+                            spec.provider_id,
+                            move next_specs,
+                        )
+                        if !spec.relays_cache.is_empty() {
+                            let _ = try egress.mullvad.save(spec.relays_cache, blob.view_of())
+                        }
+                        log_info(
+                            log_lv,
+                            "reconciled Mullvad relay slots added=${rr.added} updated=${rr.updated} removed=${rr.removed} total=${rr.total}"
+                        )
+                        if (try egress.entries.resolve_active_entries(
+                            spec.bundle,
+                            relays.view_of(),
+                            spec.entry_cfg,
+                        )) is .Ok(resolved) {
+                            let es: Vec<egress.pool.EntrySpec> = entry_specs_from_catalog_slots(
+                                resolved.slots.view_of(),
+                                spec.provider_id,
+                            )
+                            let _ = pool.reconcile_entries(move es)
+                        }
+                        pool.flush_closed_tunnels()
+                        pool.flush_tor_rotations()
+                    }
+                    .Err(egress.mullvad.MullvadError { msg }) => {
+                        log_warn(log_lv, "mullvad relay parse failed: $msg")
+                    }
+                }
+            }
+            .Err(egress.mullvad.MullvadError { msg }) => {
+                log_warn(log_lv, "mullvad relay refresh failed: $msg")
+            }
+        }
+    }
+}
+
+priv fn cmd_serve(
+    args: [str],
+) needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Dns,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Signals,
+    std.tasks.Tasks,
+    std.os.Libc,
+    egress.native.CoreNative,
+    egress.wgtunnel.WgNative,
+    egress.tor.TorNative,
+    egress.async_dial.AsyncNative,
+} fails { CliError } {
+    let f: Flags = parse_flags(args, [], false)?
+    let .Some(cfg_path) = f.get("config") else {
+        fail cli_err("serve requires -config <path>")
+    }
+    let override_reactors: u64 = parse_u64_flag(f, "reactors", 0u64)?
+
+    let cfg: egress.config.Config = try {
+        egress.config.Config.load(cfg_path)?
+    } catch {
+        egress.config.ConfigError { msg } => fail cli_err(msg),
+    }
+
+    let log_lv: u8 = effective_log_level(cfg.log.level)
+    let built: BuiltProviders = build_provider_specs(cfg, log_lv)?
+
+    let pool_opts: egress.pool.PoolOptions = egress.pool.PoolOptions.from_pool_config(cfg.pool)
+    pool_opts.entry_explore_rate = if cfg.pool.stable_entry_routing {
+        0.0
+    } else if cfg.pool.entry_explore_rate > 0.0 {
+        cfg.pool.entry_explore_rate
+    } else {
+        0.05
+    }
+    pool_opts.max_report_cooldown_ns = if cfg.pool.max_session_ttl_ns > cfg.pool.cooldown_ns {
+        cfg.pool.max_session_ttl_ns
+    } else {
+        cfg.pool.cooldown_ns
+    }
+
+    let pool: egress.pool.Pool = egress.pool.Pool.new_with_specs(
+        move built.specs,
+        move built.entry_specs,
+        move pool_opts,
+    )
+    defer {
+        pool.close_transports()
+        pool.close()
+        egress.pool.Pool.release(move pool)
+    }
+
+    let inv_path: str = cfg.inventory_path()
+    if !inv_path.is_empty() {
+        match (try pool.load_inventory(inv_path)) {
+            .Ok(n) => {
+                if n > 0u64 {
+                    log_info(log_lv, "restored $n slot IPs from inventory")
+                }
+            }
+            .Err(e) => {
+                log_warn(log_lv, "could not load inventory file: ${e.message()}")
+            }
+        }
+    }
+
+    let proxy_deps: egress.proxy_core.ProxyDeps = try {
+        egress.proxy_core.ProxyDeps.from_config(pool.share(), cfg)?
+    } catch {
+        egress.config.ConfigError { msg } => fail cli_err(msg),
+    }
+    defer egress.proxy_core.ProxyDeps.release(move proxy_deps)
+
+    let ctrl_allowlist: egress.netguard.IpAllowlist = try {
+        cfg.client_allowlist()?
+    } catch {
+        egress.config.ConfigError { msg } => fail cli_err(msg),
+    }
+    let ctrl_opts: egress.control.ControlOptions = egress.control.ControlOptions.new(
+        pool.share(),
+        move ctrl_allowlist,
+        cfg.access.control_token,
+        VERSION,
+        std.sys.Clock.wall().ns,
+        std.sys.Clock.now(),
+    )
+    defer egress.control.ControlOptions.release(move ctrl_opts)
+
+    let has_socks: bool = !cfg.listen.socks5.is_empty()
+    let has_http: bool = !cfg.listen.http.is_empty()
+    let has_ctrl: bool = !cfg.listen.control.is_empty()
+    let (n_socks, n_http, n_ctrl): (u64, u64, u64) = compute_reactor_budgets(
+        std.os.cpu_count(),
+        std.tasks.Tasks.carrier_limit(),
+        has_socks,
+        has_http,
+        has_ctrl,
+        override_reactors,
+    )
+
+    // Bind ALL sockets before installing signal mask or spawning workers so bind errors fail fast.
+    let socks_bound: Option<egress.proxy_core.BoundListeners> = if has_socks {
+        let sa: std.sys.SocketAddr = try {
+            egress.proxy_core.parse_listen_addr(cfg.listen.socks5)?
+        } catch {
+            egress.util.UtilError { msg } => fail cli_err("bind socks5 ${cfg.listen.socks5}: $msg"),
+        }
+        let b: egress.proxy_core.BoundListeners = try {
+            egress.proxy_core.bind_reuseport_listeners(sa, n_socks, 4096u32)?
+        } catch {
+            e => fail cli_err("bind socks5 ${cfg.listen.socks5}: ${e.kind}"),
+        }
+        log_info(log_lv, "listening SOCKS5 proxy on ${b.addr} ($n_socks reactors)")
+        .Some(move b)
+    } else {
+        .None
+    }
+    errdefer {
+        match move socks_bound {
+            .Some(b) => egress.proxy_core.BoundListeners.close_all(move b),
+            .None => (),
+        }
+    }
+
+    let http_bound: Option<egress.proxy_core.BoundListeners> = if has_http {
+        let sa: std.sys.SocketAddr = try {
+            egress.proxy_core.parse_listen_addr(cfg.listen.http)?
+        } catch {
+            egress.util.UtilError { msg } => fail cli_err("bind http ${cfg.listen.http}: $msg"),
+        }
+        let b: egress.proxy_core.BoundListeners = try {
+            egress.proxy_core.bind_reuseport_listeners(sa, n_http, 4096u32)?
+        } catch {
+            e => fail cli_err("bind http ${cfg.listen.http}: ${e.kind}"),
+        }
+        log_info(log_lv, "listening HTTP proxy on ${b.addr} ($n_http reactors)")
+        .Some(move b)
+    } else {
+        .None
+    }
+    errdefer {
+        match move http_bound {
+            .Some(b) => egress.proxy_core.BoundListeners.close_all(move b),
+            .None => (),
+        }
+    }
+
+    let ctrl_bound: Option<egress.proxy_core.BoundListeners> = if has_ctrl {
+        let sa: std.sys.SocketAddr = try {
+            egress.proxy_core.parse_listen_addr(cfg.listen.control)?
+        } catch {
+            egress.util.UtilError { msg } => fail cli_err("bind control ${cfg.listen.control}: $msg"),
+        }
+        let b: egress.proxy_core.BoundListeners = try {
+            egress.proxy_core.bind_reuseport_listeners(sa, n_ctrl, 1024u32)?
+        } catch {
+            e => fail cli_err("bind control ${cfg.listen.control}: ${e.kind}"),
+        }
+        log_info(log_lv, "listening control API on ${b.addr} ($n_ctrl reactors)")
+        .Some(move b)
+    } else {
+        .None
+    }
+    errdefer {
+        match move ctrl_bound {
+            .Some(b) => egress.proxy_core.BoundListeners.close_all(move b),
+            .None => (),
+        }
+    }
+
+    // Open Signals watcher on main thread BEFORE spawning any worker tasks so all worker
+    // threads inherit the blocked SIGINT/SIGTERM mask on Linux.
+    let sig_watcher: std.sys.SignalWatcher = try {
+        std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    } catch {
+        e => fail cli_err("install signal watcher failed: ${e.kind}"),
+    }
+    defer {
+        let _ = try std.sys.Signals.close(move sig_watcher)
+    }
+
+    let (sh_handle, sh_token): (egress.proxy_core.ShutdownHandle, egress.proxy_core.ShutdownToken) = egress.proxy_core.shutdown_pair()
+
+    let proxy_ch: std.sync.Channel<ProxyServeJob> = std.sync.Channel.unbounded<ProxyServeJob>()
+    defer std.sync.Channel.close_drain<ProxyServeJob>(move proxy_ch) { move j => ProxyServeJob.release(move j) }
+
+    let ctrl_ch: std.sync.Channel<ControlServeJob> = std.sync.Channel.unbounded<ControlServeJob>()
+    defer std.sync.Channel.close_drain<ControlServeJob>(move ctrl_ch) { move j => ControlServeJob.release(move j) }
+
+    let warmup_ch: std.sync.Channel<WarmupAndRefreshJob> = std.sync.Channel.unbounded<WarmupAndRefreshJob>()
+    defer std.sync.Channel.close_drain<WarmupAndRefreshJob>(move warmup_ch) { move j => WarmupAndRefreshJob.release(move j) }
+
+    let mv_ch: std.sync.Channel<MullvadRefreshJob> = std.sync.Channel.unbounded<MullvadRefreshJob>()
+    defer std.sync.Channel.close_drain<MullvadRefreshJob>(move mv_ch) { move j => MullvadRefreshJob.release(move j) }
+
+    let proxy_jobs: u64 = 0u64
+    let ctrl_jobs: u64 = 0u64
+
+    match move socks_bound {
+        .Some(sb) => {
+            enqueue_proxy_job(proxy_ch, ProxyServeJob {
+                bound: move sb,
+                deps: proxy_deps.share(),
+                shutdown: sh_token.share(),
+                is_socks: true,
+            })
+            proxy_jobs += 1u64
+        }
+        .None => (),
+    }
+
+    match move http_bound {
+        .Some(hb) => {
+            enqueue_proxy_job(proxy_ch, ProxyServeJob {
+                bound: move hb,
+                deps: proxy_deps.share(),
+                shutdown: sh_token.share(),
+                is_socks: false,
+            })
+            proxy_jobs += 1u64
+        }
+        .None => (),
+    }
+
+    match move ctrl_bound {
+        .Some(cb) => {
+            enqueue_ctrl_job(ctrl_ch, ControlServeJob {
+                bound: move cb,
+                opts: ctrl_opts.share(),
+                shutdown: sh_token.share(),
+            })
+            ctrl_jobs += 1u64
+        }
+        .None => (),
+    }
+
+    let need_warmup_worker: bool = !built.tor_inits.is_empty()
+        || !pool.entry_ids().is_empty()
+        || cfg.pool.preopen > 0u64
+        || (cfg.pool.ip_refresh_interval_ns > 0u64 && !egress.util.trim_ascii_view(cfg.pool.ip_check_url).is_empty())
+
+    if need_warmup_worker {
+        enqueue_warmup_job(warmup_ch, WarmupAndRefreshJob {
+            pool: pool.share(),
+            shutdown: sh_token.share(),
+            tor_inits: move built.tor_inits,
+            preopen: cfg.pool.preopen,
+            ip_refresh_interval_ns: cfg.pool.ip_refresh_interval_ns,
+            ip_check_url: cfg.pool.ip_check_url.clone(),
+            ip_check_timeout_ms: ns_to_ms_i64(cfg.pool.ip_check_timeout_ns),
+            ip_check_concurrency: cfg.pool.ip_check_concurrency,
+            inv_path: inv_path.clone(),
+            log_lv,
+        })
+    }
+
+    let need_mv_refresh: bool = false
+    if built.mullvad_refresh is .Some(mspec) {
+        enqueue_mullvad_refresh_job(mv_ch, MullvadRefreshJob {
+            pool: pool.share(),
+            shutdown: sh_token.share(),
+            spec: move mspec,
+            log_lv,
+        })
+        need_mv_refresh = true
+    }
+
+    egress.proxy_core.ShutdownToken.release(move sh_token)
+
+    log_info(log_lv, "global-egress ready slots=${pool.len()} providers=${pool.providers().len()}")
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+
+        // Start Control API reactors first so /healthz is immediately responsive.
+        for _j in 0..ctrl_jobs {
+            let tk = fork {
+                if ctrl_ch.try_recv() is .Ok(job) {
+                    let ControlServeJob { bound, opts, shutdown } = move job
+                    egress.control.serve_control_listeners(move bound, move opts, move shutdown)
+                }
+            }
+            tasks.push_linear(move tk)
+        }
+
+        for _i in 0..proxy_jobs {
+            let tk = fork {
+                if proxy_ch.try_recv() is .Ok(job) {
+                    let ProxyServeJob { bound, deps, shutdown, is_socks } = move job
+                    if is_socks {
+                        egress.proxy_socks5.serve_socks5_listeners(move bound, move deps, move shutdown)
+                    } else {
+                        egress.proxy_http.serve_http_listeners(move bound, move deps, move shutdown)
+                    }
+                }
+            }
+            tasks.push_linear(move tk)
+        }
+
+        if need_warmup_worker {
+            let tk = fork {
+                if warmup_ch.try_recv() is .Ok(job) {
+                    run_warmup_and_ip_refresh(move job)
+                }
+            }
+            tasks.push_linear(move tk)
+        }
+
+        if need_mv_refresh {
+            let tk = fork {
+                if mv_ch.try_recv() is .Ok(job) {
+                    run_mullvad_refresh_loop(move job)
+                }
+            }
+            tasks.push_linear(move tk)
+        }
+
+        // Main thread handles SIGINT/SIGTERM and periodic 30s maintenance + inventory persistence.
+        loop {
+            let sig_res: Result<Option<std.sys.Signal>, std.sys.IoError> = try {
+                std.sys.Signals.wait(sig_watcher, .Some(MAINTAIN_INTERVAL_NS))?
+            }
+            match sig_res {
+                .Ok(.Some(_sig)) => break,
+                .Ok(.None) => {
+                    pool.maintain()
+                    pool.flush_closed_tunnels()
+                    pool.flush_tor_rotations()
+                    if !inv_path.is_empty() {
+                        let _ = try pool.save_inventory(inv_path)
+                    }
+                }
+                .Err(e) => {
+                    if e.is_interrupted() { continue }
+                    break
+                }
+            }
+        }
+
+        log_info(log_lv, "shutdown signal received, draining...")
+        egress.proxy_core.ShutdownHandle.trigger(move sh_handle)
+        tasks.drain_with { move tk => std.tasks.Task.join_ok(move tk) }
+    }
+
+    if !inv_path.is_empty() {
+        let _ = try pool.save_inventory(inv_path)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level CLI Dispatcher
+// ---------------------------------------------------------------------------
+
+/// Runs the `global-egress` CLI with `args` (excluding `argv[0]`).
+pub fn run(
+    args: Vec<str>,
+) needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Dns,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Signals,
+    std.tasks.Tasks,
+    std.os.Libc,
+    egress.native.CoreNative,
+    egress.wgtunnel.WgNative,
+    egress.tor.TorNative,
+    egress.async_dial.AsyncNative,
+} fails { CliError } {
+    if args.is_empty() {
+        print_usage()
+        fail cli_err("missing command")
+    }
+    let cmd: str = args[0]
+    let rest: [str] = args.view_of()[1u64..args.len()]
+
+    if cmd == "import" {
+        cmd_import(rest)?
+        return
+    }
+    if cmd == "inspect" {
+        cmd_inspect(rest)?
+        return
+    }
+    if cmd == "relays" {
+        cmd_relays(rest)?
+        return
+    }
+    if cmd == "nordvpn" {
+        cmd_nordvpn(rest)?
+        return
+    }
+    if cmd == "tor" {
+        cmd_tor(rest)?
+        return
+    }
+    if cmd == "probe" {
+        cmd_probe(rest)?
+        return
+    }
+    if cmd == "serve" {
+        cmd_serve(rest)?
+        return
+    }
+    if cmd == "healthcheck" {
+        cmd_healthcheck(rest)?
+        return
+    }
+    if cmd == "bench-micro" {
+        cmd_bench_micro(rest)?
+        return
+    }
+    if cmd == "version" || cmd == "-v" || cmd == "--version" {
+        write_stdout_line("global-egress $VERSION")
+        return
+    }
+    if cmd == "help" || cmd == "-h" || cmd == "--help" {
+        print_usage()
+        return
+    }
+    print_usage()
+    fail cli_err("unknown command \"$cmd\"")
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "CLI flag parser supports single/double dash, equals, bool flags, and help" {
+    let a1: Vec<str> = ["-config", "/tmp/a.toml", "--reactors=4", "-json"]
+    let f1: Flags = parse_flags(a1.view_of(), ["json"], false)?
+    assert f1.get("config") == .Some("/tmp/a.toml")
+    assert f1.get("reactors") == .Some("4")
+    assert f1.flag("json")
+
+    let a2: Vec<str> = ["--json=false", "--scale", "2"]
+    let f2: Flags = parse_flags(a2.view_of(), ["json"], false)?
+    assert !f2.flag("json")
+    assert f2.get("scale") == .Some("2")
+
+    let a3: Vec<str> = ["--help"]
+    assert (try parse_flags(a3.view_of(), [], false)) is .Err(CliError { is_help: true, .. })
+
+    let a4: Vec<str> = ["-config"]
+    assert (try parse_flags(a4.view_of(), [], false)) is .Err(CliError { is_help: false, .. })
+}
+
+test "reactor budget gives socks5/http up to 8 and control up to 4 reactors" {
+    assert compute_reactor_budgets(1u64, 254u64, true, true, true, 0u64) == (1u64, 1u64, 1u64)
+    assert compute_reactor_budgets(2u64, 254u64, true, true, true, 0u64) == (2u64, 2u64, 2u64)
+    assert compute_reactor_budgets(4u64, 254u64, true, true, true, 0u64) == (4u64, 4u64, 4u64)
+    assert compute_reactor_budgets(8u64, 254u64, true, true, true, 0u64) == (8u64, 8u64, 4u64)
+    assert compute_reactor_budgets(32u64, 382u64, true, true, true, 0u64) == (8u64, 8u64, 4u64)
+    assert compute_reactor_budgets(8u64, 12u64, true, true, true, 0u64) == (2u64, 2u64, 2u64)
+    assert compute_reactor_budgets(8u64, 254u64, true, false, false, 0u64) == (8u64, 0u64, 0u64)
+    assert compute_reactor_budgets(8u64, 254u64, true, true, true, 6u64) == (6u64, 6u64, 6u64)
+    assert compute_reactor_budgets(8u64, 254u64, true, true, true, 16u64) == (8u64, 8u64, 8u64)
+}
+
+test "healthcheck URL validator accepts http/https and live OpenSSL probe succeeds" {
+    assert validate_healthcheck_url("http://127.0.0.1:8080/healthz")? == "http://127.0.0.1:8080/healthz"
+    assert validate_healthcheck_url("https://[::1]:9090")? == "https://[::1]:9090"
+    assert (try validate_healthcheck_url("ftp://127.0.0.1:8080/healthz")).is_err()
+    assert (try validate_healthcheck_url("http:///healthz")).is_err()
+
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        egress.native.CoreNative,
+        egress.wgtunnel.WgNative,
+        egress.tor.TorNative,
+        egress.async_dial.AsyncNative,
+    } {
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 32i32 },
+        )?
+        let port: u16 = match (try std.sys.Net.local_port(listener)) {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            }
+        }
+
+        let sc: egress.config.Socks5ProviderConfig = egress.config.Socks5ProviderConfig {
+            url: "socks5h://u:p@127.0.0.1:19001",
+            scheme: "socks5h",
+            host: "127.0.0.1",
+            port: 19001u16,
+            host_port: "127.0.0.1:19001",
+            username: "u",
+            password: "p",
+            country: "de",
+            city: "de-fra",
+            sessions: 1u64,
+        }
+        let specs: Vec<egress.pool.SlotSpec> = egress.pool.specs_from_direct_socks("hc", sc)
+        let pool: egress.pool.Pool = egress.pool.Pool.new_with_specs(move specs, [], egress.pool.PoolOptions.default())
+        let opts: egress.control.ControlOptions = egress.control.ControlOptions.new(
+            move pool,
+            egress.netguard.IpAllowlist.from_nets([]),
+            "hc-secret",
+            VERSION,
+            std.sys.Clock.wall().ns,
+            std.sys.Clock.now(),
+        )
+        let (sh_handle, sh_token): (egress.proxy_core.ShutdownHandle, egress.proxy_core.ShutdownToken) = egress.proxy_core.shutdown_pair()
+        let job_ch: std.sync.Channel<TestControlFdJob> = std.sync.Channel.unbounded<TestControlFdJob>()
+        defer std.sync.Channel.close_drain<TestControlFdJob>(move job_ch) { move j => TestControlFdJob.release(move j) }
+        enqueue_test_ctrl_job(job_ch, TestControlFdJob {
+            listener: move listener,
+            opts: move opts,
+            shutdown: move sh_token,
+        })
+
+        scope {
+            let srv = fork {
+                if job_ch.try_recv() is .Ok(job) {
+                    let TestControlFdJob { listener: j_fd, opts: j_opts, shutdown: j_sh } = move job
+                    let _ = try egress.control.serve_control_fd(move j_fd, move j_opts, move j_sh)
+                }
+            }
+            defer std.tasks.Task.join_ok(move srv)
+            defer egress.proxy_core.ShutdownHandle.trigger(move sh_handle)
+
+            let ok_code: u16 = probe_healthcheck("http://127.0.0.1:$port/healthz", "hc-secret", 2_000_000_000u64)?
+            assert ok_code == 200u16
+            let unauth_code: u16 = probe_healthcheck("http://127.0.0.1:$port/healthz", "wrong", 2_000_000_000u64)?
+            assert unauth_code == 401u16
+        }
+    }
+}

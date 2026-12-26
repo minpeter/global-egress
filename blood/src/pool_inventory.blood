@@ -1,0 +1,584 @@
+/// Inventory JSON schema v2 persistence, public-IP response parsing, and
+/// snapshot view types for `/v1/stats`, `/v1/slots`, `/v1/providers`, and `/v1/country-acquisitions`.
+///
+/// Exact port of Rust `src/pool/inventory.rs` (`egress.pool`).
+namespace egress.pool
+
+/// On-disk inventory JSON schema version (matches Rust `version: 2`).
+pub const INVENTORY_SCHEMA_VERSION: u32 = 2u32
+
+/// Public view of one slot exposed at `GET /v1/slots`.
+@derive(Eq, Show)
+pub struct SlotInfo {
+    pub id: str,
+    pub provider: str = "",
+    pub country: str = "",
+    pub city: str = "",
+    pub kind: str,
+    pub target: str,
+    pub rotating: bool = false,
+    pub open: bool = false,
+    pub leases: u64 = 0,
+    pub public_ip: str = "",
+    pub ip_checked_at: Option<str> = .None,
+    pub failures: u64 = 0,
+    pub bytes_sent: u64 = 0,
+    pub bytes_received: u64 = 0,
+    pub last_error: str = "",
+    pub disabled_until: Option<str> = .None,
+    pub cooldowns: u64 = 0,
+}
+
+/// Custom `std.Json` serializer matching Rust `serde(skip_serializing_if = ...)` on `SlotInfo`
+/// (omits empty strings, `None` timestamps, and zero `failures`/`bytes_*`/`cooldowns`).
+impl std.Json for SlotInfo {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"id\":")
+        std.Json.to_json(x.id, mut out, mut at)
+        if !x.provider.is_empty() {
+            std.json.put(mut out, mut at, ",\"provider\":")
+            std.Json.to_json(x.provider, mut out, mut at)
+        }
+        if !x.country.is_empty() {
+            std.json.put(mut out, mut at, ",\"country\":")
+            std.Json.to_json(x.country, mut out, mut at)
+        }
+        if !x.city.is_empty() {
+            std.json.put(mut out, mut at, ",\"city\":")
+            std.Json.to_json(x.city, mut out, mut at)
+        }
+        std.json.put(mut out, mut at, ",\"kind\":")
+        std.Json.to_json(x.kind, mut out, mut at)
+        std.json.put(mut out, mut at, ",\"target\":")
+        std.Json.to_json(x.target, mut out, mut at)
+        std.json.put(mut out, mut at, ",\"rotating\":")
+        std.Json.to_json(x.rotating, mut out, mut at)
+        std.json.put(mut out, mut at, ",\"open\":")
+        std.Json.to_json(x.open, mut out, mut at)
+        std.json.put(mut out, mut at, ",\"leases\":")
+        std.Json.to_json(x.leases, mut out, mut at)
+        if !x.public_ip.is_empty() {
+            std.json.put(mut out, mut at, ",\"public_ip\":")
+            std.Json.to_json(x.public_ip, mut out, mut at)
+        }
+        if x.ip_checked_at is .Some(ts) {
+            std.json.put(mut out, mut at, ",\"ip_checked_at\":")
+            std.Json.to_json(ts, mut out, mut at)
+        }
+        if x.failures != 0 {
+            std.json.put(mut out, mut at, ",\"failures\":")
+            std.Json.to_json(x.failures, mut out, mut at)
+        }
+        if x.bytes_sent != 0 {
+            std.json.put(mut out, mut at, ",\"bytes_sent\":")
+            std.Json.to_json(x.bytes_sent, mut out, mut at)
+        }
+        if x.bytes_received != 0 {
+            std.json.put(mut out, mut at, ",\"bytes_received\":")
+            std.Json.to_json(x.bytes_received, mut out, mut at)
+        }
+        if !x.last_error.is_empty() {
+            std.json.put(mut out, mut at, ",\"last_error\":")
+            std.Json.to_json(x.last_error, mut out, mut at)
+        }
+        if x.disabled_until is .Some(ts) {
+            std.json.put(mut out, mut at, ",\"disabled_until\":")
+            std.Json.to_json(ts, mut out, mut at)
+        }
+        if x.cooldowns != 0 {
+            std.json.put(mut out, mut at, ",\"cooldowns\":")
+            std.Json.to_json(x.cooldowns, mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> SlotInfo fails { std.json.Bad } {
+        std.Json.from_json_at<SlotInfo>(bytes, mut at, 0)?
+    }
+    fn from_json_at(_bytes: [u8], mut at: u64, _depth: u64) -> SlotInfo fails { std.json.Bad } {
+        fail std.json.Bad {
+            at,
+            field: .None,
+            expected: "SlotInfo (serialize-only)",
+            found: .End,
+        }
+    }
+    fn absent() -> SlotInfo fails { std.json.Bad } {
+        fail std.json.Bad {
+            at: 0,
+            field: .None,
+            expected: "SlotInfo",
+            found: .Missing,
+        }
+    }
+}
+
+/// Filter parameters for `GET /v1/slots`.
+@derive(Eq, Show)
+pub struct SlotFilter {
+    pub provider: str = "",
+    pub country: str = "",
+    pub city: str = "",
+    pub open_only: bool = false,
+    pub with_ip: bool = false,
+}
+
+/// Default unfiltered `SlotFilter`.
+pub fn SlotFilter.empty() -> SlotFilter {
+    SlotFilter {}
+}
+
+/// Summary of one configured provider and its declared capabilities (`GET /v1/providers`).
+@derive(Eq, Show, std.Json)
+pub struct ProviderInfo {
+    pub id: str,
+    pub kind: str,
+    pub slots: u64,
+    pub known_ips: u64,
+    pub unique_ips: u64,
+    pub capabilities: egress.config.ProviderCapabilities,
+}
+
+/// Pool summary exposed at `GET /v1/stats`.
+@derive(Eq, Show, std.Json)
+pub struct Stats {
+    pub slots: u64,
+    pub open_tunnels: u64,
+    pub active_leases: u64,
+    pub disabled_slots: u64,
+    pub slots_with_known_ip: u64,
+    pub unique_public_ips: u64,
+    pub countries: u64,
+    pub cities: u64,
+    pub providers: u64,
+    pub sticky_sessions: u64,
+    pub unique_batches: u64,
+    pub max_active: u64,
+    pub entries: u64,
+    pub entries_open: u64,
+    pub max_conns_per_exit: u64,
+    pub max_concurrent_conns: u64,
+    pub refused_busy: u64,
+    pub new_tunnels_used: u64,
+    pub new_tunnel_budget: u64,
+    pub new_tunnel_window: str,
+    pub acquisitions: u64,
+    pub rotations: u64,
+    pub reports: u64,
+    pub failures: u64,
+    pub bytes_sent_total: u64,
+    pub bytes_received_total: u64,
+}
+
+/// Per-country acquisition counter exposed at `GET /v1/country-acquisitions`.
+@derive(Eq, Show, std.Json)
+pub struct CountryAcquisition {
+    pub country: str,
+    pub acquisitions: u64,
+}
+
+/// Result of a public-IP probe (`global-egress probe`).
+@derive(Eq, Show, std.Json)
+pub struct ProbeResult {
+    pub slot: str,
+    @std.Json(omit_empty: true)
+    pub country: str = "",
+    @std.Json(omit_empty: true)
+    pub city: str = "",
+    pub endpoint: str,
+    @std.Json(omit_empty: true)
+    pub public_ip: str = "",
+    pub latency_ms: u64 = 0,
+    @std.Json(omit_empty: true)
+    pub error: str = "",
+}
+
+// ---------------------------------------------------------------------------
+// Schema v2 Inventory JSON Types (100% compatible with Rust inventory.json)
+// ---------------------------------------------------------------------------
+
+/// Cached public IP entry for a single slot in `inventory.json`.
+@derive(Eq, Show, std.Json)
+pub struct InventoryIp {
+    pub public_ip: str,
+    pub checked_at: str,
+}
+
+/// Preferred exit record persisted under `health.<target>.preferred[]`.
+@derive(Eq, Show, std.Json)
+pub struct InventoryPreferred {
+    pub slot: str,
+    pub public_ip: str,
+    pub expires_at: str,
+}
+
+/// Per-target persisted health feedback (`preferred` exits and IP `cooldowns`).
+@derive(Eq, Show, std.Json)
+pub struct InventoryHealth {
+    @std.Json(omit_empty: true)
+    pub preferred: Vec<InventoryPreferred> = [],
+    @std.Json(omit_empty: true)
+    pub cooldowns: Map<str, str> = Map.new(),
+}
+
+/// On-disk inventory JSON file (schema version 2).
+@derive(Eq, Show, std.Json)
+pub struct InventoryFile {
+    pub version: u32 = INVENTORY_SCHEMA_VERSION,
+    pub saved_at: str,
+    @std.Json(omit_empty: true)
+    pub ip_check_url: str = "",
+    pub slots: Map<str, InventoryIp> = Map.new(),
+    @std.Json(omit_empty: true)
+    pub health: Map<str, InventoryHealth> = Map.new(),
+}
+
+/// Encodes an `InventoryFile` as pretty-printed JSON (2-space indent) matching Rust `serde_json::to_vec_pretty`.
+pub fn encode_inventory_json(file: InventoryFile) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    std.json.encode_pretty_into(file, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut buf)
+    buf.to_str() ?? "{}"
+}
+
+/// Decodes a schema v2 `InventoryFile` JSON string.
+pub fn decode_inventory_json(raw: str) -> InventoryFile fails { PoolError } {
+    try {
+        std.json.decode<InventoryFile>(raw)?
+    } catch {
+        std.json.Bad { at, expected, .. } => fail PoolError.InvalidInput {
+            msg: "invalid inventory JSON at byte $at (expected $expected)",
+        },
+    }
+}
+
+/// Atomically writes `file` to `path` (creating parent directories if needed) via `std.sys.Fs`.
+pub fn write_inventory_file(path: str, file: InventoryFile) needs { std.sys.Fs } fails { PoolError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if parent_opt is .Some(dir) && !dir.is_empty() {
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+        } catch {
+            std.sys.IoError { .. } => fail PoolError.Upstream {
+                msg: "failed to create inventory parent directory",
+            },
+        }
+    }
+    let body: str = encode_inventory_json(file)
+    try {
+        std.sys.write_text(path, body)?
+    } catch {
+        std.sys.IoError { .. } => fail PoolError.Upstream {
+            msg: "failed to write inventory file",
+        },
+    }
+}
+
+/// Reads and decodes `path` via `std.sys.Fs`. Returns `.None` when the file does not exist.
+pub fn read_inventory_file(path: str) -> Option<InventoryFile> needs { std.sys.Fs } fails { PoolError } {
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound {
+            .None
+        } else {
+            fail PoolError.Upstream { msg: "failed to read inventory file" }
+        },
+        std.Malformed { .. } => fail PoolError.InvalidInput {
+            msg: "inventory file is not valid UTF-8",
+        },
+    }
+    match raw_opt {
+        .None => .None,
+        .Some(raw) => .Some(decode_inventory_json(raw)?),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public-IP Response Body Parser (plain IP or {"ip": "..."})
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct IpJsonBody {
+    ip: str,
+}
+
+/// Parses an HTTP IP-check response body containing either plain IP text or `{"ip":"..."}`.
+/// Matches Rust `src/pool/inventory.rs::parse_ip_body`.
+pub fn parse_ip_body(body: str) -> std.sys.IpAddr fails { PoolError } {
+    let trimmed: view str = body.trim_view()
+    if trimmed.is_empty() {
+        fail PoolError.InvalidInput { msg: "empty IP response" }
+    }
+    if trimmed.starts_with("{") {
+        let parsed: IpJsonBody = try {
+            std.json.decode<IpJsonBody>(trimmed.to_owned())?
+        } catch {
+            std.json.Bad { .. } => fail PoolError.InvalidInput {
+                msg: "invalid JSON IP response",
+            },
+        }
+        let ip_view: view str = parsed.ip.trim_view()
+        let ip: std.sys.IpAddr = try {
+            std.sys.IpAddr.parse(ip_view)?
+        } catch {
+            std.Malformed { .. } => fail PoolError.InvalidInput {
+                msg: "invalid IP in JSON response",
+            },
+        }
+        return ip
+    }
+    let ip: std.sys.IpAddr = try {
+        std.sys.IpAddr.parse(trimmed)?
+    } catch {
+        std.Malformed { .. } => fail PoolError.InvalidInput {
+            msg: "invalid IP response",
+        },
+    }
+    ip
+}
+
+/// Parsed HTTP/HTTPS IP-check endpoint `(use_tls, host, port, path_query)`.
+@derive(Eq, Show)
+pub struct IpCheckTarget {
+    pub use_tls: bool,
+    pub host: str,
+    pub port: u16,
+    pub path_query: str,
+}
+
+/// Parses an `http://` or `https://` IP-check URL into host, port, TLS flag, and path/query.
+pub fn parse_ip_check_url(raw: str) -> IpCheckTarget fails { PoolError } {
+    let trimmed: view str = raw.trim_view()
+    let use_tls: bool = false
+    let rest: view str = if egress.util.starts_with_ignore_ascii_case(trimmed, "https://") {
+        use_tls = true
+        trimmed[8u64..trimmed.len()]
+    } else if egress.util.starts_with_ignore_ascii_case(trimmed, "http://") {
+        use_tls = false
+        trimmed[7u64..trimmed.len()]
+    } else {
+        fail PoolError.InvalidInput { msg: "ip_check_url must start with http:// or https://" }
+    }
+    let r_bs: [u8] = rest
+    let slash: u64 = std.bytes.find_byte(r_bs, 0u64, r_bs.len(), '/')
+    let qmark: u64 = std.bytes.find_byte(r_bs, 0u64, r_bs.len(), '?')
+    let sep: u64 = if slash < qmark { slash } else { qmark }
+    let authority: view str = rest[0u64..sep]
+    let path_query: str = if sep < r_bs.len() {
+        if r_bs[sep] == '?' {
+            "/${rest[sep..r_bs.len()]}"
+        } else {
+            rest[sep..r_bs.len()].clone()
+        }
+    } else {
+        "/"
+    }
+    if authority.is_empty() {
+        fail PoolError.InvalidInput { msg: "ip_check_url missing host" }
+    }
+    let default_port: u16 = if use_tls { 443u16 } else { 80u16 }
+    let a_bs: [u8] = authority
+    let host: str = ""
+    let port: u16 = default_port
+    if a_bs[0] == '[' {
+        let rb: u64 = std.bytes.find_byte(a_bs, 1u64, a_bs.len(), ']')
+        if rb >= a_bs.len() {
+            fail PoolError.InvalidInput { msg: "ip_check_url malformed IPv6 literal" }
+        }
+        host = authority[1u64..rb].clone()
+        if rb + 1u64 < a_bs.len() {
+            if a_bs[rb + 1u64] != ':' {
+                fail PoolError.InvalidInput { msg: "ip_check_url invalid port separator" }
+            }
+            let p64: u64 = try {
+                std.num.parse_u64(authority[rb + 2u64..a_bs.len()])?
+            } catch {
+                _ => fail PoolError.InvalidInput { msg: "ip_check_url invalid port" },
+            }
+            if p64 == 0u64 || p64 > 65535u64 {
+                fail PoolError.InvalidInput { msg: "ip_check_url port out of range" }
+            }
+            port = p64.to_u16()
+        }
+    } else {
+        let colon: u64 = std.bytes.find_byte(a_bs, 0u64, a_bs.len(), ':')
+        if colon < a_bs.len() {
+            host = authority[0u64..colon].clone()
+            let p64: u64 = try {
+                std.num.parse_u64(authority[colon + 1u64..a_bs.len()])?
+            } catch {
+                _ => fail PoolError.InvalidInput { msg: "ip_check_url invalid port" },
+            }
+            if p64 == 0u64 || p64 > 65535u64 {
+                fail PoolError.InvalidInput { msg: "ip_check_url port out of range" }
+            }
+            port = p64.to_u16()
+        } else {
+            host = authority.to_owned()
+        }
+    }
+    if host.is_empty() {
+        fail PoolError.InvalidInput { msg: "ip_check_url missing host" }
+    }
+    IpCheckTarget {
+        use_tls,
+        host: move host,
+        port,
+        path_query: move path_query,
+    }
+}
+
+/// Fetches the observed public egress IP over an already-connected transport descriptor `fd`
+/// (TCP, SOCKS5, WireGuard socketpair, or Tor socketpair) using OpenSSL 3.x TLS when HTTPS.
+pub fn fetch_public_ip_over_fd(
+    fd: i32,
+    target: IpCheckTarget,
+    timeout_ms: i64,
+) -> std.sys.IpAddr needs { egress.native.CoreNative } fails { PoolError } {
+    let resp: egress.native.HttpResponse = try {
+        egress.native.http_get_over_fd(
+            fd,
+            target.use_tls,
+            target.host,
+            target.port,
+            target.path_query,
+            "global-egress",
+            timeout_ms,
+            65_536u64,
+        )?
+    } catch {
+        egress.native.NativeError { msg } => fail PoolError.Upstream { msg: "ip check failed: $msg" },
+    }
+    if resp.status < 200i32 || resp.status >= 300i32 {
+        fail PoolError.Upstream { msg: "ip check returned HTTP ${resp.status}" }
+    }
+    let text: str = try {
+        std.text.from_utf8(resp.body)?
+    } catch {
+        std.Malformed { .. } => fail PoolError.InvalidInput { msg: "ip check body is not valid UTF-8" },
+    }
+    parse_ip_body(text)?
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "parse_ip_body accepts plain IPv4/IPv6 and JSON objects" {
+    let a: std.sys.IpAddr = parse_ip_body(" 203.0.113.9 \n")?
+    assert a.text() == "203.0.113.9"
+
+    let b: std.sys.IpAddr = parse_ip_body("{\"ip\":\"198.51.100.42\",\"country\":\"JP\"}")?
+    assert b.text() == "198.51.100.42"
+
+    let c: std.sys.IpAddr = parse_ip_body("2001:db8::1\n")?
+    assert c.text() == "2001:db8::1"
+
+    assert (try parse_ip_body("")).is_err()
+    assert (try parse_ip_body("not-an-ip")).is_err()
+    assert (try parse_ip_body("{\"other\":\"1.2.3.4\"}")).is_err()
+}
+
+test "inventory schema v2 JSON round-trip and partial field defaults" {
+    let raw_rust_json: str = """
+{
+  "version": 2,
+  "saved_at": "2026-12-25T06:00:00Z",
+  "ip_check_url": "https://am.i.mullvad.net/ip",
+  "slots": {
+    "de-fra-001": {
+      "public_ip": "198.51.100.1",
+      "checked_at": "2026-12-25T05:59:00Z"
+    }
+  },
+  "health": {
+    "api.example.com": {
+      "preferred": [
+        {
+          "slot": "de-fra-001",
+          "public_ip": "198.51.100.1",
+          "expires_at": "2026-12-25T06:30:00Z"
+        }
+      ],
+      "cooldowns": {
+        "203.0.113.7": "2026-12-25T06:15:00Z"
+      }
+    }
+  }
+}
+"""
+    let decoded: InventoryFile = decode_inventory_json(raw_rust_json)?
+    assert decoded.version == 2u32
+    assert decoded.saved_at == "2026-12-25T06:00:00Z"
+    assert decoded.ip_check_url == "https://am.i.mullvad.net/ip"
+    assert decoded.slots.len() == 1
+    assert decoded.slots.get_view_str("de-fra-001") is .Some(ip_rec) && ip_rec.public_ip == "198.51.100.1"
+    assert decoded.health.len() == 1
+    assert decoded.health.get_view_str("api.example.com") is .Some(h)
+        && h.preferred.len() == 1
+        && h.cooldowns.len() == 1
+
+    let reencoded: str = encode_inventory_json(decoded)
+    let decoded2: InventoryFile = decode_inventory_json(reencoded)?
+    assert decoded == decoded2
+
+    // Minimal v2 file with omitted optional fields (`ip_check_url`, `health`).
+    let minimal: InventoryFile = decode_inventory_json(r#"{"version":2,"saved_at":"2026-12-25T06:00:00Z","slots":{}}"#)?
+    assert minimal.version == 2u32 && minimal.slots.is_empty() && minimal.health.is_empty()
+}
+
+test "SlotInfo JSON omits empty and zero optional fields like Rust" {
+    let info: SlotInfo = SlotInfo {
+        id: "jp-1",
+        provider: "mullvad",
+        country: "jp",
+        city: "",
+        kind: "direct-socks",
+        target: "127.0.0.1:9000",
+        rotating: false,
+        open: false,
+        leases: 0,
+        public_ip: "",
+        ip_checked_at: .None,
+        failures: 0,
+        bytes_sent: 0,
+        bytes_received: 0,
+        last_error: "",
+        disabled_until: .None,
+        cooldowns: 0,
+    }
+    let json: str = std.json.encode(info)
+    assert json.contains("\"id\":\"jp-1\"")
+    assert json.contains("\"leases\":0")
+    assert !json.contains("\"city\"")
+    assert !json.contains("\"public_ip\"")
+    assert !json.contains("\"failures\"")
+    assert !json.contains("\"bytes_sent\"")
+    assert !json.contains("\"cooldowns\"")
+}
+
+test "inventory file read/write round-trip on MemFs" {
+    provide { std.sys.MemFs } {
+        let missing: Option<InventoryFile> = read_inventory_file("/state/inventory.json")?
+        assert missing is .None
+
+        let slots: Map<str, InventoryIp> = Map.new()
+        slots.insert("us-1", InventoryIp {
+            public_ip: "198.51.100.10",
+            checked_at: "2026-12-25T06:00:00Z",
+        })
+        let inv: InventoryFile = InventoryFile {
+            version: INVENTORY_SCHEMA_VERSION,
+            saved_at: "2026-12-25T06:00:00Z",
+            ip_check_url: "https://am.i.mullvad.net/ip",
+            slots: move slots,
+            health: Map.new(),
+        }
+        write_inventory_file("/state/inventory.json", inv)?
+        let loaded: Option<InventoryFile> = read_inventory_file("/state/inventory.json")?
+        assert loaded is .Some(f) && f.slots.len() == 1
+    }
+}

@@ -1,0 +1,702 @@
+/// Parses egress selection directives encoded in the proxy username.
+/// Exact port of Rust `src/policy.rs` (`egress.policy`).
+///
+/// Grammar:
+///   `cc=jp|us;sess=job-1;ttl=600`
+///   `provider=tor;uniq=batch-7;bttl=15m;brecycle=1`
+///
+/// Exports:
+/// - Constants: `MAX_USERNAME_LEN`, `MAX_OPAQUE_TOKEN_LEN`, `NS_PER_US`, `NS_PER_MS`, `NS_PER_SEC`
+/// - `PolicyError { pub msg: str }`
+/// - `Policy` struct with `.empty()`, `.is_zero()`, `.to_string()`, `.log_string()`, `Policy.parse()`, `std.Show`
+/// - `is_safe_opaque_token(value: str) -> bool`
+/// - `is_ascii_country_code(value: str) -> bool`
+/// - `parse_go_duration(s: str) -> u64 fails { PolicyError }` (nanoseconds)
+/// - `format_go_duration(ns: u64) -> str`
+namespace egress.policy
+
+/// Maximum proxy username length accepted by `Policy.parse`.
+pub const MAX_USERNAME_LEN: u64 = 512
+
+/// Maximum opaque token length for `sess`, `slot`, `provider`, `uniq`, `health`, `city`.
+pub const MAX_OPAQUE_TOKEN_LEN: u64 = 128
+
+pub const NS_PER_US: u64 = 1_000
+pub const NS_PER_MS: u64 = 1_000_000
+pub const NS_PER_SEC: u64 = 1_000_000_000
+
+/// Largest whole-second value representable in `u64` nanoseconds (`u64::MAX / 1e9`).
+priv const MAX_DURATION_SECS: u64 = 18_446_744_073
+
+/// Error returned when a proxy username contains invalid policy directives.
+@derive(Eq, Show)
+pub struct PolicyError {
+    pub msg: str,
+}
+
+/// Parsed client egress selection request.
+@derive(Eq)
+pub struct Policy {
+    /// Explicit opt-in to unconstrained location selection (`any=1`).
+    pub any_exit: bool = false,
+    /// Sorted lowercase ISO-3166-1 alpha-2 country codes (`cc=jp|us`).
+    pub countries: Vec<str> = [],
+    /// Sorted lowercase `<country>-<city>` labels (`city=us-lax`).
+    pub cities: Vec<str> = [],
+    /// Pin selection to one specific slot ID (`slot=id`).
+    pub slot: str = "",
+    /// Pin selection to one configured provider ID (`provider=id`).
+    pub provider: str = "",
+    /// Sticky session name (`sess=name`).
+    pub session: str = "",
+    /// Override sticky session lifetime in nanoseconds (`ttl=600` or `ttl=10m`), `0` = default.
+    pub ttl_ns: u64 = 0,
+    /// Unique-IP batch name (`uniq=batch`).
+    pub unique_batch: str = "",
+    /// Override unique-IP batch lifetime in nanoseconds (`bttl=15m`), `0` = default.
+    pub batch_ttl_ns: u64 = 0,
+    /// Allow recycling oldest burned exit when a unique batch exhausts (`brecycle=1`).
+    pub recycle_batch: bool = false,
+    /// Destination/model health feedback scope (`health=scope`).
+    pub health_scope: str = "",
+    /// Explicit public IPs refused by the caller (`not=1.2.3.4|5.6.7.8`).
+    pub exclude_ips: Vec<std.sys.IpAddr> = [],
+}
+
+/// Constructs an empty/unconstrained policy.
+pub fn Policy.empty() -> Policy {
+    Policy {}
+}
+
+/// Reports whether the client expressed no directives at all.
+pub fn Policy.is_zero(p: Policy) -> bool {
+    !p.any_exit
+        && p.countries.is_empty()
+        && p.cities.is_empty()
+        && p.slot.is_empty()
+        && p.provider.is_empty()
+        && p.session.is_empty()
+        && p.ttl_ns == 0
+        && p.unique_batch.is_empty()
+        && p.batch_ttl_ns == 0
+        && !p.recycle_batch
+        && p.health_scope.is_empty()
+        && p.exclude_ips.is_empty()
+}
+
+/// Validates that `value` contains only safe opaque token characters (`[a-zA-Z0-9._-]`)
+/// and is between 1 and `MAX_OPAQUE_TOKEN_LEN` bytes.
+pub fn is_safe_opaque_token(value: str) -> bool {
+    let bs: [u8] = value
+    let n: u64 = bs.len()
+    if n == 0 || n > MAX_OPAQUE_TOKEN_LEN { return false }
+    for i in 0..n {
+        let b: u8 = bs[i]
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' {
+            return false
+        }
+    }
+    true
+}
+
+/// Reports whether `value` is a lowercase 2-letter ASCII country code.
+pub fn is_ascii_country_code(value: str) -> bool {
+    let bs: [u8] = value
+    bs.len() == 2 && std.text.is_ascii_lower(bs[0]) && std.text.is_ascii_lower(bs[1])
+}
+
+priv fn push_sep(mut out: std.bytes.Bytes) {
+    if !out.is_empty() {
+        out.push_byte(';')
+    }
+}
+
+priv fn render_policy_into(p: Policy, mut out: std.bytes.Bytes, include_sensitive: bool) {
+    if p.any_exit {
+        push_sep(mut out)
+        out.push_str("any=1")
+    }
+    if !p.countries.is_empty() {
+        push_sep(mut out)
+        out.push_str("cc=")
+        for i in 0..p.countries.len() {
+            if i > 0 { out.push_byte('|') }
+            out.push_str(p.countries[i])
+        }
+    }
+    if !p.cities.is_empty() {
+        push_sep(mut out)
+        out.push_str("city=")
+        for i in 0..p.cities.len() {
+            if i > 0 { out.push_byte('|') }
+            out.push_str(p.cities[i])
+        }
+    }
+    if !p.slot.is_empty() {
+        push_sep(mut out)
+        out.push_str("slot=")
+        out.push_str(p.slot)
+    }
+    if !p.provider.is_empty() {
+        push_sep(mut out)
+        out.push_str("provider=")
+        out.push_str(p.provider)
+    }
+    if !p.session.is_empty() {
+        push_sep(mut out)
+        out.push_str("sess=")
+        out.push_str(p.session)
+    }
+    if p.ttl_ns != 0 {
+        push_sep(mut out)
+        out.push_str("ttl=")
+        out.push_str(format_go_duration(p.ttl_ns))
+    }
+    if !p.unique_batch.is_empty() {
+        push_sep(mut out)
+        out.push_str("uniq=")
+        out.push_str(p.unique_batch)
+    }
+    if p.batch_ttl_ns != 0 {
+        push_sep(mut out)
+        out.push_str("bttl=")
+        out.push_str(format_go_duration(p.batch_ttl_ns))
+    }
+    if p.recycle_batch {
+        push_sep(mut out)
+        out.push_str("brecycle=1")
+    }
+    if include_sensitive {
+        if !p.health_scope.is_empty() {
+            push_sep(mut out)
+            out.push_str("health=")
+            out.push_str(p.health_scope)
+        }
+        for ip in p.exclude_ips {
+            push_sep(mut out)
+            out.push_str("not=")
+            out.push_str(ip.text())
+        }
+    }
+}
+
+/// Renders the canonical round-trip directive string (or `"(none)"` when empty).
+pub fn Policy.to_string(p: Policy) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    render_policy_into(p, mut out, true)
+    if out.is_empty() {
+        return "(none)"
+    }
+    out.to_str() ?? "(none)"
+}
+
+impl std.Show for Policy {
+    fn show(x: Self, mut s: str) {
+        s.push(x.to_string())
+    }
+}
+
+/// Renders a policy for operational logs without exposing excluded IPs or opaque health scope names.
+pub fn Policy.log_string(p: Policy) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    render_policy_into(p, mut out, false)
+    if !p.health_scope.is_empty() {
+        push_sep(mut out)
+        out.push_str("health=present")
+    }
+    if !p.exclude_ips.is_empty() {
+        push_sep(mut out)
+        out.push_str("not_count=")
+        out.push_u64(p.exclude_ips.len())
+    }
+    if out.is_empty() {
+        return "(none)"
+    }
+    out.to_str() ?? "(none)"
+}
+
+priv fn parse_bool_directive(key: str, value: str) -> bool fails { PolicyError } {
+    if egress.util.eq_ignore_ascii_case(value, "1")
+        || egress.util.eq_ignore_ascii_case(value, "true")
+        || egress.util.eq_ignore_ascii_case(value, "yes")
+        || egress.util.eq_ignore_ascii_case(value, "y")
+    {
+        return true
+    }
+    if egress.util.eq_ignore_ascii_case(value, "0")
+        || egress.util.eq_ignore_ascii_case(value, "false")
+        || egress.util.eq_ignore_ascii_case(value, "no")
+        || egress.util.eq_ignore_ascii_case(value, "n")
+    {
+        return false
+    }
+    fail PolicyError { msg: "policy: $key=\"$value\" is not a boolean" }
+}
+
+priv fn append_lower(mut dst: Vec<str>, key: str, value: str) fails { PolicyError } {
+    let bs: [u8] = value
+    let n: u64 = bs.len()
+    let added: u64 = 0
+    let pos: u64 = 0
+    while true {
+        let bar: u64 = std.bytes.find_byte(bs, pos, n, '|')
+        let seg: view str = value[pos..bar]
+        let trimmed: view str = seg.trim_view()
+        if !trimmed.is_empty() {
+            let lowered: str = std.text.ascii_lower_str(trimmed.to_owned())
+            dst.push(move lowered)
+            added += 1
+        }
+        if bar == n { break }
+        pos = bar + 1
+    }
+    if added == 0 {
+        fail PolicyError { msg: "policy: directive \"$key\" has an empty value" }
+    }
+}
+
+priv fn parse_ttl(name: str, value: str) -> u64 fails { PolicyError } {
+    let secs_opt: Option<i64> = try {
+        .Some(std.num.parse_i64(value)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    if secs_opt is .Some(secs) {
+        if secs < 0 {
+            fail PolicyError { msg: "policy: $name=\"$value\" must not be negative" }
+        }
+        let u: u64 = secs.to_u64()
+        if u > MAX_DURATION_SECS {
+            fail PolicyError { msg: "policy: $name=\"$value\" out of range" }
+        }
+        return u * NS_PER_SEC
+    }
+    try {
+        parse_go_duration(value)?
+    } catch {
+        PolicyError { .. } => fail PolicyError {
+            msg: "policy: $name=\"$value\" is neither seconds nor a duration",
+        },
+    }
+}
+
+/// Parses a Go-style non-negative duration string (`"10m"`, `"1h30m"`, `"500ms"`, `"0"`, `"24h"`)
+/// into nanoseconds (`u64`).
+pub fn parse_go_duration(s: str) -> u64 fails { PolicyError } {
+    let trimmed: view str = s.trim_view()
+    if trimmed.is_empty() {
+        fail PolicyError { msg: "empty duration" }
+    }
+    if trimmed == "0" {
+        return 0
+    }
+    let bs: [u8] = trimmed
+    if bs[0] == '-' {
+        fail PolicyError { msg: "negative duration" }
+    }
+    let start: u64 = if bs[0] == '+' { 1 } else { 0 }
+    let work: view str = trimmed[start..trimmed.len()]
+    let wbs: [u8] = work
+    let n: u64 = wbs.len()
+    if n == 0 {
+        fail PolicyError { msg: "invalid duration \"$work\"" }
+    }
+    let i: u64 = 0
+    let total_nanos: f64 = 0.0
+
+    while i < n {
+        let num_start: u64 = i
+        let has_digit: bool = false
+        while i < n && std.text.is_ascii_digit(wbs[i]) {
+            has_digit = true
+            i += 1
+        }
+        if i < n && wbs[i] == '.' {
+            i += 1
+            while i < n && std.text.is_ascii_digit(wbs[i]) {
+                has_digit = true
+                i += 1
+            }
+        }
+        if !has_digit {
+            fail PolicyError { msg: "invalid duration \"$work\"" }
+        }
+        let val: f64 = try {
+            std.num.parse_f64_bytes(wbs[num_start..i])?
+        } catch {
+            std.Malformed { .. } => fail PolicyError { msg: "invalid duration number in \"$work\"" },
+        }
+
+        let unit_start: u64 = i
+        while i < n && !std.text.is_ascii_digit(wbs[i]) && wbs[i] != '.' {
+            i += 1
+        }
+        let ulen: u64 = i - unit_start
+        let mult: f64 = if ulen == 1 {
+            let u0: u8 = wbs[unit_start]
+            if u0 == 's' {
+                1_000_000_000.0
+            } else if u0 == 'm' {
+                60_000_000_000.0
+            } else if u0 == 'h' {
+                3_600_000_000_000.0
+            } else if u0 == 'd' {
+                86_400_000_000_000.0
+            } else {
+                fail PolicyError { msg: "unknown duration unit in \"$work\"" }
+            }
+        } else if ulen == 2 {
+            let u0: u8 = wbs[unit_start]
+            let u1: u8 = wbs[unit_start + 1]
+            if u0 == 'n' && u1 == 's' {
+                1.0
+            } else if u0 == 'u' && u1 == 's' {
+                1_000.0
+            } else if u0 == 'm' && u1 == 's' {
+                1_000_000.0
+            } else {
+                fail PolicyError { msg: "unknown duration unit in \"$work\"" }
+            }
+        } else if ulen == 3 {
+            // UTF-8 for "µs" (U+00B5: C2 B5 73) or "μs" (U+03BC: CE BC 73).
+            let u0: u8 = wbs[unit_start]
+            let u1: u8 = wbs[unit_start + 1]
+            let u2: u8 = wbs[unit_start + 2]
+            if u2 == 's' && ((u0 == 0xc2u8 && u1 == 0xb5u8) || (u0 == 0xceu8 && u1 == 0xbcu8)) {
+                1_000.0
+            } else {
+                fail PolicyError { msg: "unknown duration unit in \"$work\"" }
+            }
+        } else {
+            fail PolicyError { msg: "unknown duration unit in \"$work\"" }
+        }
+        total_nanos += val * mult
+    }
+
+    if !total_nanos.is_finite() || total_nanos < 0.0 || total_nanos > 18446744073709551615.0 {
+        fail PolicyError { msg: "duration out of range: \"$work\"" }
+    }
+    total_nanos.round().to_u64()
+}
+
+/// Formats a nanosecond duration in compact Go-like notation (`10m0s`, `1h30m0s`, `500ms`).
+pub fn format_go_duration(ns: u64) -> str {
+    if ns == 0 { return "0s" }
+    if ns < NS_PER_US { return "${ns}ns" }
+    if ns < NS_PER_MS { return "${ns / NS_PER_US}us" }
+    if ns < NS_PER_SEC { return "${ns / NS_PER_MS}ms" }
+
+    let total_secs: u64 = ns / NS_PER_SEC
+    let sub_ms: u64 = (ns % NS_PER_SEC) / NS_PER_MS
+    let hours: u64 = total_secs / 3600
+    let rem1: u64 = total_secs % 3600
+    let mins: u64 = rem1 / 60
+    let secs: u64 = rem1 % 60
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24)
+    if hours > 0 {
+        out.push_u64(hours)
+        out.push_byte('h')
+    }
+    if hours > 0 || mins > 0 {
+        out.push_u64(mins)
+        out.push_byte('m')
+    }
+    out.push_u64(secs)
+    if sub_ms > 0 {
+        out.push_byte('.')
+        let d0: u8 = ((sub_ms / 100) % 10).to_u8() + '0'
+        let d1: u8 = ((sub_ms / 10) % 10).to_u8() + '0'
+        let d2: u8 = (sub_ms % 10).to_u8() + '0'
+        out.push_byte(d0)
+        if d2 != '0' {
+            out.push_byte(d1)
+            out.push_byte(d2)
+        } else if d1 != '0' {
+            out.push_byte(d1)
+        }
+    }
+    out.push_byte('s')
+    out.to_str() ?? "0s"
+}
+
+priv fn validate_policy(mut p: Policy) fails { PolicyError } {
+    if !p.session.is_empty() && !is_safe_opaque_token(p.session) {
+        fail PolicyError { msg: "policy: session contains unsafe characters" }
+    }
+    if !p.slot.is_empty() && !is_safe_opaque_token(p.slot) {
+        fail PolicyError { msg: "policy: slot contains unsafe characters" }
+    }
+    if !p.provider.is_empty() && !is_safe_opaque_token(p.provider) {
+        fail PolicyError { msg: "policy: provider contains unsafe characters" }
+    }
+    if !p.unique_batch.is_empty() && !is_safe_opaque_token(p.unique_batch) {
+        fail PolicyError { msg: "policy: unique batch contains unsafe characters" }
+    }
+    if !p.health_scope.is_empty() && !is_safe_opaque_token(p.health_scope) {
+        fail PolicyError { msg: "policy: health scope contains unsafe characters" }
+    }
+    for cc in p.countries {
+        if !is_ascii_country_code(cc) {
+            fail PolicyError { msg: "policy: cc=\"$cc\" is not a 2-letter country code" }
+        }
+    }
+    for city in p.cities {
+        if !is_safe_opaque_token(city) {
+            fail PolicyError { msg: "policy: city contains unsafe characters" }
+        }
+        if !city.contains("-") {
+            fail PolicyError { msg: "policy: city=\"$city\" should look like \"us-lax\"" }
+        }
+    }
+    if p.batch_ttl_ns != 0 && p.unique_batch.is_empty() {
+        fail PolicyError { msg: "policy: bttl requires uniq" }
+    }
+    if p.any_exit {
+        let conflicts: Vec<str> = []
+        if !p.countries.is_empty() { conflicts.push("cc") }
+        if !p.cities.is_empty() { conflicts.push("city") }
+        if !p.slot.is_empty() { conflicts.push("slot") }
+        if !conflicts.is_empty() {
+            let joined: str = std.text.join(conflicts, ", ")
+            fail PolicyError {
+                msg: "policy: any= means no location constraint, so it cannot be combined with $joined",
+            }
+        }
+    }
+    p.countries.sort()
+    p.cities.sort()
+}
+
+/// Parses a proxy username into a `Policy`.
+///
+/// Empty usernames or usernames without `=` (plain account names) yield an unconstrained policy.
+pub fn Policy.parse(username: str) -> Policy fails { PolicyError } {
+    let p: Policy = Policy.empty()
+    let trimmed: view str = username.trim_view()
+    let n: u64 = trimmed.len()
+    if n == 0 {
+        return p
+    }
+    if n > MAX_USERNAME_LEN {
+        fail PolicyError { msg: "policy: username too long ($n > $MAX_USERNAME_LEN)" }
+    }
+    let bs: [u8] = trimmed
+    if std.bytes.find_byte(bs, 0, n, '=') == n {
+        return p
+    }
+
+    let pos: u64 = 0
+    while true {
+        // Scan until next ';' or ',' or end of string.
+        let end: u64 = pos
+        while end < n && bs[end] != ';' && bs[end] != ',' {
+            end += 1
+        }
+        let field_raw: view str = trimmed[pos..end]
+        let field: view str = field_raw.trim_view()
+        if !field.is_empty() {
+            let fbs: [u8] = field
+            let fn_len: u64 = fbs.len()
+            let eq: u64 = std.bytes.find_byte(fbs, 0, fn_len, '=')
+            if eq == fn_len {
+                fail PolicyError { msg: "policy: directive \"$field\" is not key=value" }
+            }
+            let raw_key: view str = field[0..eq]
+            let raw_val: view str = field[eq + 1..fn_len]
+            let key_trimmed: view str = raw_key.trim_view()
+            let val: view str = raw_val.trim_view()
+            let key: str = std.text.ascii_lower_str(key_trimmed.to_owned())
+            if val.is_empty() {
+                fail PolicyError { msg: "policy: directive \"$key\" has an empty value" }
+            }
+
+            match key {
+                "any" => p.any_exit = parse_bool_directive(key, val)?,
+                "cc" | "country" => append_lower(mut p.countries, key, val)?,
+                "city" => append_lower(mut p.cities, key, val)?,
+                "slot" => p.slot = val.to_owned(),
+                "provider" => p.provider = val.to_owned(),
+                "sess" | "session" => p.session = val.to_owned(),
+                "ttl" => p.ttl_ns = parse_ttl("ttl", val)?,
+                "uniq" | "unique" => p.unique_batch = val.to_owned(),
+                "brecycle" => p.recycle_batch = parse_bool_directive(key, val)?,
+                "bttl" => {
+                    let ttl: u64 = parse_ttl("bttl", val)?
+                    if ttl == 0 {
+                        fail PolicyError { msg: "policy: bttl must be positive" }
+                    }
+                    p.batch_ttl_ns = ttl
+                }
+                "health" => p.health_scope = val.to_owned(),
+                "not" | "exclude" => {
+                    let vbs: [u8] = val
+                    let vn: u64 = vbs.len()
+                    let added: u64 = 0
+                    let ipos: u64 = 0
+                    while true {
+                        let bar: u64 = std.bytes.find_byte(vbs, ipos, vn, '|')
+                        let item_raw: view str = val[ipos..bar]
+                        let item: view str = item_raw.trim_view()
+                        if item.is_empty() {
+                            fail PolicyError { msg: "policy: directive \"$key\" contains an empty value" }
+                        }
+                        let addr: std.sys.IpAddr = try {
+                            std.sys.IpAddr.parse(item)?
+                        } catch {
+                            std.Malformed { .. } => fail PolicyError {
+                                msg: "policy: not=\"$item\" is not an IP address",
+                            },
+                        }
+                        p.exclude_ips.push(addr)
+                        added += 1
+                        if bar == vn { break }
+                        ipos = bar + 1
+                    }
+                    if added == 0 {
+                        fail PolicyError { msg: "policy: directive \"$key\" has an empty value" }
+                    }
+                }
+                _ => fail PolicyError { msg: "policy: unknown directive \"$key\"" },
+            }
+        }
+        if end == n { break }
+        pos = end + 1
+    }
+
+    validate_policy(mut p)?
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "parses plain and empty usernames" {
+    assert Policy.parse("")?.is_zero()
+    assert Policy.parse("   ")?.is_zero()
+    assert Policy.parse("plainuser")?.is_zero()
+    assert Policy.empty().to_string() == "(none)"
+    assert Policy.empty().log_string() == "(none)"
+}
+
+test "round trips full policy and redacts logs" {
+    let pol: Policy = Policy.parse(
+        "cc=us|jp;city=us-lax;provider=tor;sess=job-1;ttl=600;uniq=b1;bttl=15m;brecycle=1;health=openai;not=1.2.3.4|5.6.7.8",
+    )?
+    assert pol.countries.len() == 2 && pol.countries[0] == "jp" && pol.countries[1] == "us"
+    assert pol.cities.len() == 1 && pol.cities[0] == "us-lax"
+    assert pol.provider == "tor"
+    assert pol.session == "job-1"
+    assert pol.ttl_ns == 600 * NS_PER_SEC
+    assert pol.unique_batch == "b1"
+    assert pol.batch_ttl_ns == 900 * NS_PER_SEC
+    assert pol.recycle_batch
+    assert pol.health_scope == "openai"
+    assert pol.exclude_ips.len() == 2
+
+    let rendered: str = pol.to_string()
+    let reparsed: Policy = Policy.parse(rendered)?
+    assert pol == reparsed
+
+    let logged: str = pol.log_string()
+    assert !logged.contains("1.2.3.4")
+    assert !logged.contains("5.6.7.8")
+    assert !logged.contains("openai")
+    assert logged.contains("health=present")
+    assert logged.contains("not_count=2")
+
+    // Health-only and not-only log redaction must not prefix "(none);".
+    let sens_only: Policy = Policy.parse("health=secret;not=1.2.3.4")?
+    assert sens_only.log_string() == "health=present;not_count=1"
+}
+
+test "rejects invalid combinations and separator-only list values" {
+    assert (try Policy.parse("any=1;cc=jp")).is_err()
+    assert (try Policy.parse("bttl=5m")).is_err()
+    assert (try Policy.parse("bttl=0;uniq=b1")).is_err()
+    assert (try Policy.parse("unknown=1")).is_err()
+    assert (try Policy.parse("cc=usa")).is_err()
+    assert (try Policy.parse("city=tokyo")).is_err()
+    assert (try Policy.parse("sess=bad/name")).is_err()
+    assert (try Policy.parse("cc=jp;bare")).is_err()
+    assert (try Policy.parse("cc=|")).is_err()
+    assert (try Policy.parse("cc=||")).is_err()
+    assert (try Policy.parse("country= | ")).is_err()
+    assert (try Policy.parse("cc=jp;cc=|")).is_err()
+    assert (try Policy.parse("city=|")).is_err()
+    assert (try Policy.parse("city=||")).is_err()
+    assert (try Policy.parse("city= | | ")).is_err()
+    assert (try Policy.parse("not=|")).is_err()
+    assert (try Policy.parse("not=||")).is_err()
+    assert (try Policy.parse("exclude= | ")).is_err()
+    assert (try Policy.parse("not=1.2.3.4|")).is_err()
+
+    // > 512 byte username must fail without trapping.
+    let long_user: std.bytes.Bytes = std.bytes.Bytes.with_capacity(600)
+    long_user.push_str("sess=")
+    for _ in 0..520 { long_user.push_byte('a') }
+    assert (try Policy.parse(long_user.to_str()?)).is_err()
+}
+
+test "parses and formats Go durations" {
+    assert parse_go_duration("0")? == 0
+    assert parse_go_duration("24h")? == 86400 * NS_PER_SEC
+    assert parse_go_duration("1d")? == 86400 * NS_PER_SEC
+    assert parse_go_duration("1h30m")? == 5400 * NS_PER_SEC
+    assert parse_go_duration("750ms")? == 750 * NS_PER_MS
+    assert parse_go_duration("250us")? == 250 * NS_PER_US
+    assert parse_go_duration("250µs")? == 250 * NS_PER_US
+    assert parse_go_duration("500ns")? == 500
+    assert parse_go_duration("1.5s")? == 1500 * NS_PER_MS
+    assert (try parse_go_duration("-5s")).is_err()
+    assert (try parse_go_duration("")).is_err()
+    assert (try parse_go_duration("10x")).is_err()
+
+    assert format_go_duration(0) == "0s"
+    assert format_go_duration(500) == "500ns"
+    assert format_go_duration(250 * NS_PER_US) == "250us"
+    assert format_go_duration(750 * NS_PER_MS) == "750ms"
+    assert format_go_duration(600 * NS_PER_SEC) == "10m0s"
+    assert format_go_duration(5400 * NS_PER_SEC) == "1h30m0s"
+    assert format_go_duration(1500 * NS_PER_MS) == "1.5s"
+    assert format_go_duration(1050 * NS_PER_MS) == "1.05s"
+    assert format_go_duration(1005 * NS_PER_MS) == "1.005s"
+}
+
+test "M1_policy_usernames full microbench vector suite" {
+    let valid: [str; 10] = [
+        "",
+        "plainuser",
+        "any=1",
+        "cc=de",
+        "cc=jp|us|de;sess=job-42;ttl=600",
+        "provider=mullvad;city=us-lax|de-fra;sess=crawl-01;ttl=1h30m",
+        "provider=tor;cc=de;uniq=batch-7;bttl=15m;brecycle=1",
+        "cc=us|jp;city=us-lax;provider=tor;sess=job-1;ttl=600;uniq=b1;bttl=15m;brecycle=1;health=openai;not=1.2.3.4|5.6.7.8",
+        "slot=jp-tyo-wg-socks5-201;health=api.example.com;not=198.51.100.1|198.51.100.2|203.0.113.5",
+        "country=GB|FR|NL;session=sticky_99;ttl=750ms;unique=u_batch_3;bttl=24h",
+    ]
+    for u in valid {
+        let pol: Policy = Policy.parse(u)?
+        let disp: str = pol.to_string()
+        let _ = pol.log_string()
+        if !pol.is_zero() {
+            let re: Policy = Policy.parse(disp)?
+            assert pol == re
+        }
+    }
+
+    let invalid: [str; 6] = [
+        "any=1;cc=jp",
+        "bttl=5m",
+        "unknown=1",
+        "cc=usa",
+        "city=tokyo",
+        "sess=bad/name",
+    ]
+    for u in invalid {
+        assert (try Policy.parse(u)).is_err()
+    }
+}

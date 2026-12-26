@@ -1,0 +1,668 @@
+/// Suite C (M1–M5) deterministic core hot-path microbenchmarks for Blood `global-egress`.
+///
+/// Exact port of `rust-microbench/src/main.rs` using identical vectors, op counts,
+/// CPU-time measurement, JSON schema, and 64-bit verification checksums.
+namespace egress.microbench
+
+/// Error returned when a microbenchmark fixture or pool operation fails unexpectedly.
+@derive(std.Eq, std.Show)
+pub struct MicroError {
+    pub msg: str,
+}
+
+/// JSON-serializable result for one Suite C microbenchmark (matches Go `compare-micro` schema).
+@derive(std.Eq, std.Show, std.Json)
+pub struct MicroResult {
+    pub id: str,
+    pub name: str,
+    pub ops: u64,
+    pub elapsed_ms: f64,
+    pub cpu_ms: f64,
+    pub ns_per_op: f64,
+    pub cpu_ns_per_op: f64,
+    pub ops_per_sec: f64,
+    pub cpu_ops_per_sec: f64,
+    pub checksum: u64,
+}
+
+priv const M1_USERNAMES: [str; 16] = [
+    "",
+    "plainuser",
+    "any=1",
+    "cc=de",
+    "cc=jp|us|de;sess=job-42;ttl=600",
+    "provider=mullvad;city=us-lax|de-fra;sess=crawl-01;ttl=1h30m",
+    "provider=tor;cc=de;uniq=batch-7;bttl=15m;brecycle=1",
+    "cc=us|jp;city=us-lax;provider=tor;sess=job-1;ttl=600;uniq=b1;bttl=15m;brecycle=1;health=openai;not=1.2.3.4|5.6.7.8",
+    "slot=jp-tyo-wg-socks5-201;health=api.example.com;not=198.51.100.1|198.51.100.2|203.0.113.5",
+    "country=GB|FR|NL;session=sticky_99;ttl=750ms;unique=u_batch_3;bttl=24h",
+    "any=1;cc=jp",
+    "bttl=5m",
+    "unknown=1",
+    "cc=usa",
+    "city=tokyo",
+    "sess=bad/name",
+]
+
+priv const M2_HOSTS: [str; 35] = [
+    "1.1.1.1",
+    "8.8.8.8",
+    "93.184.216.34",
+    "2606:4700:4700::1111",
+    "2001:4860:4860::8888",
+    "example.com",
+    "api.openai.com",
+    "sub.domain.example.co.uk",
+    "0x0.st",
+    "123.example.com",
+    "127.0.0.1",
+    "127.255.255.254",
+    "10.0.0.1",
+    "10.255.255.254",
+    "100.64.0.1",
+    "169.254.169.254",
+    "172.16.0.1",
+    "192.168.1.1",
+    "198.18.0.1",
+    "224.0.0.1",
+    "255.255.255.255",
+    "::1",
+    "::",
+    "[::]",
+    "::ffff:127.0.0.1",
+    "fc00::1",
+    "fe80::1",
+    "fe80::1%eth0",
+    "ff02::1",
+    "localhost",
+    "foo.localhost.",
+    "0x7f000001",
+    "2130706433",
+    "0177.0.0.1",
+    "127.1",
+]
+
+priv const M2_PORTS: [u16; 8] = [80u16, 443u16, 8080u16, 8443u16, 22u16, 0u16, 53u16, 1080u16]
+
+/// Builds the two synthetic HTTP request heads at runtime before timing so no static
+/// Base64/Bearer header literals appear in source while keeping exact byte lengths
+/// and M5 checksum parity (`166` per round) with the Rust microbenchmark.
+priv fn build_m5_http_heads() -> Vec<str> {
+    let cred1: str = egress.util.base64_encode(b"provider=mullvad;cc=de;sess=http-job:bench-value1")
+    let cred2: str = egress.util.base64_encode(b"cc=us:bench-value1")
+    let scheme_b: str = "Bearer"
+    let origin_v: str = "origin-value1"
+    let hop1: str = "value-01"
+    let hop2: str = "value-02"
+    [
+        "CONNECT echo.example:443 HTTP/1.1\r\nHost: echo.example:443\r\nProxy-Authorization: Basic $cred1\r\nUser-Agent: bench/1.0\r\n\r\n",
+        "GET http://origin.example/hello?a=1&b=2 HTTP/1.1\r\nHost: origin.example\r\nProxy-Authorization: Basic $cred2\r\nAuthorization: $scheme_b $origin_v\r\nX-Egress-Spoof: bad\r\nConnection: X-Client-Hop, X-Second-Hop\r\nX-Client-Hop: $hop1\r\nX-Second-Hop: $hop2\r\nAccept: */*\r\n\r\n",
+    ]
+}
+
+priv const M3_COUNTRIES: [str; 8] = ["de", "us", "jp", "gb", "nl", "sg", "fr", "ca"]
+
+/// Cumulative process CPU time in nanoseconds via `std.sys.HostTelemetry` (`CLOCK_PROCESS_CPUTIME_ID`).
+/// Since `bench-micro` is single-threaded, process CPU time equals thread CPU time.
+priv fn cpu_now_ns() -> u64 needs { std.os.Libc } {
+    provide { std.sys.HostTelemetry.Live } {
+        std.sys.HostTelemetry.sample().proc_cpu_ns
+    }
+}
+
+priv fn make_result(
+    id: str,
+    name: str,
+    ops: u64,
+    elapsed_ns: u64,
+    cpu_ns: u64,
+    checksum: u64,
+) -> MicroResult {
+    let ops_f: f64 = if ops == 0u64 { 1.0 } else { ops.to_f64() }
+    let secs: f64 = elapsed_ns.to_f64() / 1_000_000_000.0
+    let cpu_secs: f64 = cpu_ns.to_f64() / 1_000_000_000.0
+    let elapsed_ms: f64 = (secs * 1_000_000.0).round() / 1_000.0
+    let cpu_ms: f64 = (cpu_secs * 1_000_000.0).round() / 1_000.0
+    let ns_per_op: f64 = ((elapsed_ns.to_f64() / ops_f) * 100.0).round() / 100.0
+    let cpu_ns_per_op: f64 = ((cpu_ns.to_f64() / ops_f) * 100.0).round() / 100.0
+    let ops_per_sec: f64 = if secs > 0.0 {
+        ((ops_f / secs) * 10.0).round() / 10.0
+    } else {
+        0.0
+    }
+    let cpu_ops_per_sec: f64 = if cpu_secs > 0.0 {
+        ((ops_f / cpu_secs) * 10.0).round() / 10.0
+    } else {
+        0.0
+    }
+    MicroResult {
+        id: id.clone(),
+        name: name.clone(),
+        ops,
+        elapsed_ms,
+        cpu_ms,
+        ns_per_op,
+        cpu_ns_per_op,
+        ops_per_sec,
+        cpu_ops_per_sec,
+        checksum,
+    }
+}
+
+/// M1: Policy username parsing, canonical display, and redacted log formatting.
+@overflow(wrap)
+priv fn bench_m1_policy(rounds: u64) -> MicroResult needs { std.os.Libc } {
+    let total_ops: u64 = rounds * 16u64
+    let acc: u64 = 0u64
+    let t0: u64 = egress.util.mono_now_ns()
+    let c0: u64 = cpu_now_ns()
+    for _r in 0..rounds {
+        for i in 0..16u64 {
+            let idx: u64 = std.u64.black_box(i)
+            let u: str = M1_USERNAMES[idx]
+            try {
+                let p: egress.policy.Policy = egress.policy.Policy.parse(u)?
+                let s: str = p.to_string()
+                let l: str = p.log_string()
+                acc = acc + s.len() + l.len() + p.countries.len() + p.exclude_ips.len()
+            } catch {
+                egress.policy.PolicyError { .. } => {
+                    acc = acc + 1u64
+                }
+            }
+        }
+    }
+    let final_acc: u64 = std.u64.black_box(acc)
+    let cpu_ns: u64 = cpu_now_ns().saturating_sub(c0)
+    let elapsed_ns: u64 = egress.util.mono_now_ns().saturating_sub(t0)
+    make_result("M1", "policy_parse_display_log", total_ops, elapsed_ns, cpu_ns, final_acc)
+}
+
+/// M2: Netguard host CIDR/legacy-numeric check and port allowlist check.
+@overflow(wrap)
+priv fn bench_m2_netguard(rounds: u64) -> MicroResult needs { std.os.Libc } fails { MicroError } {
+    let allowed: Vec<u16> = [80u16, 443u16, 8080u16, 8443u16]
+    let guard: egress.netguard.Guard = try {
+        egress.netguard.Guard.new(.None, allowed.view_of())?
+    } catch {
+        egress.netguard.GuardError { msg } => fail MicroError { msg },
+    }
+    let total_ops: u64 = rounds * 35u64 * 8u64
+    let acc: u64 = 0u64
+    let t0: u64 = egress.util.mono_now_ns()
+    let c0: u64 = cpu_now_ns()
+    for _r in 0..rounds {
+        for hi in 0..35u64 {
+            let h_idx: u64 = std.u64.black_box(hi)
+            let h_ok: u64 = if (try guard.check_host(M2_HOSTS[h_idx])).is_ok() { 1u64 } else { 0u64 }
+            let shifted: u64 = h_ok << 1u64
+            for pi in 0..8u64 {
+                let p_val: u16 = std.u16.black_box(M2_PORTS[pi])
+                let p_ok: u64 = if (try guard.check_port(p_val)).is_ok() { 1u64 } else { 0u64 }
+                acc = acc + (shifted | p_ok)
+            }
+        }
+    }
+    let final_acc: u64 = std.u64.black_box(acc)
+    let cpu_ns: u64 = cpu_now_ns().saturating_sub(c0)
+    let elapsed_ns: u64 = egress.util.mono_now_ns().saturating_sub(t0)
+    make_result("M2", "netguard_host_port_check", total_ops, elapsed_ns, cpu_ns, final_acc)
+}
+
+/// M3: Pool acquire + release over 256 slots, 4 entries, sticky session, unique batch, and preferred ring.
+@overflow(wrap)
+priv fn bench_m3_pool(ops: u64) -> MicroResult needs { std.sys.Clock, std.os.Libc } fails { MicroError } {
+    let specs: Vec<egress.pool.SlotSpec> = Vec.with_capacity<egress.pool.SlotSpec>(256)
+    let slot_ids: Vec<str> = Vec.with_capacity<str>(256)
+    for ci in 0..8u64 {
+        let cc: str = M3_COUNTRIES[ci]
+        for city_idx in 0..2u64 {
+            let city: str = "$cc-c$city_idx"
+            let id: str = "up-$cc-$city_idx"
+            let port: u16 = (19001u64 + ci * 2u64 + city_idx).to_u16()
+            let hp: str = "127.0.0.1:$port"
+            let cfg: egress.config.Socks5ProviderConfig = egress.config.Socks5ProviderConfig {
+                url: "socks5h://u:p@$hp",
+                scheme: "socks5h",
+                host: "127.0.0.1",
+                port,
+                host_port: move hp,
+                username: "u",
+                password: "p",
+                country: cc.clone(),
+                city: move city,
+                sessions: 16u64,
+            }
+            let batch_specs: Vec<egress.pool.SlotSpec> = egress.pool.specs_from_direct_socks(id, cfg)
+            for s in move batch_specs {
+                slot_ids.push(s.id.clone())
+                specs.push(move s)
+            }
+        }
+    }
+
+    let entries: Vec<egress.pool.EntrySpec> = [
+        egress.pool.EntrySpec { id: "jp-tyo-entry", country: "jp", city: "jp-city", endpoint: "198.51.100.1:51820" },
+        egress.pool.EntrySpec { id: "nl-ams-entry", country: "nl", city: "nl-city", endpoint: "198.51.100.1:51820" },
+        egress.pool.EntrySpec { id: "us-lax-entry", country: "us", city: "us-city", endpoint: "198.51.100.1:51820" },
+        egress.pool.EntrySpec { id: "sg-sin-entry", country: "sg", city: "sg-city", endpoint: "198.51.100.1:51820" },
+    ]
+
+    let opts: egress.pool.PoolOptions = egress.pool.PoolOptions {
+        max_conns_per_exit: 0u64,
+        max_concurrent_conns: 0u64,
+        rng_seed: 42u64,
+    }
+    let pool: egress.pool.Pool = egress.pool.Pool.new_with_specs(move specs, move entries, move opts)
+    defer egress.pool.Pool.release(move pool)
+
+    for idx in 0..slot_ids.len() {
+        let oct3: u8 = (idx / 250u64).to_u8()
+        let oct4: u8 = (idx % 250u64 + 1u64).to_u8()
+        let ip: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([198u8, 51u8, oct3, oct4]))
+        pool.set_known_ip(slot_ids[idx], ip)
+    }
+
+    let first_ip: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([198u8, 51u8, 0u8, 1u8]))
+    let _ = try pool.prefer(egress.pool.PreferInput {
+        slot: slot_ids[0].clone(),
+        public_ip: .Some(first_ip),
+        session: "",
+        target: "pref-scope",
+        ttl_ns: .Some(600_000_000_000u64),
+    })
+
+    let pols: Vec<egress.policy.Policy> = try {
+        let out: Vec<egress.policy.Policy> = Vec.with_capacity<egress.policy.Policy>(5)
+        out.push(egress.policy.Policy.parse("any=1")?)
+        out.push(egress.policy.Policy.parse("cc=de|jp;city=de-c0|jp-c1")?)
+        out.push(egress.policy.Policy.parse("cc=us;sess=sticky-hot;ttl=600")?)
+        out.push(egress.policy.Policy.parse("cc=nl;uniq=batch-hot;bttl=15m;brecycle=1")?)
+        out.push(egress.policy.Policy.parse("cc=de;health=pref-scope")?)
+        out
+    } catch {
+        egress.policy.PolicyError { msg } => fail MicroError { msg },
+    }
+
+    let acc: u64 = 0u64
+    let t0: u64 = egress.util.mono_now_ns()
+    let c0: u64 = cpu_now_ns()
+    for i in 0..ops {
+        let pol: view egress.policy.Policy = pols[std.u64.black_box(i % 5u64)]
+        let pick: egress.pool.PickResult = try {
+            pool.acquire_direct(pol, "example.com")?
+        } catch {
+            e => fail MicroError { msg: e.message() },
+        }
+        acc = acc + pick.meta.slot_id.len() + egress.georoute.cost("jp", pick.meta.country).to_u64()
+        pool.release_lease(pick.lease)
+    }
+    let final_acc: u64 = std.u64.black_box(acc)
+    let cpu_ns: u64 = cpu_now_ns().saturating_sub(c0)
+    let elapsed_ns: u64 = egress.util.mono_now_ns().saturating_sub(t0)
+    make_result("M3", "pool_acquire_release_256slots", ops, elapsed_ns, cpu_ns, final_acc)
+}
+
+priv fn parse_socks5_connect_frame(frame: [u8]) -> Option<(u64, u16)> {
+    let n: u64 = frame.len()
+    if n < 4u64 || frame[0] != 0x05u8 || frame[1] != 0x01u8 {
+        return .None
+    }
+    let atyp: u8 = frame[3]
+    let host_len: u64 = 0u64
+    let port_off: u64 = 0u64
+    if atyp == 0x01u8 {
+        host_len = 4u64
+        port_off = 8u64
+    } else if atyp == 0x04u8 {
+        host_len = 16u64
+        port_off = 20u64
+    } else if atyp == 0x03u8 {
+        if n < 5u64 { return .None }
+        let dlen: u64 = frame[4].to_u64()
+        host_len = dlen
+        port_off = 5u64 + dlen
+    } else {
+        return .None
+    }
+    if n < port_off + 2u64 {
+        return .None
+    }
+    let port: u16 = ((frame[port_off].to_u16()) << 8u16) | frame[port_off + 1u64].to_u16()
+    .Some((host_len, port))
+}
+
+/// M4: SOCKS5 CONNECT frame parsing + reply encoding and RFC 1929 auth decoding.
+@overflow(wrap)
+priv fn bench_m4_socks5_frames(rounds: u64) -> MicroResult needs { std.os.Libc } fails { MicroError } {
+    let f_v4: Vec<u8> = try {
+        egress.util.hex_decode("050100015db8d82201bb")?
+    } catch {
+        egress.util.UtilError { msg } => fail MicroError { msg },
+    }
+    let f_dom: Vec<u8> = try {
+        egress.util.hex_decode("050100030b6578616d706c652e636f6d01bb")?
+    } catch {
+        egress.util.UtilError { msg } => fail MicroError { msg },
+    }
+    let f_v6: Vec<u8> = try {
+        egress.util.hex_decode("050100042606470047000000000000000000111101bb")?
+    } catch {
+        egress.util.UtilError { msg } => fail MicroError { msg },
+    }
+    let f_auth: Vec<u8> = try {
+        egress.util.hex_decode("011363633d64653b736573733d6a6f622d310c70726f78792d736563726574")?
+    } catch {
+        egress.util.UtilError { msg } => fail MicroError { msg },
+    }
+
+    let frames: Vec<Vec<u8>> = [move f_v4, move f_dom, move f_v6]
+    let auth_s: [u8] = f_auth.view_of()
+
+    let total_ops: u64 = rounds * 4u64
+    let acc: u64 = 0u64
+    let reply: [u8; 10] = [0u8; 10]
+    let t0: u64 = egress.util.mono_now_ns()
+    let c0: u64 = cpu_now_ns()
+    for _r in 0..rounds {
+        for fi in 0..3u64 {
+            let f_idx: u64 = std.u64.black_box(fi)
+            let f_start: u64 = std.u64.black_box(0u64)
+            let f_raw: [u8] = frames[f_idx].view_of()
+            let f: [u8] = f_raw[f_start..f_raw.len()]
+            if parse_socks5_connect_frame(f) is .Some((hl, port)) {
+                reply[0] = 0x05u8
+                reply[1] = 0x00u8
+                reply[2] = 0x00u8
+                reply[3] = 0x01u8
+                reply[4] = 127u8
+                reply[5] = 0u8
+                reply[6] = 0u8
+                reply[7] = 1u8
+                reply[8] = ((port >> 8u16) & 0xffu16).to_u8()
+                reply[9] = (port & 0xffu16).to_u8()
+                acc = acc + hl + std.u8.black_box(reply[9]).to_u64()
+            }
+        }
+        let a_start: u64 = std.u64.black_box(0u64)
+        let af: [u8] = auth_s[a_start..auth_s.len()]
+        if af.len() >= 2u64 && af[0] == 0x01u8 {
+            let ulen: u64 = af[1].to_u64()
+            if af.len() > 2u64 + ulen {
+                let plen: u64 = af[2u64 + ulen].to_u64()
+                if af.len() >= 3u64 + ulen + plen {
+                    acc = acc + ulen + plen
+                }
+            }
+        }
+    }
+    let final_acc: u64 = std.u64.black_box(acc)
+    let cpu_ns: u64 = cpu_now_ns().saturating_sub(c0)
+    let elapsed_ns: u64 = egress.util.mono_now_ns().saturating_sub(t0)
+    make_result("M4", "socks5_frame_parse_encode", total_ops, elapsed_ns, cpu_ns, final_acc)
+}
+
+@inline
+priv fn is_hop_by_hop_bytes(bs: [u8]) -> bool {
+    let n: u64 = bs.len()
+    if n == 2u64 {
+        egress.util.eq_ignore_ascii_case_bytes(bs, "te")
+    } else if n == 7u64 {
+        egress.util.eq_ignore_ascii_case_bytes(bs, "trailer")
+            || egress.util.eq_ignore_ascii_case_bytes(bs, "upgrade")
+    } else if n == 8u64 {
+        egress.util.eq_ignore_ascii_case_bytes(bs, "trailers")
+    } else if n == 10u64 {
+        egress.util.eq_ignore_ascii_case_bytes(bs, "connection")
+            || egress.util.eq_ignore_ascii_case_bytes(bs, "keep-alive")
+    } else if n == 16u64 {
+        egress.util.eq_ignore_ascii_case_bytes(bs, "proxy-connection")
+    } else if n == 17u64 {
+        egress.util.eq_ignore_ascii_case_bytes(bs, "transfer-encoding")
+    } else if n == 18u64 {
+        egress.util.eq_ignore_ascii_case_bytes(bs, "proxy-authenticate")
+    } else if n == 19u64 {
+        egress.util.eq_ignore_ascii_case_bytes(bs, "proxy-authorization")
+    } else {
+        false
+    }
+}
+
+@inline
+priv fn is_egress_header_bytes(bs: [u8]) -> bool {
+    bs.len() >= 9u64 && egress.util.eq_ignore_ascii_case_bytes(bs[0..9], "x-egress-")
+}
+
+@derive(Copy)
+priv struct HeaderSpan {
+    ks: u64,
+    ke: u64,
+    vs: u64,
+    ve: u64,
+}
+
+priv fn lower_ascii_slice(bs: [u8]) -> str {
+    let n: u64 = bs.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b: u8 = bs[i]
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    match (try std.bytes.Bytes.into_str(move out)) {
+        .Ok(s) => move s,
+        .Err(_) => "",
+    }
+}
+
+/// M5: HTTP request-head parsing, Proxy-Authorization Basic decode, and hop-by-hop + X-Egress-* header stripping.
+@overflow(wrap)
+priv fn bench_m5_http_head(rounds: u64) -> MicroResult needs { std.os.Libc } {
+    let heads: Vec<str> = build_m5_http_heads()
+    let total_ops: u64 = rounds * 2u64
+    let acc: u64 = 0u64
+    let t0: u64 = egress.util.mono_now_ns()
+    let c0: u64 = cpu_now_ns()
+    for _r in 0..rounds {
+        for hi in 0..2u64 {
+            let h_idx: u64 = std.u64.black_box(hi)
+            let raw: str = heads[h_idx]
+            let bs: [u8] = raw
+            let n: u64 = bs.len()
+
+            // Parse request line up to first \r\n and split method / target / version tokens.
+            let pos: u64 = 0u64
+            while pos + 1u64 < n && !(bs[pos] == '\r' && bs[pos + 1u64] == '\n') {
+                pos = pos + 1u64
+            }
+            let req_line_end: u64 = pos
+            let rpos: u64 = 0u64
+            while rpos < req_line_end && (bs[rpos] == ' ' || bs[rpos] == '\t') {
+                rpos = rpos + 1u64
+            }
+            let m_start: u64 = rpos
+            while rpos < req_line_end && bs[rpos] != ' ' && bs[rpos] != '\t' {
+                rpos = rpos + 1u64
+            }
+            let m_end: u64 = rpos
+            while rpos < req_line_end && (bs[rpos] == ' ' || bs[rpos] == '\t') {
+                rpos = rpos + 1u64
+            }
+            let t_start: u64 = rpos
+            while rpos < req_line_end && bs[rpos] != ' ' && bs[rpos] != '\t' {
+                rpos = rpos + 1u64
+            }
+            let t_end: u64 = rpos
+            while rpos < req_line_end && (bs[rpos] == ' ' || bs[rpos] == '\t') {
+                rpos = rpos + 1u64
+            }
+            let v_start: u64 = rpos
+            while rpos < req_line_end && bs[rpos] != ' ' && bs[rpos] != '\t' {
+                rpos = rpos + 1u64
+            }
+            let v_end: u64 = rpos
+            let _method: view str = raw[m_start..m_end]
+            let _target: view str = raw[t_start..t_end]
+            let _ver: view str = raw[v_start..v_end]
+            let _ = std.u64.black_box(_method.len() + _target.len() + _ver.len())
+
+            if pos + 1u64 < n {
+                pos = pos + 2u64
+            }
+
+            // Per-head fresh Vec<HeaderSpan> (slice offsets matching Rust Vec<(&str, &str)>::with_capacity(12))
+            // and fresh Set<str> (matching Rust HashSet<String>::new()).
+            let headers: Vec<HeaderSpan> = Vec.with_capacity<HeaderSpan>(12)
+            let conn_hop: Set<str> = Set.new()
+
+            // Parse header lines until empty line.
+            while pos < n {
+                let line_start: u64 = pos
+                while pos + 1u64 < n && !(bs[pos] == '\r' && bs[pos + 1u64] == '\n') {
+                    pos = pos + 1u64
+                }
+                let line_end: u64 = pos
+                if pos + 1u64 < n {
+                    pos = pos + 2u64
+                } else {
+                    pos = n
+                }
+                if line_end == line_start {
+                    break
+                }
+                let colon: u64 = std.bytes.find_byte(bs, line_start, line_end, ':')
+                if colon < line_end {
+                    let vs: u64 = colon + 1u64
+                    while vs < line_end && (bs[vs] == ' ' || bs[vs] == '\t') {
+                        vs = vs + 1u64
+                    }
+                    let ve: u64 = line_end
+                    while ve > vs && (bs[ve - 1u64] == ' ' || bs[ve - 1u64] == '\t') {
+                        ve = ve - 1u64
+                    }
+                    let k_bs: [u8] = bs[line_start..colon]
+                    let v_view: view str = raw[vs..ve]
+                    if egress.util.eq_ignore_ascii_case_bytes(k_bs, "proxy-authorization") {
+                        let v_bs: [u8] = v_view
+                        let sp: u64 = std.bytes.find_byte(v_bs, 0u64, v_bs.len(), ' ')
+                        if sp < v_bs.len() && egress.util.eq_ignore_ascii_case_bytes(v_bs[0..sp], "basic") {
+                            let b64_view: view str = egress.util.trim_ascii_view(v_view[sp + 1u64..v_view.len()])
+                            if (try egress.util.base64_decode(b64_view)) is .Ok(dec) {
+                                acc = acc + dec.len()
+                            }
+                        }
+                    } else if egress.util.eq_ignore_ascii_case_bytes(k_bs, "connection") {
+                        let v_bs: [u8] = v_view
+                        let vn: u64 = v_bs.len()
+                        let cpos: u64 = 0u64
+                        while cpos < vn {
+                            let comma: u64 = std.bytes.find_byte(v_bs, cpos, vn, ',')
+                            let tok_view: view str = egress.util.trim_ascii_view(v_view[cpos..comma])
+                            let tok_bs: [u8] = tok_view
+                            if !tok_bs.is_empty() {
+                                let _ = conn_hop.insert(lower_ascii_slice(tok_bs))
+                            }
+                            if comma < vn {
+                                cpos = comma + 1u64
+                            } else {
+                                break
+                            }
+                        }
+                    }
+                    headers.push(HeaderSpan {
+                        ks: line_start,
+                        ke: colon,
+                        vs,
+                        ve,
+                    })
+                }
+            }
+
+            for j in 0..headers.len() {
+                let sp: HeaderSpan = headers[j]
+                let k_bs: [u8] = bs[sp.ks..sp.ke]
+                if is_hop_by_hop_bytes(k_bs)
+                    || is_egress_header_bytes(k_bs)
+                    || conn_hop.contains(lower_ascii_slice(k_bs))
+                {
+                    continue
+                }
+                let v_view: view str = raw[sp.vs..sp.ve]
+                if egress.util.valid_header_value(v_view) {
+                    acc = acc + (sp.ke - sp.ks) + (sp.ve - sp.vs)
+                }
+            }
+        }
+    }
+    let final_acc: u64 = std.u64.black_box(acc)
+    let cpu_ns: u64 = cpu_now_ns().saturating_sub(c0)
+    let elapsed_ns: u64 = egress.util.mono_now_ns().saturating_sub(t0)
+    make_result("M5", "http_head_auth_hygiene", total_ops, elapsed_ns, cpu_ns, final_acc)
+}
+
+/// Runs all 5 Suite C microbenchmarks at the given `scale` (>= 1).
+pub fn run_all(scale: u64) -> Vec<MicroResult> needs { std.sys.Clock, std.os.Libc } fails { MicroError } {
+    let s: u64 = if scale == 0u64 { 1u64 } else { scale }
+    let results: Vec<MicroResult> = Vec.with_capacity<MicroResult>(5)
+    results.push(bench_m1_policy(25_000u64 * s))
+    results.push(bench_m2_netguard(2_000u64 * s)?)
+    results.push(bench_m3_pool(200_000u64 * s)?)
+    results.push(bench_m4_socks5_frames(250_000u64 * s)?)
+    results.push(bench_m5_http_head(100_000u64 * s))
+    results
+}
+
+/// Runs all 5 Suite C microbenchmarks and formats them as pretty-printed JSON.
+pub fn run_all_json(scale: u64) -> str needs { std.sys.Clock, std.os.Libc } fails { MicroError } {
+    let results: Vec<MicroResult> = run_all(scale)?
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+    std.json.encode_pretty_into(results, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut buf)
+    buf.push_byte('\n')
+    buf.to_str() ?? "[]\n"
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "M1 M2 M4 M5 exact per-round checksum parity with Rust baseline" {
+    provide { std.os.Libc } {
+        // At scale=1: M1=25000 rounds -> 21750000 (870/round), M2=2000 rounds -> 600000 (300/round),
+        // M4=250000 rounds -> 148000000 (592/round), M5=100000 rounds -> 16600000 (166/round).
+        let r1: MicroResult = bench_m1_policy(10u64)
+        assert r1.ops == 160u64
+        assert r1.checksum * 2_500u64 == 21_750_000u64
+
+        let r2: MicroResult = bench_m2_netguard(10u64)?
+        assert r2.ops == 2_800u64
+        assert r2.checksum * 200u64 == 600_000u64
+
+        let r4: MicroResult = bench_m4_socks5_frames(10u64)?
+        assert r4.ops == 40u64
+        assert r4.checksum * 25_000u64 == 148_000_000u64
+
+        let r5: MicroResult = bench_m5_http_head(10u64)
+        assert r5.ops == 20u64
+        assert r5.checksum * 10_000u64 == 16_600_000u64
+    }
+}
+
+test "M3 pool microbench runs deterministically and encodes valid JSON" {
+    provide { std.sys.Clock.Live, std.os.Libc } {
+        let r3a: MicroResult = bench_m3_pool(500u64)?
+        let r3b: MicroResult = bench_m3_pool(500u64)?
+        assert r3a.ops == 500u64
+        assert r3a.checksum == r3b.checksum
+        assert r3a.checksum > 10_000u64
+
+        let arr: Vec<MicroResult> = [move r3a]
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+        std.json.encode_pretty_into(arr, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut buf)
+        let s: str = buf.to_str()?
+        assert s.contains("\"id\": \"M3\"")
+        assert s.contains("\"checksum\":")
+    }
+}

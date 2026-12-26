@@ -1,0 +1,473 @@
+/// Owned NordVPN WireGuard catalog writer with `.global-egress-nordvpn`
+/// manifest verification, private staging (`0700`/`0600`), atomic directory
+/// swap, and rollback on commit failure.
+///
+/// Exact port of Rust `src/cli/nordvpn_catalog.rs` (`egress.nordvpn_catalog`).
+namespace egress.nordvpn_catalog
+
+/// Ownership manifest file written inside every managed NordVPN catalog directory.
+pub const MANIFEST_NAME: str = ".global-egress-nordvpn"
+
+/// Mandatory first line of `.global-egress-nordvpn`.
+pub const MANIFEST_HEADER: str = "global-egress-provider=nordvpn"
+
+/// Error returned while validating or atomically syncing a NordVPN catalog directory.
+@derive(Eq, Show)
+pub struct NordCatalogError {
+    pub msg: str,
+}
+
+priv fn nc_err(msg: str) -> NordCatalogError {
+    NordCatalogError { msg: msg.clone() }
+}
+
+/// Summary returned after an atomic NordVPN catalog synchronization.
+@derive(Eq, Show)
+pub struct SyncReport {
+    pub dir: str,
+    pub written: u64,
+    pub removed: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Input & Field Validation
+// ---------------------------------------------------------------------------
+
+priv fn contains_forbidden_control_chars(value: str) -> bool {
+    let bs: [u8] = value
+    for i in 0u64..bs.len() {
+        let b: u8 = bs[i]
+        if b == '\r' || b == '\n' || b == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn catalog_file_name(slot: egress.catalog.Slot) -> str fails { NordCatalogError } {
+    if slot.id.is_empty()
+        || slot.id.contains("/")
+        || slot.id.contains("\\")
+        || slot.id.contains("..")
+        || contains_forbidden_control_chars(slot.id)
+    {
+        fail nc_err("nordvpn: unsafe slot id \"${slot.id}\"")
+    }
+    "${slot.id}.conf"
+}
+
+priv fn validate_conf_field(slot_id: str, field: str, value: str) fails { NordCatalogError } {
+    if contains_forbidden_control_chars(value) {
+        fail nc_err("nordvpn: slot \"$slot_id\" contains forbidden control characters in $field")
+    }
+}
+
+priv fn validate_and_render_conf(slot: egress.catalog.Slot) -> str fails { NordCatalogError } {
+    validate_conf_field(slot.id, "device", slot.device)?
+    validate_conf_field(slot.id, "private_key", slot.private_key)?
+    validate_conf_field(slot.id, "public_key", slot.public_key)?
+    if !slot.preshared_key.is_empty() {
+        validate_conf_field(slot.id, "preshared_key", slot.preshared_key)?
+    }
+    validate_conf_field(slot.id, "endpoint", slot.endpoint)?
+    for a in slot.addresses {
+        validate_conf_field(slot.id, "addresses", a)?
+    }
+    for d in slot.dns {
+        validate_conf_field(slot.id, "dns", d)?
+    }
+    for al in slot.allowed_ips {
+        validate_conf_field(slot.id, "allowed_ips", al)?
+    }
+    egress.catalog.render_conf(slot)
+}
+
+// ---------------------------------------------------------------------------
+// Path & Ownership Verification Helpers
+// ---------------------------------------------------------------------------
+
+priv fn clean_dir_path(raw: str) -> str {
+    let trimmed: view str = egress.util.trim_ascii_view(raw)
+    if trimmed.is_empty() {
+        return "."
+    }
+    let bs: [u8] = trimmed
+    let end: u64 = bs.len()
+    while end > 1u64 && bs[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    trimmed[0u64..end].clone()
+}
+
+priv fn path_parent_or_dot(clean_dir: str) -> str {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(clean_dir)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    match parent_opt {
+        .Some(p) => if p.is_empty() { "." } else { move p },
+        .None => ".",
+    }
+}
+
+priv fn path_leaf_or_default(clean_dir: str) -> str {
+    let bs: [u8] = clean_dir
+    let n: u64 = bs.len()
+    let i: u64 = n
+    while i > 0u64 {
+        if bs[i - 1u64] == '/' {
+            break
+        }
+        i -= 1u64
+    }
+    let leaf: view str = clean_dir[i..n]
+    if leaf.is_empty() || leaf == "." || leaf == ".." {
+        "nordvpn"
+    } else {
+        leaf.to_owned()
+    }
+}
+
+priv fn random_suffix() -> str needs { egress.native.CoreNative } {
+    let pid: i32 = egress.native.getpid()
+    let rnd: [u8; 8] = [0u8; 8]
+    let _ = egress.native.rand_bytes(mut rnd)
+    let hex: str = egress.util.hex_encode(rnd)
+    "$pid-$hex"
+}
+
+/// Verifies `dir` is either missing, empty, or an owned NordVPN catalog whose every entry
+/// is listed in `.global-egress-nordvpn` (rejecting symlinks, subdirectories, and foreign files).
+/// Returns the set of previously owned filenames.
+priv fn validate_catalog_ownership(dir: str) -> Set<str> needs { std.sys.Fs, egress.native.CoreNative } fails { NordCatalogError } {
+    let prev_owned: Set<str> = Set.new()
+    let link_state: i32 = egress.native.is_symlink(dir)
+    if link_state == 1i32 {
+        fail nc_err("nordvpn: refusing symlink catalog directory \"$dir\"")
+    }
+    if link_state == -1i32 {
+        return prev_owned
+    }
+
+    let listing_res: Result<Option<std.os.DirListing>, NordCatalogError> = try {
+        .Ok(.Some(std.sys.Fs.list_lossless(dir)?))
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound {
+            .Ok(.None)
+        } else {
+            .Err(nc_err("nordvpn: read catalog directory \"$dir\": $kind"))
+        },
+    }
+    let listing_opt: Option<std.os.DirListing> = match listing_res {
+        .Ok(opt) => move opt,
+        .Err(e) => fail e,
+    }
+    let .Some(listing) = listing_opt else {
+        return prev_owned
+    }
+
+    if listing.entries.is_empty() && listing.invalid.is_empty() {
+        return prev_owned
+    }
+
+    let manifest_path: str = std.path.join(dir, MANIFEST_NAME)
+    if egress.native.is_symlink(manifest_path) == 1i32 {
+        fail nc_err("nordvpn: refusing catalog directory with symlink ownership manifest")
+    }
+    let manifest_raw: str = try {
+        std.sys.Fs.read_text(manifest_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail nc_err("nordvpn: refusing non-empty catalog directory without NordVPN ownership")
+        }
+        std.Malformed { .. } => {
+            fail nc_err("nordvpn: refusing catalog directory with an invalid ownership manifest")
+        }
+    }
+
+    let manifest_trimmed: str = egress.util.trim_ascii_view(manifest_raw).to_owned()
+    let lines: Vec<str> = manifest_trimmed.lines()
+    if lines.is_empty() || lines[0] != MANIFEST_HEADER {
+        fail nc_err("nordvpn: refusing catalog directory with an invalid ownership manifest")
+    }
+
+    let owned: Set<str> = Set.new()
+    for i in 1u64..lines.len() {
+        if !lines[i].is_empty() {
+            let _ = owned.insert(lines[i].clone())
+        }
+    }
+
+    if !listing.invalid.is_empty() {
+        fail nc_err("nordvpn: refusing catalog directory containing unowned entries")
+    }
+
+    for entry in listing.entries {
+        if entry.name == MANIFEST_NAME {
+            continue
+        }
+        if entry.kind is .Dir || entry.kind is .Symlink || !owned.contains_str(entry.name) {
+            fail nc_err("nordvpn: refusing catalog directory containing unowned entries")
+        }
+        let _ = prev_owned.insert(entry.name.clone())
+    }
+    prev_owned
+}
+
+priv fn replace_catalog_snapshot(
+    clean_dir: str,
+    stage_dir: str,
+) needs { egress.native.CoreNative } fails { NordCatalogError } {
+    if egress.native.is_symlink(clean_dir) == 1i32 {
+        fail nc_err("nordvpn: refusing symlink catalog directory \"$clean_dir\"")
+    }
+    if egress.native.is_symlink(clean_dir) == -1i32 {
+        if !egress.native.rename_path(stage_dir, clean_dir) {
+            fail nc_err("nordvpn: failed to commit staged catalog to \"$clean_dir\"")
+        }
+        return
+    }
+
+    let parent: str = path_parent_or_dot(clean_dir)
+    let base: str = path_leaf_or_default(clean_dir)
+    let backup: str = std.path.join(parent, ".$base.nordvpn-backup-${random_suffix()}")
+    if !egress.native.rename_path(clean_dir, backup) {
+        fail nc_err("nordvpn: failed to move existing catalog to backup")
+    }
+    if !egress.native.rename_path(stage_dir, clean_dir) {
+        // Roll back previous catalog snapshot on commit failure.
+        let _ = egress.native.rename_path(backup, clean_dir)
+        fail nc_err("nordvpn: failed to promote staged catalog; restored previous snapshot")
+    }
+    let _ = egress.native.remove_dir_all(backup)
+}
+
+// ---------------------------------------------------------------------------
+// Public Atomic Catalog Writer
+// ---------------------------------------------------------------------------
+
+/// Atomically renders `slots` and `.global-egress-nordvpn` into `dest_dir` with `0700`/`0600`
+/// permissions, preserving preexisting parent directory permissions and rolling back on failure.
+pub fn write_catalog_atomic(
+    dest_dir: str,
+    slots: [egress.catalog.Slot],
+) -> SyncReport needs { std.sys.Fs, egress.native.CoreNative } fails { NordCatalogError } {
+    let names: Vec<str> = Vec.with_capacity<str>(slots.len())
+    let rendered: Vec<str> = Vec.with_capacity<str>(slots.len())
+    let new_set: Set<str> = Set.new()
+
+    for slot in slots {
+        let fname: str = catalog_file_name(slot)?
+        if !new_set.insert(fname.clone()) {
+            fail nc_err("nordvpn: duplicate slot file \"$fname\"")
+        }
+        let conf: str = validate_and_render_conf(slot)?
+        names.push(move fname)
+        rendered.push(move conf)
+    }
+
+    let clean_dir: str = clean_dir_path(dest_dir)
+    let prev_owned: Set<str> = validate_catalog_ownership(clean_dir)?
+
+    let parent: str = path_parent_or_dot(clean_dir)
+    if parent != "." {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                fail nc_err("nordvpn: create parent dir \"$parent\": $kind")
+            }
+        }
+    }
+
+    let base: str = path_leaf_or_default(clean_dir)
+    let stage_dir: str = std.path.join(parent, ".$base.nordvpn-stage-${random_suffix()}")
+    if !egress.native.mkdir_single(stage_dir, 0o700u32) {
+        fail nc_err("nordvpn: failed to create staging directory")
+    }
+
+    for i in 0u64..names.len() {
+        let fpath: str = std.path.join(stage_dir, names[i])
+        let content_bs: [u8] = rendered[i]
+        if !egress.native.write_file_mode(fpath, content_bs, 0o600u32) {
+            let _ = egress.native.remove_dir_all(stage_dir)
+            fail nc_err("nordvpn: failed to write staged file \"${names[i]}\"")
+        }
+    }
+
+    let sorted_names: Vec<str> = Vec.with_capacity<str>(names.len())
+    for n in names {
+        sorted_names.push(n.clone())
+    }
+    sorted_names.sort()
+
+    let manifest: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + sorted_names.len() * 24u64)
+    manifest.push_str(MANIFEST_HEADER)
+    manifest.push_byte('\n')
+    for n in sorted_names {
+        manifest.push_str(n)
+        manifest.push_byte('\n')
+    }
+
+    let manifest_stage: str = std.path.join(stage_dir, MANIFEST_NAME)
+    if !egress.native.write_file_mode(manifest_stage, manifest.view_of(), 0o600u32) {
+        let _ = egress.native.remove_dir_all(stage_dir)
+        fail nc_err("nordvpn: failed to write ownership manifest")
+    }
+
+    let swap_res: Result<(), NordCatalogError> = try {
+        replace_catalog_snapshot(clean_dir, stage_dir)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match swap_res {
+        .Ok(()) => {}
+        .Err(err) => {
+            let _ = egress.native.remove_dir_all(stage_dir)
+            fail err
+        }
+    }
+
+    let removed: u64 = 0u64
+    for old_name in prev_owned.items_view() {
+        if !new_set.contains_str(old_name) {
+            removed += 1u64
+        }
+    }
+
+    SyncReport {
+        dir: move clean_dir,
+        written: slots.len(),
+        removed,
+    }
+}
+
+/// Convenience wrapper matching Rust `nordvpn_catalog::write_catalog`, returning slot count written.
+pub fn write_catalog(
+    dest_dir: str,
+    slots: [egress.catalog.Slot],
+) -> u64 needs { std.sys.Fs, egress.native.CoreNative } fails { NordCatalogError } {
+    let report: SyncReport = write_catalog_atomic(dest_dir, slots)?
+    report.written
+}
+
+// ---------------------------------------------------------------------------
+// Tests (exact port of all 3 unit tests in Rust `src/cli/nordvpn_catalog.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn sample_slot(id: str) -> egress.catalog.Slot {
+    egress.catalog.Slot {
+        id: id.clone(),
+        country: "us",
+        city: "us-nyc",
+        device: "",
+        private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        addresses: ["10.5.0.2"],
+        dns: ["103.86.96.100"],
+        public_key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+        preshared_key: "",
+        endpoint: "198.51.100.2:51820",
+        allowed_ips: ["0.0.0.0/0"],
+        mtu: 1420u16,
+        keepalive: 0u16,
+        file: "",
+    }
+}
+
+test "writes owned catalog updates and rejects foreign files (Rust parity)" {
+    provide { std.sys.Host } {
+        provide { egress.native.CoreNative } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("ge-nordcat-")?
+            defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+            let cat_dir: str = tmp.join("nordvpn-wg")?
+            let s1: Vec<egress.catalog.Slot> = [sample_slot("us-nyc-wg-001")]
+            let r1: SyncReport = write_catalog_atomic(cat_dir, s1.view_of())?
+            assert r1.written == 1u64 && r1.removed == 0u64
+
+            let loaded: egress.catalog.Catalog = egress.catalog.load(cat_dir)?
+            assert loaded.len() == 1u64
+
+            // Updating an owned directory succeeds cleanly.
+            let s2: Vec<egress.catalog.Slot> = [
+                sample_slot("us-nyc-wg-001"),
+                sample_slot("us-nyc-wg-002"),
+            ]
+            let r2: SyncReport = write_catalog_atomic(cat_dir, s2.view_of())?
+            assert r2.written == 2u64 && r2.removed == 0u64
+
+            // Removing one slot reports `removed == 1`.
+            let s3: Vec<egress.catalog.Slot> = [sample_slot("us-nyc-wg-002")]
+            let r3: SyncReport = write_catalog_atomic(cat_dir, s3.view_of())?
+            assert r3.written == 1u64 && r3.removed == 1u64
+
+            // Dropping an unowned file causes ownership validation to refuse overwriting.
+            std.sys.write_text(std.path.join(cat_dir, "foreign.txt"), "do not touch")?
+            assert (try write_catalog_atomic(cat_dir, s1.view_of())).is_err()
+        }
+    }
+}
+
+test "preserves preexisting parent permissions and locks catalog dir (Rust parity)" {
+    provide { std.sys.Host } {
+        provide { egress.native.CoreNative } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("ge-nordcat-perm-")?
+            defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+            let parent: str = tmp.join("shared-parent")?
+            assert egress.native.mkdir_single(parent, 0o755u32)
+
+            let cat_dir: str = std.path.join(parent, "nordvpn-wg")
+            let s1: Vec<egress.catalog.Slot> = [sample_slot("us-nyc-wg-001")]
+            let _ = write_catalog_atomic(cat_dir, s1.view_of())?
+
+            assert egress.native.stat_mode(parent) is .Some(pm) && (pm & 0o777u32) == 0o755u32
+            assert egress.native.stat_mode(cat_dir) is .Some(cm) && (cm & 0o777u32) == 0o700u32
+            let conf_path: str = std.path.join(cat_dir, "us-nyc-wg-001.conf")
+            assert egress.native.stat_mode(conf_path) is .Some(fm) && (fm & 0o777u32) == 0o600u32
+            let man_path: str = std.path.join(cat_dir, MANIFEST_NAME)
+            assert egress.native.stat_mode(man_path) is .Some(mm) && (mm & 0o777u32) == 0o600u32
+        }
+    }
+}
+
+test "rejects control characters and traversal in interpolated fields (Rust parity)" {
+    provide { std.sys.Host } {
+        provide { egress.native.CoreNative } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("ge-nordcat-ctl-")?
+            defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+            let cat_dir: str = tmp.join("nordvpn-wg")?
+            let bad_vals: [str; 3] = ["val\nInjected = 1", "val\rInjected = 1", "val\x00null"]
+
+            for bad in bad_vals {
+                let s1: egress.catalog.Slot = sample_slot("us-nyc-wg-001")
+                s1.private_key = bad.clone()
+                let v1: Vec<egress.catalog.Slot> = [move s1]
+                assert (try write_catalog_atomic(cat_dir, v1.view_of())).is_err()
+
+                let s2: egress.catalog.Slot = sample_slot("us-nyc-wg-001")
+                s2.public_key = bad.clone()
+                let v2: Vec<egress.catalog.Slot> = [move s2]
+                assert (try write_catalog_atomic(cat_dir, v2.view_of())).is_err()
+
+                let s3: egress.catalog.Slot = sample_slot("us-nyc-wg-001")
+                s3.preshared_key = bad.clone()
+                let v3: Vec<egress.catalog.Slot> = [move s3]
+                assert (try write_catalog_atomic(cat_dir, v3.view_of())).is_err()
+
+                let s4: egress.catalog.Slot = sample_slot("us-nyc-wg-001")
+                s4.endpoint = bad.clone()
+                let v4: Vec<egress.catalog.Slot> = [move s4]
+                assert (try write_catalog_atomic(cat_dir, v4.view_of())).is_err()
+            }
+
+            // Unsafe slot IDs with traversal are also rejected before creating dest_dir.
+            let s_bad_id: Vec<egress.catalog.Slot> = [sample_slot("../escape")]
+            assert (try write_catalog_atomic(cat_dir, s_bad_id.view_of())).is_err()
+            assert !std.sys.Fs.exists(cat_dir)?
+        }
+    }
+}

@@ -1,0 +1,740 @@
+/// NordVPN NordLynx (WireGuard) server list client, tolerant JSON parser,
+/// private cache writer, and WireGuard catalog slot synthesizer.
+///
+/// Exact port of Rust `src/nordvpn.rs` (`egress.nordvpn`).
+namespace egress.nordvpn
+
+/// Default NordVPN WireGuard server list API URL.
+pub const DEFAULT_URL: str = "https://api.nordvpn.com/v1/servers?limit=9000&filters[servers_technologies][identifier]=wireguard_udp"
+
+/// Hard response body cap (32 MiB), matching Rust `MAX_RESPONSE_BYTES`.
+pub const MAX_SERVER_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+
+/// Default NordLynx tunnel local address.
+pub const DEFAULT_ADDRESS: str = "10.5.0.2/32"
+
+/// Default NordLynx primary DNS resolver.
+pub const DEFAULT_DNS: str = "103.86.96.100"
+
+/// Default NordLynx secondary DNS resolver.
+pub const DEFAULT_DNS_SECONDARY: str = "103.86.99.100"
+
+/// Default UDP port for NordLynx peers.
+pub const DEFAULT_ENDPOINT_PORT: u16 = 51820u16
+
+/// Alias matching Rust `nordvpn::DEFAULT_PORT`.
+pub const DEFAULT_PORT: u16 = DEFAULT_ENDPOINT_PORT
+
+/// Default NordLynx tunnel MTU (matches Rust `catalog::DEFAULT_MTU`).
+pub const DEFAULT_MTU: u16 = 1420u16
+
+/// Default NordLynx persistent keepalive interval in seconds.
+pub const DEFAULT_KEEPALIVE: u16 = 25u16
+
+pub const GROUP_DEDICATED_IP: str = "Dedicated IP"
+pub const GROUP_STANDARD: str = "Standard VPN servers"
+
+priv const WIRE_GUARD_TECH: str = "wireguard_udp"
+priv const PUBLIC_KEY_META: str = "public_key"
+priv const HTTP_TIMEOUT_MS: i64 = 30_000i64
+priv const NS_PER_SEC: u64 = 1_000_000_000u64
+
+/// Error returned by NordVPN fetch, parse, cache, or slot synthesis operations.
+@derive(Eq, Show)
+pub struct NordError {
+    pub msg: str,
+}
+
+priv fn nord_err(msg: str) -> NordError {
+    NordError { msg: msg.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Tolerant NordVPN API JSON Wire Models
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct ServerCityWire {
+    dns_name: Option<str> = .None,
+    name: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct ServerCountryWire {
+    code: Option<str> = .None,
+    name: Option<str> = .None,
+    city: Option<ServerCityWire> = .None,
+}
+
+@derive(std.Json)
+priv struct ServerLocationWire {
+    country: Option<ServerCountryWire> = .None,
+}
+
+@derive(std.Json)
+priv struct ServerGroupWire {
+    title: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct ServerPivotWire {
+    status: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct ServerMetaWire {
+    name: Option<str> = .None,
+    value: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct ServerTechWire {
+    identifier: Option<str> = .None,
+    pivot: Option<ServerPivotWire> = .None,
+    metadata: Option<Vec<ServerMetaWire>> = .None,
+}
+
+@derive(std.Json)
+priv struct ServerWire {
+    id: Option<u64> = .None,
+    name: Option<str> = .None,
+    hostname: Option<str> = .None,
+    station: Option<str> = .None,
+    status: Option<str> = .None,
+    load: Option<i32> = .None,
+    locations: Option<Vec<ServerLocationWire>> = .None,
+    groups: Option<Vec<ServerGroupWire>> = .None,
+    technologies: Option<Vec<ServerTechWire>> = .None,
+}
+
+// ---------------------------------------------------------------------------
+// Public Server Record & Helpers
+// ---------------------------------------------------------------------------
+
+/// Flattened NordVPN WireGuard server record.
+@derive(Eq, Show)
+pub struct Server {
+    pub id: u64 = 0u64,
+    pub name: str = "",
+    pub station: str = "",
+    pub hostname: str = "",
+    pub load: i32 = 0i32,
+    pub status: str = "",
+    pub country_code: str = "",
+    pub country_name: str = "",
+    pub city_name: str = "",
+    pub city_code: str = "",
+    pub public_key: str = "",
+    pub groups: Vec<str> = [],
+}
+
+priv fn opt_str(opt: Option<str>) -> str {
+    match opt {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+}
+
+priv fn wire_to_server(raw: ServerWire) -> Server {
+    let public_key: str = ""
+    if raw.technologies is .Some(techs) {
+        for tech in techs {
+            let ident: str = opt_str(tech.identifier)
+            if ident != WIRE_GUARD_TECH {
+                continue
+            }
+            let pivot_status: str = match tech.pivot {
+                .Some(p) => opt_str(p.status),
+                .None => "",
+            }
+            if !pivot_status.is_empty() && pivot_status != "online" {
+                continue
+            }
+            if tech.metadata is .Some(metas) {
+                for m in metas {
+                    if opt_str(m.name) == PUBLIC_KEY_META {
+                        public_key = opt_str(m.value)
+                    }
+                }
+            }
+        }
+    }
+
+    let country_code: str = ""
+    let country_name: str = ""
+    let city_name: str = ""
+    if raw.locations is .Some(locs) && !locs.is_empty() {
+        if locs[0].country is .Some(c) {
+            country_code = egress.util.to_ascii_lower(opt_str(c.code))
+            country_name = opt_str(c.name)
+            if c.city is .Some(ci) {
+                let dns_n: str = opt_str(ci.dns_name)
+                let raw_city: str = if !dns_n.is_empty() {
+                    egress.util.to_ascii_lower(dns_n)
+                } else {
+                    let lower_ci: str = egress.util.to_ascii_lower(opt_str(ci.name))
+                    lower_ci.replace(" ", "-")
+                }
+                city_name = raw_city.replace("_", "-")
+            }
+        }
+    }
+
+    let city_code: str = if country_code.is_empty() || city_name.is_empty() {
+        ""
+    } else {
+        "$country_code-$city_name"
+    }
+
+    let groups: Vec<str> = []
+    if raw.groups is .Some(gs) {
+        for g in gs {
+            groups.push(opt_str(g.title))
+        }
+    }
+
+    Server {
+        id: raw.id ?? 0u64,
+        name: opt_str(raw.name),
+        station: opt_str(raw.station),
+        hostname: opt_str(raw.hostname),
+        load: raw.load ?? 0i32,
+        status: opt_str(raw.status),
+        country_code: move country_code,
+        country_name: move country_name,
+        city_name: move city_name,
+        city_code: move city_code,
+        public_key: move public_key,
+        groups: move groups,
+    }
+}
+
+priv fn server_to_wire(s: Server) -> ServerWire {
+    let techs: Vec<ServerTechWire> = []
+    if !s.public_key.is_empty() {
+        let metas: Vec<ServerMetaWire> = []
+        metas.push(ServerMetaWire {
+            name: .Some(PUBLIC_KEY_META),
+            value: .Some(s.public_key.clone()),
+        })
+        techs.push(ServerTechWire {
+            identifier: .Some(WIRE_GUARD_TECH),
+            pivot: .Some(ServerPivotWire { status: .Some("online") }),
+            metadata: .Some(move metas),
+        })
+    }
+    let locs: Vec<ServerLocationWire> = []
+    locs.push(ServerLocationWire {
+        country: .Some(ServerCountryWire {
+            code: .Some(s.country_code.clone()),
+            name: .Some(s.country_name.clone()),
+            city: .Some(ServerCityWire {
+                dns_name: .Some(s.city_name.clone()),
+                name: .Some(""),
+            }),
+        }),
+    })
+    let gs: Vec<ServerGroupWire> = Vec.with_capacity<ServerGroupWire>(s.groups.len())
+    for g in s.groups {
+        gs.push(ServerGroupWire { title: .Some(g.clone()) })
+    }
+    ServerWire {
+        id: .Some(s.id),
+        name: .Some(s.name.clone()),
+        hostname: .Some(s.hostname.clone()),
+        station: .Some(s.station.clone()),
+        status: .Some(s.status.clone()),
+        load: .Some(s.load),
+        locations: .Some(move locs),
+        groups: .Some(move gs),
+        technologies: .Some(move techs),
+    }
+}
+
+/// Reports whether `s` belongs to NordVPN server group `title`.
+pub fn Server.has_group(s: Server, title: str) -> bool {
+    for g in s.groups {
+        if g == title {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `<country>-<city>` matching WireGuard catalog labels (e.g. `"us-new-york"`).
+pub fn Server.city(s: Server) -> str {
+    if !s.city_code.is_empty() {
+        return s.city_code.clone()
+    }
+    if s.country_code.is_empty() || s.city_name.is_empty() {
+        return ""
+    }
+    "${s.country_code}-${s.city_name}"
+}
+
+/// Returns the short slot identifier derived from `hostname` (prefix before first `.`).
+pub fn Server.slot_id(s: Server) -> str {
+    let bs: [u8] = s.hostname
+    let dot: u64 = std.bytes.find_byte(bs, 0u64, bs.len(), '.')
+    s.hostname[0u64..dot].clone()
+}
+
+/// Returns the NordLynx WireGuard UDP endpoint `"<station>:51820"`.
+pub fn Server.endpoint(s: Server) -> str {
+    "${s.station}:$DEFAULT_ENDPOINT_PORT"
+}
+
+/// Encodes `servers` as pretty-printed NordVPN-compatible JSON bytes suitable for `save()`.
+pub fn encode_servers_json(servers: [Server]) -> Vec<u8> {
+    let wires: Vec<ServerWire> = Vec.with_capacity<ServerWire>(servers.len())
+    for s in servers {
+        wires.push(server_to_wire(s))
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    std.json.encode_pretty_into(
+        wires,
+        std.json.PrettyOptions { indent: 2u64, max_output: 0u64 },
+        mut buf,
+    )
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+// ---------------------------------------------------------------------------
+// Fetch, Parse, Cache & Filter Operations
+// ---------------------------------------------------------------------------
+
+/// Downloads the NordVPN server list JSON bytes, refusing cross-host redirects
+/// and enforcing a 32 MiB response cap.
+pub fn fetch(url: str) -> Vec<u8> needs { egress.native.CoreNative } fails { NordError } {
+    let target: str = if url.is_empty() { DEFAULT_URL } else { url.clone() }
+    let resp: egress.native.HttpResponse = try {
+        egress.native.http_request(
+            "GET",
+            target,
+            "",
+            "global-egress/serverlist",
+            HTTP_TIMEOUT_MS,
+            MAX_SERVER_BYTES,
+            10i32,
+            false,
+        )?
+    } catch {
+        egress.native.NativeError { msg } => {
+            if msg.contains("too large") || msg.contains("max_body") || msg.contains("exceeds") {
+                fail nord_err("nordvpn: server list too large")
+            }
+            if msg.contains("cross-host") || msg.contains("redirect") {
+                fail nord_err("nordvpn: cross-host redirect refused")
+            }
+            fail nord_err("nordvpn: server fetch failed")
+        }
+    }
+    if resp.status < 200i32 || resp.status >= 300i32 {
+        fail nord_err("nordvpn: server fetch returned status ${resp.status}")
+    }
+    resp.body
+}
+
+/// Parses raw NordVPN `/v1/servers` JSON bytes into normalized `Server` records.
+pub fn parse_blob(raw: [u8]) -> Vec<Server> fails { NordError } {
+    let wires: Vec<ServerWire> = try {
+        std.json.decode_bytes<Vec<ServerWire>>(raw)?
+    } catch {
+        std.json.Bad { .. } => fail nord_err("nordvpn: parse server list failed"),
+    }
+    if wires.is_empty() {
+        fail nord_err("nordvpn: server list is empty")
+    }
+    let out: Vec<Server> = Vec.with_capacity<Server>(wires.len())
+    for w in wires {
+        out.push(wire_to_server(w))
+    }
+    out
+}
+
+/// Loads and parses a cached NordVPN server list from disk.
+pub fn load_file(path: str) -> Vec<Server> needs { std.sys.Fs } fails { NordError } {
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail nord_err("nordvpn: read cache failed"),
+    }
+    parse_blob(raw.view_of())?
+}
+
+/// Atomically writes raw NordVPN server list bytes to `path` with mode `0600`.
+/// Creates missing parent directories with `0700` WITHOUT altering preexisting parent permissions.
+pub fn save(path: str, raw: [u8]) needs { egress.native.CoreNative } fails { NordError } {
+    if path.is_empty() {
+        fail nord_err("nordvpn: empty cache path")
+    }
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    if parent_opt is .Some(parent) && !parent.is_empty() && parent != "." {
+        // `mkdir_private_all` applies `0700` only to newly created dirs, leaving existing dirs untouched.
+        if !egress.native.mkdir_private_all(parent, 0o700u32) {
+            fail nord_err("nordvpn: create cache dir failed")
+        }
+    }
+    let pid: i32 = egress.native.getpid()
+    let tmp: str = "$path.tmp.$pid"
+    if !egress.native.write_file_mode(tmp, raw, 0o600u32) {
+        fail nord_err("nordvpn: write cache failed")
+    }
+    if !egress.native.rename_path(tmp, path) {
+        let _ = egress.native.remove_dir_all(tmp)
+        fail nord_err("nordvpn: replace cache failed")
+    }
+}
+
+/// Prefers a fresh disk cache (within `max_age_secs`), falls back to network fetch
+/// (saving fresh bytes with `0600`), and optionally falls back to stale cache when `allow_stale` is true.
+/// Returns `(servers, fetched_from_network)`.
+pub fn load_or_fetch(
+    url: str,
+    cache_path: str,
+    max_age_secs: u64,
+    allow_stale: bool,
+) -> (Vec<Server>, bool) needs { std.sys.Fs, std.sys.Clock, egress.native.CoreNative } fails { NordError } {
+    if !cache_path.is_empty() && max_age_secs > 0u64 {
+        let cached_res = try load_file(cache_path)
+        if cached_res is .Ok(servers) {
+            let st_res = try std.sys.Fs.stat(cache_path)
+            if st_res is .Ok(st) {
+                let wall_now: i64 = std.sys.Clock.wall().ns
+                let age_ns: u64 = if wall_now > st.modified.ns {
+                    (wall_now - st.modified.ns).to_u64()
+                } else {
+                    0u64
+                }
+                let max_age_ns: u64 = if max_age_secs > std.u64.MAX / NS_PER_SEC {
+                    std.u64.MAX
+                } else {
+                    max_age_secs * NS_PER_SEC
+                }
+                if age_ns < max_age_ns {
+                    return (move servers, false)
+                }
+            }
+        }
+    }
+
+    let fetched_res: Result<(Vec<Server>, Vec<u8>), NordError> = try {
+        let raw: Vec<u8> = fetch(url)?
+        let parsed: Vec<Server> = parse_blob(raw.view_of())?
+        .Ok((move parsed, move raw))
+    } catch {
+        e => .Err(e),
+    }
+
+    match fetched_res {
+        .Ok((servers, raw)) => {
+            if !cache_path.is_empty() {
+                let _ = try save(cache_path, raw.view_of())
+            }
+            (move servers, true)
+        }
+        .Err(fetch_err) => {
+            if allow_stale && !cache_path.is_empty() {
+                let stale_res = try load_file(cache_path)
+                if stale_res is .Ok(stale) {
+                    return (move stale, false)
+                }
+            }
+            fail fetch_err
+        }
+    }
+}
+
+/// Returns online standard NordVPN servers with a WireGuard key and endpoint,
+/// optionally filtered by country, city, max load, and count limit, sorted deterministically by `slot_id`.
+pub fn usable(
+    servers: [Server],
+    country_filter: str,
+    city_filter: str,
+    max_load: u64,
+    limit: u64,
+) -> Vec<Server> {
+    let out: Vec<Server> = []
+    for s in servers {
+        if !s.status.is_empty() && s.status != "online" {
+            continue
+        }
+        if s.public_key.is_empty() || s.station.is_empty() {
+            continue
+        }
+        if s.has_group(GROUP_DEDICATED_IP) || !s.has_group(GROUP_STANDARD) {
+            continue
+        }
+        if !country_filter.is_empty() && !egress.util.eq_ignore_ascii_case(s.country_code, country_filter) {
+            continue
+        }
+        if !city_filter.is_empty() {
+            let full_city: str = s.city()
+            if !egress.util.eq_ignore_ascii_case(full_city, city_filter)
+                && !egress.util.eq_ignore_ascii_case(s.city_name, city_filter)
+            {
+                continue
+            }
+        }
+        if max_load > 0u64 {
+            if s.load < 0i32 || s.load.to_u64() > max_load {
+                continue
+            }
+        }
+        out.push(s.clone())
+    }
+    out.sort_by { a, b => std.Ord.cmp(a.slot_id(), b.slot_id()) }
+    if limit > 0u64 && out.len() > limit {
+        out.truncate(limit)
+    }
+    out
+}
+
+/// Returns sorted distinct country codes among usable standard WireGuard servers.
+pub fn countries(servers: [Server]) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    for s in usable(servers, "", "", 0u64, 0u64) {
+        if !s.country_code.is_empty() {
+            let _ = seen.insert(s.country_code.clone())
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(seen.len())
+    for item in seen.items_view() {
+        out.push(item.clone())
+    }
+    out.sort()
+    out
+}
+
+/// Returns sorted distinct `<country>-<city>` labels among usable standard WireGuard servers.
+pub fn cities(servers: [Server]) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    for s in usable(servers, "", "", 0u64, 0u64) {
+        let c: str = s.city()
+        if !c.is_empty() {
+            let _ = seen.insert(move c)
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(seen.len())
+    for item in seen.items_view() {
+        out.push(item.clone())
+    }
+    out.sort()
+    out
+}
+
+/// Synthesizes WireGuard `egress.catalog.Slot` entries for every usable NordVPN server.
+/// Validates `private_key` (never echoing key material in errors) and checks for duplicate slot IDs.
+pub fn slots(
+    servers: [Server],
+    private_key: str,
+    address: str,
+    dns: [str],
+    mtu: u16,
+    keepalive: u16,
+) -> Vec<egress.catalog.Slot> fails { NordError } {
+    if private_key.is_empty() {
+        fail nord_err("nordvpn: a NordLynx private key is required")
+    }
+    try {
+        egress.catalog.validate_wg_key_b64(private_key, "NordLynx private key")?
+    } catch {
+        egress.catalog.CatalogError { msg } => fail nord_err("nordvpn: $msg"),
+    }
+
+    let usable_list: Vec<Server> = usable(servers, "", "", 0u64, 0u64)
+    if usable_list.is_empty() {
+        fail nord_err("nordvpn: server list contains no usable servers")
+    }
+
+    let eff_addr: str = if address.is_empty() { DEFAULT_ADDRESS } else { address.clone() }
+    let eff_dns: Vec<str> = if dns.is_empty() {
+        [DEFAULT_DNS, DEFAULT_DNS_SECONDARY]
+    } else {
+        let d: Vec<str> = Vec.with_capacity<str>(dns.len())
+        for item in dns {
+            d.push(item.clone())
+        }
+        move d
+    }
+    let eff_mtu: u16 = if mtu == 0u16 { DEFAULT_MTU } else { mtu }
+
+    let seen: Set<str> = Set.new()
+    let out: Vec<egress.catalog.Slot> = Vec.with_capacity<egress.catalog.Slot>(usable_list.len())
+    for s in usable_list {
+        let id: str = s.slot_id()
+        if id.is_empty() {
+            fail nord_err("nordvpn: usable server has an empty slot ID")
+        }
+        if !seen.insert(id.clone()) {
+            fail nord_err("nordvpn: server list contains duplicate slot ID \"$id\"")
+        }
+        let addrs: Vec<str> = [eff_addr.clone()]
+        let slot_dns: Vec<str> = Vec.with_capacity<str>(eff_dns.len())
+        for d in eff_dns {
+            slot_dns.push(d.clone())
+        }
+        let allowed: Vec<str> = ["0.0.0.0/0", "::/0"]
+        out.push(egress.catalog.Slot {
+            id: move id,
+            country: s.country_code.clone(),
+            city: s.city(),
+            device: "",
+            private_key: private_key.clone(),
+            addresses: move addrs,
+            dns: move slot_dns,
+            public_key: s.public_key.clone(),
+            preshared_key: "",
+            endpoint: s.endpoint(),
+            allowed_ips: move allowed,
+            mtu: eff_mtu,
+            keepalive,
+            file: s.hostname.clone(),
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn sample_servers() -> Vec<Server> {
+    [
+        Server {
+            id: 100u64,
+            name: "United States #100",
+            hostname: "us100.nordvpn.com",
+            station: "198.51.100.10",
+            status: "online",
+            load: 10i32,
+            public_key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+            country_code: "us",
+            country_name: "United States",
+            city_name: "new-york",
+            city_code: "us-new-york",
+            groups: [GROUP_STANDARD],
+        },
+    ]
+}
+
+test "parse_blob extracts wireguard_udp key, normalizes locations, and filters usable servers" {
+    let raw: str = """
+[
+  {
+    "id": 100,
+    "name": "United States #100",
+    "hostname": "us100.nordvpn.com",
+    "station": "198.51.100.10",
+    "status": "online",
+    "load": 15,
+    "locations": [{"country": {"code": "US", "name": "United States", "city": {"dns_name": "new_york", "name": "New York"}}}],
+    "groups": [{"title": "Standard VPN servers"}],
+    "technologies": [
+      {"identifier": "openvpn_udp", "pivot": {"status": "online"}, "metadata": []},
+      {"identifier": "wireguard_udp", "pivot": {"status": "online"}, "metadata": [{"name": "public_key", "value": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="}]}
+    ],
+    "extra_unknown": 42
+  },
+  {
+    "id": 101,
+    "hostname": "us101.nordvpn.com",
+    "station": "198.51.100.11",
+    "status": "online",
+    "load": 80,
+    "locations": [{"country": {"code": "US", "city": {"name": "Los Angeles"}}}],
+    "groups": [{"title": "Dedicated IP"}, {"title": "Standard VPN servers"}],
+    "technologies": [
+      {"identifier": "wireguard_udp", "pivot": {"status": "online"}, "metadata": [{"name": "public_key", "value": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="}]}
+    ]
+  },
+  {
+    "id": 200,
+    "hostname": "jp200.nordvpn.com",
+    "station": "198.51.100.20",
+    "status": "online",
+    "load": 25,
+    "locations": [{"country": {"code": "JP", "city": {"name": "Tokyo"}}}],
+    "groups": [{"title": "Standard VPN servers"}],
+    "technologies": [
+      {"identifier": "wireguard_udp", "pivot": {"status": "online"}, "metadata": [{"name": "public_key", "value": "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="}]}
+    ]
+  }
+]
+"""
+    let parsed: Vec<Server> = parse_blob(raw)?
+    assert parsed.len() == 3u64
+    let all_usable: Vec<Server> = usable(parsed.view_of(), "", "", 0u64, 0u64)
+    // Dedicated IP server us101 excluded; sorted by slot_id: jp200, us100.
+    assert all_usable.len() == 2u64
+    assert all_usable[0].slot_id() == "jp200" && all_usable[0].city() == "jp-tokyo"
+    assert all_usable[1].slot_id() == "us100" && all_usable[1].city() == "us-new-york"
+    assert all_usable[1].endpoint() == "198.51.100.10:51820"
+
+    assert usable(parsed.view_of(), "us", "", 0u64, 0u64).len() == 1u64
+    assert usable(parsed.view_of(), "", "us-new-york", 0u64, 0u64).len() == 1u64
+    assert usable(parsed.view_of(), "", "", 20u64, 0u64).len() == 1u64
+    assert usable(parsed.view_of(), "", "", 0u64, 1u64).len() == 1u64
+    let want_cc: Vec<str> = ["jp", "us"]
+    let want_city: Vec<str> = ["jp-tokyo", "us-new-york"]
+    assert countries(parsed.view_of()) == want_cc
+    assert cities(parsed.view_of()) == want_city
+
+    // Slot synthesis validates private key without leaking secrets.
+    let synthesized: Vec<egress.catalog.Slot> = slots(
+        parsed.view_of(),
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        DEFAULT_ADDRESS,
+        [],
+        DEFAULT_MTU,
+        DEFAULT_KEEPALIVE,
+    )?
+    assert synthesized.len() == 2u64
+    assert synthesized[0].id == "jp200"
+    assert synthesized[0].mtu == DEFAULT_MTU
+    assert synthesized[0].keepalive == DEFAULT_KEEPALIVE
+    assert synthesized[0].dns.len() == 2u64
+
+    let bad_priv: str = "SUPER_SECRET_BAD_NORD_KEY"
+    match (try slots(parsed.view_of(), bad_priv, "", [], 0u16, 0u16)) {
+        .Ok(_) => assert false,
+        .Err(e) => assert !e.msg.contains(bad_priv),
+    }
+}
+
+test "save does not chmod preexisting parent dir and locks fresh parent dir (Rust parity)" {
+    provide { std.sys.Host } {
+        provide { egress.native.CoreNative } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("ge-nordvpn-")?
+            defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+            let existing_parent: str = tmp.join("shared")?
+            assert egress.native.mkdir_single(existing_parent, 0o755u32)
+
+            let sample: Vec<Server> = sample_servers()
+            let blob: Vec<u8> = encode_servers_json(sample.view_of())
+            let cache: str = std.path.join(existing_parent, "nordvpn.json")
+            save(cache, blob.view_of())?
+
+            assert egress.native.stat_mode(existing_parent) is .Some(pm) && (pm & 0o777u32) == 0o755u32
+            assert egress.native.stat_mode(cache) is .Some(fm) && (fm & 0o777u32) == 0o600u32
+
+            // Newly created parent directory receives 0700.
+            let new_parent: str = tmp.join("fresh-dir")?
+            let cache2: str = std.path.join(new_parent, "nordvpn.json")
+            save(cache2, blob.view_of())?
+            assert egress.native.stat_mode(new_parent) is .Some(npm) && (npm & 0o777u32) == 0o700u32
+            assert egress.native.stat_mode(cache2) is .Some(fm2) && (fm2 & 0o777u32) == 0o600u32
+
+            // Round-trip load_file works on saved JSON.
+            let reloaded: Vec<Server> = load_file(cache2)?
+            assert reloaded.len() == 1u64
+            assert reloaded[0].slot_id() == "us100"
+            assert reloaded[0].city() == "us-new-york"
+        }
+    }
+}

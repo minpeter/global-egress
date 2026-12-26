@@ -1,0 +1,1760 @@
+/// HTTP/1.1 keep-alive Management & Telemetry Control API server.
+///
+/// Exact behavioral port of Rust `src/control.rs` (`egress.control`), covering all 15 routes:
+/// - `GET /healthz`
+/// - `GET /v1/info`
+/// - `GET /v1/stats`
+/// - `GET /v1/metrics` (`text/plain; version=0.0.4; charset=utf-8`)
+/// - `GET /v1/providers`
+/// - `GET /v1/country-acquisitions`
+/// - `GET /v1/slots` (`provider`, `country`, `city`, `open`, `with_ip`, `limit`)
+/// - `GET /v1/entries`
+/// - `GET /v1/ips`
+/// - `GET /v1/whoami?sess=`
+/// - `GET /v1/sessions/{name}`
+/// - `POST /v1/sessions/{name}/rotate`
+/// - `DELETE /v1/sessions/{name}`
+/// - `POST /v1/report`
+/// - `POST /v1/prefer`
+///
+/// Enforces loopback CIDR ACL bypass, constant-time Bearer token auth on all routes when
+/// configured and on mutations from non-loopback peers, 64 KiB body cap (`413` on both
+/// `Content-Length` and chunked bodies), strict JSON (`deny_unknown_fields` -> `400`), and
+/// event-driven non-blocking `std.sys.Poll` keep-alive connection multiplexing.
+namespace egress.control
+
+/// Maximum HTTP request body size accepted by mutation endpoints (64 KiB).
+pub const MAX_BODY_BYTES: u64 = 65_536u64
+
+/// Maximum HTTP request head size (16 KiB).
+priv const MAX_HEADER_BYTES: u64 = 16_384u64
+
+/// Idle keep-alive timeout before reclaiming an inactive control connection (30s).
+priv const IDLE_CONN_TIMEOUT_NS: u64 = 30_000_000_000u64
+
+/// Minimum interval between idle connection sweeps (1s).
+priv const SWEEP_INTERVAL_NS: u64 = 1_000_000_000u64
+
+/// Per-read chunk size for client socket drains.
+priv const READ_CHUNK_BYTES: u64 = 16_384u64
+
+/// Maximum bytes buffered per client connection before rejecting (`header + body + framing slack`).
+priv const MAX_RX_BUFFER_BYTES: u64 = MAX_HEADER_BYTES + MAX_BODY_BYTES + 4_096u64
+
+/// Error returned when binding or serving the Control API fails.
+@derive(std.Eq, std.Show)
+pub struct ControlError {
+    pub msg: str,
+}
+
+/// Configuration for the Control API HTTP server (`linear` because it owns a `Pool` handle).
+pub linear struct ControlOptions {
+    pub pool: egress.pool.Pool,
+    pub allowlist: egress.netguard.IpAllowlist,
+    pub token: str,
+    pub version: str,
+    pub started_at_wall_ns: i64,
+    pub started_at_mono_ns: u64,
+}
+
+/// Constructs a `ControlOptions` handle (required across namespaces because `ControlOptions` is `linear`).
+pub fn ControlOptions.new(
+    move pool: egress.pool.Pool,
+    move allowlist: egress.netguard.IpAllowlist,
+    token: str,
+    version: str,
+    started_at_wall_ns: i64,
+    started_at_mono_ns: u64,
+) -> ControlOptions {
+    ControlOptions {
+        pool: move pool,
+        allowlist: move allowlist,
+        token: token.clone(),
+        version: version.clone(),
+        started_at_wall_ns,
+        started_at_mono_ns,
+    }
+}
+
+/// Shares `ControlOptions` across worker reactors (increments `Pool` RC).
+pub fn ControlOptions.share(o: ControlOptions) -> ControlOptions {
+    let nets: Vec<egress.netguard.IpNet> = Vec.with_capacity<egress.netguard.IpNet>(o.allowlist.len())
+    for n in o.allowlist.nets_view() {
+        nets.push(n)
+    }
+    ControlOptions {
+        pool: o.pool.share(),
+        allowlist: egress.netguard.IpAllowlist.from_nets(move nets),
+        token: o.token.clone(),
+        version: o.version.clone(),
+        started_at_wall_ns: o.started_at_wall_ns,
+        started_at_mono_ns: o.started_at_mono_ns,
+    }
+}
+
+/// Releases the owned `Pool` handle inside `ControlOptions`.
+pub fn ControlOptions.release(move o: ControlOptions) {
+    let ControlOptions { pool, allowlist, token, version, started_at_wall_ns, started_at_mono_ns } = move o
+    let _ = allowlist
+    let _ = token
+    let _ = version
+    let _ = started_at_wall_ns
+    let _ = started_at_mono_ns
+    egress.pool.Pool.release(move pool)
+}
+
+// ---------------------------------------------------------------------------
+// JSON Wire Models (exact Rust Control API schema parity)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct HealthzResp {
+    status: str,
+}
+
+@derive(std.Json)
+priv struct ErrorResp {
+    error: str,
+}
+
+@derive(std.Json)
+priv struct InfoResp {
+    version: str,
+    started_at: str,
+    uptime: str,
+    slots: u64,
+}
+
+@derive(std.Json)
+priv struct ProvidersResp {
+    count: u64,
+    providers: Vec<egress.pool.ProviderInfo>,
+}
+
+@derive(std.Json)
+priv struct CountryAcqsResp {
+    count: u64,
+    countries: Vec<egress.pool.CountryAcquisition>,
+}
+
+@derive(std.Json)
+priv struct SlotsResp {
+    count: u64,
+    slots: Vec<egress.pool.SlotInfo>,
+}
+
+@derive(std.Json)
+priv struct EntriesResp {
+    count: u64,
+    entries: Vec<egress.pool.EntryInfo>,
+}
+
+@derive(std.Json)
+priv struct IpsResp {
+    count: u64,
+    ips: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct RotateResp {
+    session: str,
+    rotated: bool,
+    note: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ReportBody {
+    session: str = "",
+    slot: str = "",
+    public_ip: str = "",
+    @std.Json(alias: "target")
+    scope: str = "",
+    status: str = "",
+    reason: str = "",
+    cooldown: str = "",
+    rotate_session: Option<bool> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct PreferBody {
+    slot: str = "",
+    session: str = "",
+    public_ip: str = "",
+    @std.Json(alias: "target")
+    scope: str = "",
+    ttl: str = "",
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 Request & Response Types + Zero-Copy Wire Parser
+// ---------------------------------------------------------------------------
+
+priv struct HttpRequest {
+    method: str,
+    path: str,
+    query: str,
+    authorization: str,
+    body: Vec<u8>,
+    keep_alive: bool,
+}
+
+priv enum ParseStep {
+    Incomplete,
+    BadRequest { msg: str },
+    PayloadTooLarge,
+    Complete { req: HttpRequest, consumed: u64 },
+}
+
+priv struct HttpResponse {
+    status: u16,
+    content_type: str,
+    www_authenticate: str,
+    body: str,
+    force_close: bool,
+}
+
+priv fn status_reason(code: u16) -> str {
+    if code == 200u16 {
+        "OK"
+    } else if code == 400u16 {
+        "Bad Request"
+    } else if code == 401u16 {
+        "Unauthorized"
+    } else if code == 403u16 {
+        "Forbidden"
+    } else if code == 404u16 {
+        "Not Found"
+    } else if code == 409u16 {
+        "Conflict"
+    } else if code == 413u16 {
+        "Payload Too Large"
+    } else if code == 500u16 {
+        "Internal Server Error"
+    } else {
+        "Error"
+    }
+}
+
+priv fn json_ok_cap<T: std.Json>(val: T, initial_cap: u64) -> HttpResponse {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(initial_cap)
+    std.json.encode_pretty_into(val, std.json.PrettyOptions { indent: 2, max_output: 0 }, mut buf)
+    buf.push_byte('\n')
+    let body: str = match (try std.bytes.Bytes.into_str(move buf)) {
+        .Ok(s) => move s,
+        .Err(_) => "{}\n",
+    }
+    HttpResponse {
+        status: 200u16,
+        content_type: "application/json",
+        www_authenticate: "",
+        body: move body,
+        force_close: false,
+    }
+}
+
+priv fn json_ok<T: std.Json>(val: T) -> HttpResponse {
+    json_ok_cap(val, 512u64)
+}
+
+priv fn json_error(status: u16, msg: str) -> HttpResponse {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    std.json.encode_pretty_into(
+        ErrorResp { error: msg.clone() },
+        std.json.PrettyOptions { indent: 2, max_output: 0 },
+        mut buf,
+    )
+    buf.push_byte('\n')
+    let body: str = match (try std.bytes.Bytes.into_str(move buf)) {
+        .Ok(s) => move s,
+        .Err(_) => "{}\n",
+    }
+    HttpResponse {
+        status,
+        content_type: "application/json",
+        www_authenticate: "",
+        body: move body,
+        force_close: false,
+    }
+}
+
+priv fn json_error_close(status: u16, msg: str) -> HttpResponse {
+    let resp: HttpResponse = json_error(status, msg)
+    HttpResponse {
+        status: resp.status,
+        content_type: resp.content_type,
+        www_authenticate: resp.www_authenticate,
+        body: resp.body,
+        force_close: true,
+    }
+}
+
+priv fn write_http_response(mut tx: std.bytes.Bytes, resp: HttpResponse, keep_alive: bool) {
+    let body_bs: [u8] = resp.body
+    tx.push_str("HTTP/1.1 ")
+    tx.push_u64(resp.status.to_u64())
+    tx.push_byte(' ')
+    tx.push_str(status_reason(resp.status))
+    tx.push_str("\r\nContent-Type: ")
+    tx.push_str(resp.content_type)
+    if !resp.www_authenticate.is_empty() {
+        tx.push_str("\r\nWWW-Authenticate: ")
+        tx.push_str(resp.www_authenticate)
+    }
+    tx.push_str("\r\nContent-Length: ")
+    tx.push_u64(body_bs.len())
+    if keep_alive && !resp.force_close {
+        tx.push_str("\r\nConnection: keep-alive\r\n\r\n")
+    } else {
+        tx.push_str("\r\nConnection: close\r\n\r\n")
+    }
+    tx.push_bytes(body_bs)
+}
+
+/// Finds `\r\n\r\n` inside `buf[from..]` and returns the index of the first `\r`, or `buf.len()` if absent.
+priv fn find_header_end(buf: [u8], from: u64) -> u64 {
+    let n: u64 = buf.len()
+    if n < from + 4u64 { return n }
+    let limit: u64 = n - 3u64
+    let i: u64 = from
+    while i < limit {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Finds `\r\n` inside `buf[from..end]` and returns the index of `\r`, or `end` if absent.
+priv fn find_crlf(buf: [u8], from: u64, end: u64) -> u64 {
+    if end < from + 2u64 { return end }
+    let limit: u64 = end - 1u64
+    let i: u64 = from
+    while i < limit {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' {
+            return i
+        }
+        i += 1u64
+    }
+    end
+}
+
+priv fn parse_decimal_u64_bytes(bs: [u8]) -> Option<u64> {
+    let n: u64 = bs.len()
+    if n == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0..n {
+        let b: u8 = bs[i]
+        if b < '0' || b > '9' { return .None }
+        let d: u64 = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn parse_chunk_size_hex(bs: [u8]) -> Option<u64> {
+    let n: u64 = bs.len()
+    let end: u64 = std.bytes.find_byte(bs, 0u64, n, ';')
+    let lo: u64 = 0u64
+    while lo < end && (bs[lo] == ' ' || bs[lo] == '\t') { lo += 1u64 }
+    let hi: u64 = end
+    while hi > lo && (bs[hi - 1u64] == ' ' || bs[hi - 1u64] == '\t') { hi -= 1u64 }
+    if lo == hi { return .None }
+    let acc: u64 = 0u64
+    for i in lo..hi {
+        let .Some(nib) = egress.util.hex_nibble(bs[i]) else { return .None }
+        if acc > (std.u64.MAX >> 4u64) { return .None }
+        acc = (acc << 4u64) | nib.to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn contains_token_ci(val: str, target: str) -> bool {
+    let bs: [u8] = val
+    let n: u64 = bs.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let comma: u64 = std.bytes.find_byte(bs, pos, n, ',')
+        let tok: view str = egress.util.trim_ascii_view(val[pos..comma])
+        if egress.util.eq_ignore_ascii_case(tok, target) {
+            return true
+        }
+        if comma < n { pos = comma + 1u64 } else { break }
+    }
+    false
+}
+
+/// Parses an HTTP/1.1 chunked body starting at `body_start`, failing fast with `PayloadTooLarge`
+/// the instant cumulative decoded bytes would exceed `MAX_BODY_BYTES`.
+priv fn parse_chunked_body(buf: [u8], body_start: u64) -> Result<Option<(Vec<u8>, u64)>, bool> {
+    // Result::Err(true) => PayloadTooLarge, Result::Err(false) => BadRequest, Result::Ok(.None) => Incomplete
+    let n: u64 = buf.len()
+    let pos: u64 = body_start
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    loop {
+        let line_end: u64 = find_crlf(buf, pos, n)
+        if line_end == n {
+            // If an unbounded chunk-size line already exceeds a generous cap, fail bad request.
+            if n - pos > 1024u64 { return .Err(false) }
+            return .Ok(.None)
+        }
+        let .Some(sz) = parse_chunk_size_hex(buf[pos..line_end]) else {
+            return .Err(false)
+        }
+        pos = line_end + 2u64
+        if sz == 0u64 {
+            // Consume optional trailer headers terminated by an empty CRLF line.
+            if pos + 2u64 <= n && buf[pos] == '\r' && buf[pos + 1u64] == '\n' {
+                return .Ok(.Some((std.bytes.Bytes.into_vec(move out), pos + 2u64)))
+            }
+            let trailer_end: u64 = find_header_end(buf, pos)
+            if trailer_end == n {
+                if n - pos > MAX_HEADER_BYTES { return .Err(false) }
+                return .Ok(.None)
+            }
+            return .Ok(.Some((std.bytes.Bytes.into_vec(move out), trailer_end + 4u64)))
+        }
+        if sz > MAX_BODY_BYTES || out.len() > MAX_BODY_BYTES - sz {
+            return .Err(true)
+        }
+        if n - pos < sz + 2u64 {
+            return .Ok(.None)
+        }
+        if buf[pos + sz] != '\r' || buf[pos + sz + 1u64] != '\n' {
+            return .Err(false)
+        }
+        out.push_bytes(buf[pos..pos + sz])
+        pos = pos + sz + 2u64
+    }
+}
+
+/// Incrementally parses one HTTP/1.1 request from `buf[start..]`.
+priv fn parse_http_request(buf: [u8], start: u64) -> ParseStep {
+    let n: u64 = buf.len()
+    if start >= n { return .Incomplete }
+    let head_end: u64 = find_header_end(buf, start)
+    if head_end == n {
+        if n - start > MAX_HEADER_BYTES {
+            return .BadRequest { msg: "HTTP header exceeds limit" }
+        }
+        return .Incomplete
+    }
+    if head_end - start > MAX_HEADER_BYTES {
+        return .BadRequest { msg: "HTTP header exceeds limit" }
+    }
+
+    let head_str: str = try {
+        std.text.from_utf8_slice(buf[start..head_end])?
+    } catch {
+        std.Malformed { .. } => return .BadRequest { msg: "invalid UTF-8 in HTTP request head" },
+    }
+    let hbs: [u8] = head_str
+    let hlen: u64 = hbs.len()
+
+    let line0_end: u64 = find_crlf(hbs, 0u64, hlen)
+    let sp1: u64 = std.bytes.find_byte(hbs, 0u64, line0_end, ' ')
+    if sp1 == 0u64 || sp1 >= line0_end {
+        return .BadRequest { msg: "malformed request line" }
+    }
+    let sp2: u64 = std.bytes.find_byte(hbs, sp1 + 1u64, line0_end, ' ')
+    if sp2 <= sp1 + 1u64 || sp2 >= line0_end {
+        return .BadRequest { msg: "malformed request line" }
+    }
+    let method_v: view str = head_str[0..sp1]
+    let target_v: view str = head_str[sp1 + 1u64..sp2]
+    let version_v: view str = head_str[sp2 + 1u64..line0_end]
+    let is_http11: bool = version_v == "HTTP/1.1"
+    let is_http10: bool = version_v == "HTTP/1.0"
+    if !is_http11 && !is_http10 {
+        return .BadRequest { msg: "unsupported HTTP version" }
+    }
+
+    let t_bs: [u8] = target_v
+    let q_idx: u64 = std.bytes.find_byte(t_bs, 0u64, t_bs.len(), '?')
+    let path: str = target_v[0..q_idx].clone()
+    let query: str = if q_idx < t_bs.len() {
+        target_v[q_idx + 1u64..target_v.len()].clone()
+    } else {
+        ""
+    }
+    if path.is_empty() {
+        return .BadRequest { msg: "empty request path" }
+    }
+
+    let auth: str = ""
+    let has_content_length: bool = false
+    let content_length: u64 = 0u64
+    let is_chunked: bool = false
+    let keep_alive: bool = is_http11
+
+    let pos: u64 = if line0_end + 2u64 <= hlen { line0_end + 2u64 } else { hlen }
+    while pos < hlen {
+        let lend: u64 = find_crlf(hbs, pos, hlen)
+        let colon: u64 = std.bytes.find_byte(hbs, pos, lend, ':')
+        if colon == pos || colon >= lend {
+            return .BadRequest { msg: "malformed HTTP header" }
+        }
+        let k_v: view str = head_str[pos..colon]
+        let v_v: view str = egress.util.trim_ascii_view(head_str[colon + 1u64..lend])
+        let k_bs: [u8] = k_v
+        if egress.util.eq_ignore_ascii_case_bytes(k_bs, "authorization") {
+            auth = v_v.to_owned()
+        } else if egress.util.eq_ignore_ascii_case_bytes(k_bs, "content-length") {
+            let v_bs: [u8] = v_v
+            let .Some(cl) = parse_decimal_u64_bytes(v_bs) else {
+                return .BadRequest { msg: "invalid Content-Length header" }
+            }
+            if has_content_length && cl != content_length {
+                return .BadRequest { msg: "conflicting Content-Length headers" }
+            }
+            has_content_length = true
+            content_length = cl
+        } else if egress.util.eq_ignore_ascii_case_bytes(k_bs, "transfer-encoding") {
+            if contains_token_ci(v_v, "chunked") {
+                is_chunked = true
+            }
+        } else if egress.util.eq_ignore_ascii_case_bytes(k_bs, "connection") {
+            if contains_token_ci(v_v, "close") {
+                keep_alive = false
+            } else if is_http10 && contains_token_ci(v_v, "keep-alive") {
+                keep_alive = true
+            }
+        }
+        pos = if lend + 2u64 <= hlen { lend + 2u64 } else { hlen }
+    }
+
+    let body_start: u64 = head_end + 4u64
+    if is_chunked {
+        match parse_chunked_body(buf, body_start) {
+            .Err(too_large) => {
+                if too_large { return .PayloadTooLarge }
+                return .BadRequest { msg: "malformed chunked request body" }
+            }
+            .Ok(.None) => return .Incomplete,
+            .Ok(.Some((body, end_pos))) => {
+                return .Complete {
+                    req: HttpRequest {
+                        method: method_v.to_owned(),
+                        path: move path,
+                        query: move query,
+                        authorization: move auth,
+                        body: move body,
+                        keep_alive,
+                    },
+                    consumed: end_pos - start,
+                }
+            }
+        }
+    }
+
+    if has_content_length {
+        if content_length > MAX_BODY_BYTES {
+            return .PayloadTooLarge
+        }
+        if n - body_start < content_length {
+            return .Incomplete
+        }
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(content_length)
+        if content_length > 0u64 {
+            b.push_bytes(buf[body_start..body_start + content_length])
+        }
+        let body: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+        return .Complete {
+            req: HttpRequest {
+                method: method_v.to_owned(),
+                path: move path,
+                query: move query,
+                authorization: move auth,
+                body: move body,
+                keep_alive,
+            },
+            consumed: (body_start + content_length) - start,
+        }
+    }
+
+    .Complete {
+        req: HttpRequest {
+            method: method_v.to_owned(),
+            path: move path,
+            query: move query,
+            authorization: move auth,
+            body: [],
+            keep_alive,
+        },
+        consumed: body_start - start,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Auth, ACL, Query Decoding, Scope Normalization & Route Dispatch
+// ---------------------------------------------------------------------------
+
+priv fn is_mutation(method: str, path: str) -> bool {
+    if method != "POST" && method != "DELETE" {
+        return false
+    }
+    path == "/v1/report"
+        || path == "/v1/prefer"
+        || path.ends_with("/rotate")
+        || (method == "DELETE" && path.starts_with("/v1/sessions/"))
+}
+
+priv fn token_ok(auth_header: str, expected: str) -> bool needs { egress.native.CoreNative } {
+    if expected.is_empty() || auth_header.is_empty() {
+        return false
+    }
+    let bs: [u8] = auth_header
+    let sp: u64 = std.bytes.find_byte(bs, 0u64, bs.len(), ' ')
+    if sp == 0u64 || sp >= bs.len() {
+        return false
+    }
+    if !egress.util.eq_ignore_ascii_case_bytes(bs[0..sp], "bearer") {
+        return false
+    }
+    let val: view str = egress.util.trim_ascii_view(auth_header[sp + 1u64..auth_header.len()])
+    egress.util.ct_eq(val.to_owned(), expected)
+}
+
+/// Validates and normalizes a health scope token (matches Rust `normalize_health_scope`).
+priv fn normalize_health_scope(raw: str) -> str {
+    let trimmed: view str = egress.util.trim_ascii_view(raw)
+    if trimmed.is_empty() || trimmed.len() > 128u64 {
+        return ""
+    }
+    let bs: [u8] = trimmed
+    for i in 0..bs.len() {
+        let b: u8 = bs[i]
+        let ok: bool = std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == ':'
+        if !ok { return "" }
+    }
+    egress.util.to_ascii_lower(trimmed.to_owned())
+}
+
+/// Form-urlencoded component decoder (`+` -> space, `%XX` -> byte) over `qs[start..end]`.
+priv fn decode_form_slice(qs: str, start: u64, end: u64) -> str {
+    if start >= end { return "" }
+    let bs: [u8] = qs
+    let has_special: bool = for i in start..end {
+        if bs[i] == '+' || bs[i] == '%' { break true }
+    } else {
+        false
+    }
+    if !has_special {
+        return qs[start..end].clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+    let i: u64 = start
+    while i < end {
+        let b: u8 = bs[i]
+        if b == '+' {
+            out.push_byte(' ')
+            i += 1u64
+        } else if b == '%' && i + 2u64 < end {
+            if egress.util.hex_nibble(bs[i + 1u64]) is .Some(hi)
+                && egress.util.hex_nibble(bs[i + 2u64]) is .Some(lo)
+            {
+                out.push_byte((hi << 4u8) | lo)
+                i += 3u64
+            } else {
+                out.push_byte(b)
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() ?? qs[start..end].clone()
+}
+
+/// Parses an `application/x-www-form-urlencoded` query string into a `Map<str, str>`.
+priv fn parse_query(qs: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if qs.is_empty() { return out }
+    let bs: [u8] = qs
+    let n: u64 = bs.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let amp: u64 = std.bytes.find_byte(bs, pos, n, '&')
+        if amp > pos {
+            let eq: u64 = std.bytes.find_byte(bs, pos, amp, '=')
+            let k: str = decode_form_slice(qs, pos, eq)
+            let v: str = if eq < amp { decode_form_slice(qs, eq + 1u64, amp) } else { "" }
+            out.insert(move k, move v)
+        }
+        if amp < n { pos = amp + 1u64 } else { break }
+    }
+    out
+}
+
+priv fn query_str(query: Map<str, str>, key: str) -> str {
+    match query.get_view_str(key) {
+        .Some(v) => v.to_owned(),
+        .None => "",
+    }
+}
+
+priv fn query_bool(query: Map<str, str>, key: str) -> bool {
+    match query.get_view_str(key) {
+        .Some(v) => v == "1" || v == "true",
+        .None => false,
+    }
+}
+
+priv fn render_session(pool: egress.pool.Pool, name: str) -> HttpResponse needs { std.sys.Clock } {
+    match pool.session(name) {
+        .Some(info) => json_ok(info),
+        .None => json_error(404u16, "session \"$name\" is not bound"),
+    }
+}
+
+priv fn handle_rotate(pool: egress.pool.Pool, name: str) -> HttpResponse needs { egress.tor.TorNative } {
+    let rotated: bool = pool.rotate(name)
+    pool.flush_tor_rotations()
+    json_ok(RotateResp {
+        session: name.clone(),
+        rotated,
+        note: "the next request for this session selects a new slot",
+    })
+}
+
+priv fn handle_slots(pool: egress.pool.Pool, query: Map<str, str>) -> HttpResponse needs { std.sys.Clock } {
+    let filter: egress.pool.SlotFilter = egress.pool.SlotFilter {
+        provider: query_str(query, "provider"),
+        country: query_str(query, "country"),
+        city: query_str(query, "city"),
+        open_only: query_bool(query, "open"),
+        with_ip: query_bool(query, "with_ip"),
+    }
+    let slots: Vec<egress.pool.SlotInfo> = pool.slots(filter)
+    let limit_raw: str = query_str(query, "limit")
+    if !limit_raw.is_empty() {
+        let limit_res: Result<u64, bool> = try {
+            .Ok(std.num.parse_u64(limit_raw)?)
+        } catch {
+            _ => .Err(true),
+        }
+        match limit_res {
+            .Ok(limit) => {
+                if limit < slots.len() {
+                    slots.truncate(limit)
+                }
+            }
+            .Err(_) => return json_error(400u16, "limit must be a non-negative integer"),
+        }
+    }
+    let count: u64 = slots.len()
+    let cap_hint: u64 = count * 384u64 + 64u64
+    json_ok_cap(SlotsResp { count, slots: move slots }, cap_hint)
+}
+
+priv fn handle_report(body_bytes: [u8], pool: egress.pool.Pool) -> HttpResponse needs { std.sys.Clock, egress.tor.TorNative } {
+    if body_bytes.len() > MAX_BODY_BYTES {
+        return json_error(413u16, "request body exceeds 64 KiB limit")
+    }
+    let body_str: str = try {
+        std.text.from_utf8_slice(body_bytes)?
+    } catch {
+        std.Malformed { .. } => return json_error(400u16, "invalid JSON body: invalid UTF-8"),
+    }
+    let parsed: ReportBody = try {
+        std.json.decode<ReportBody>(body_str)?
+    } catch {
+        std.json.Bad { at, expected, .. } => {
+            return json_error(400u16, "invalid JSON body at byte $at (expected $expected)")
+        }
+    }
+    if parsed.session.is_empty() && parsed.slot.is_empty() {
+        return json_error(400u16, "either session or slot is required")
+    }
+    let scope: str = normalize_health_scope(parsed.scope)
+    if scope.is_empty() {
+        return json_error(400u16, "scope is required and must be a safe opaque token")
+    }
+    let ip_view: view str = egress.util.trim_ascii_view(parsed.public_ip)
+    let pub_ip: std.sys.IpAddr = try {
+        std.sys.IpAddr.parse(ip_view)?
+    } catch {
+        std.Malformed { .. } => return json_error(400u16, "public_ip must be an IP address"),
+    }
+    let cooldown_ns: Option<u64> = if parsed.cooldown.is_empty() {
+        .None
+    } else {
+        try {
+            .Some(egress.policy.parse_go_duration(parsed.cooldown)?)
+        } catch {
+            egress.policy.PolicyError { .. } => {
+                return json_error(400u16, "cooldown must be a duration such as \"30m\"")
+            }
+        }
+    }
+    let rotate: bool = match parsed.rotate_session {
+        .Some(b) => b,
+        .None => !parsed.session.is_empty(),
+    }
+    let input: egress.pool.ReportInput = egress.pool.ReportInput {
+        slot: parsed.slot,
+        public_ip: .Some(pub_ip),
+        session: parsed.session,
+        target: move scope,
+        status: parsed.status,
+        cooldown_ns,
+        reason: parsed.reason,
+        rotate_session: rotate,
+    }
+    try {
+        let res: egress.pool.ReportResult = pool.report(input)?
+        pool.flush_tor_rotations()
+        json_ok(res)
+    } catch {
+        egress.pool.PoolError.IdentityMismatch => {
+            json_error(409u16, egress.pool.PoolError.IdentityMismatch.message())
+        }
+        egress.pool.PoolError.InvalidInput { msg } => json_error(400u16, msg),
+        e => json_error(404u16, e.message()),
+    }
+}
+
+priv fn handle_prefer(body_bytes: [u8], pool: egress.pool.Pool) -> HttpResponse needs { std.sys.Clock } {
+    if body_bytes.len() > MAX_BODY_BYTES {
+        return json_error(413u16, "request body exceeds 64 KiB limit")
+    }
+    let body_str: str = try {
+        std.text.from_utf8_slice(body_bytes)?
+    } catch {
+        std.Malformed { .. } => return json_error(400u16, "invalid JSON body: invalid UTF-8"),
+    }
+    let parsed: PreferBody = try {
+        std.json.decode<PreferBody>(body_str)?
+    } catch {
+        std.json.Bad { at, expected, .. } => {
+            return json_error(400u16, "invalid JSON body at byte $at (expected $expected)")
+        }
+    }
+    let scope: str = normalize_health_scope(parsed.scope)
+    if (parsed.slot.is_empty() && parsed.session.is_empty()) || scope.is_empty() {
+        return json_error(400u16, "slot and scope are required")
+    }
+    let ip_view: view str = egress.util.trim_ascii_view(parsed.public_ip)
+    let pub_ip: std.sys.IpAddr = try {
+        std.sys.IpAddr.parse(ip_view)?
+    } catch {
+        std.Malformed { .. } => return json_error(400u16, "public_ip must be an IP address"),
+    }
+    let ttl_ns: Option<u64> = if parsed.ttl.is_empty() {
+        .None
+    } else {
+        try {
+            .Some(egress.policy.parse_go_duration(parsed.ttl)?)
+        } catch {
+            egress.policy.PolicyError { .. } => {
+                return json_error(400u16, "ttl must be a duration such as \"30m\"")
+            }
+        }
+    }
+    let input: egress.pool.PreferInput = egress.pool.PreferInput {
+        slot: parsed.slot,
+        public_ip: .Some(pub_ip),
+        session: parsed.session,
+        target: move scope,
+        ttl_ns,
+    }
+    try {
+        let res: egress.pool.PreferResult = pool.prefer(input)?
+        json_ok(res)
+    } catch {
+        egress.pool.PoolError.IdentityMismatch => {
+            json_error(409u16, egress.pool.PoolError.IdentityMismatch.message())
+        }
+        egress.pool.PoolError.InvalidInput { msg } => json_error(400u16, msg),
+        e => json_error(404u16, e.message()),
+    }
+}
+
+/// Dispatches one parsed HTTP/1.1 request across all 15 Control API routes.
+priv fn dispatch_request(
+    req: HttpRequest,
+    peer_ip: std.sys.IpAddr,
+    opts: ControlOptions,
+) -> HttpResponse needs { std.sys.Clock, egress.native.CoreNative, egress.tor.TorNative } {
+    let ip: std.sys.IpAddr = egress.netguard.unmap_ip(peer_ip)
+    if !opts.allowlist.allows_control_client(ip) {
+        let ip_txt: str = ip.text()
+        return json_error(403u16, "client $ip_txt is not allowed")
+    }
+
+    let mutation: bool = is_mutation(req.method, req.path)
+    let need_auth: bool = (mutation && !egress.netguard.is_loopback(ip)) || !opts.token.is_empty()
+    if need_auth && !token_ok(req.authorization, opts.token) {
+        return HttpResponse {
+            status: 401u16,
+            content_type: "application/json",
+            www_authenticate: "Bearer realm=\"global-egress\"",
+            body: "{\"error\":\"missing or invalid bearer token\"}",
+            force_close: false,
+        }
+    }
+
+    if req.method == "GET" {
+        if req.path == "/healthz" {
+            return json_ok(HealthzResp { status: "ok" })
+        }
+        if req.path == "/v1/info" {
+            let elapsed_ns: u64 = std.sys.Clock.now().saturating_sub(opts.started_at_mono_ns)
+            let uptime_secs: u64 = elapsed_ns / 1_000_000_000u64
+            let info: InfoResp = InfoResp {
+                version: opts.version.clone(),
+                started_at: egress.util.format_rfc3339(opts.started_at_wall_ns),
+                uptime: "${uptime_secs}s",
+                slots: opts.pool.len(),
+            }
+            return json_ok(info)
+        }
+        if req.path == "/v1/stats" {
+            return json_ok(opts.pool.stats())
+        }
+        if req.path == "/v1/metrics" {
+            let prom: str = opts.pool.render_metrics()
+            return HttpResponse {
+                status: 200u16,
+                content_type: "text/plain; version=0.0.4; charset=utf-8",
+                www_authenticate: "",
+                body: move prom,
+                force_close: false,
+            }
+        }
+        if req.path == "/v1/providers" {
+            let providers: Vec<egress.pool.ProviderInfo> = opts.pool.providers()
+            let count: u64 = providers.len()
+            return json_ok(ProvidersResp { count, providers: move providers })
+        }
+        if req.path == "/v1/country-acquisitions" {
+            let countries: Vec<egress.pool.CountryAcquisition> = opts.pool.country_acquisitions()
+            let count: u64 = countries.len()
+            return json_ok(CountryAcqsResp { count, countries: move countries })
+        }
+        if req.path == "/v1/slots" {
+            let query: Map<str, str> = parse_query(req.query)
+            return handle_slots(opts.pool, query)
+        }
+        if req.path == "/v1/entries" {
+            let entries: Vec<egress.pool.EntryInfo> = opts.pool.entries()
+            let count: u64 = entries.len()
+            return json_ok(EntriesResp { count, entries: move entries })
+        }
+        if req.path == "/v1/ips" {
+            let ips: Vec<str> = opts.pool.unique_public_ips()
+            let count: u64 = ips.len()
+            return json_ok(IpsResp { count, ips: move ips })
+        }
+        if req.path == "/v1/whoami" {
+            let query: Map<str, str> = parse_query(req.query)
+            let name: str = query_str(query, "sess")
+            if name.is_empty() {
+                return json_error(400u16, "query parameter sess is required")
+            }
+            return render_session(opts.pool, name)
+        }
+        if req.path.starts_with("/v1/sessions/") {
+            let name: view str = req.path[13u64..req.path.len()]
+            if name.is_empty() || name.contains("/") {
+                return json_error(404u16, "not found")
+            }
+            return render_session(opts.pool, name)
+        }
+        return json_error(404u16, "not found")
+    }
+
+    if req.method == "POST" {
+        if req.path == "/v1/report" {
+            return handle_report(req.body.view_of(), opts.pool)
+        }
+        if req.path == "/v1/prefer" {
+            return handle_prefer(req.body.view_of(), opts.pool)
+        }
+        if req.path.starts_with("/v1/sessions/") && req.path.ends_with("/rotate") {
+            // Guard against overlapping prefix/suffix on "/v1/sessions/rotate" (len 19 < 13 + 7).
+            if req.path.len() < 21u64 {
+                return json_error(400u16, "session name is required")
+            }
+            let inner: view str = req.path[13u64..req.path.len() - 7u64]
+            if inner.is_empty() || inner.contains("/") {
+                return json_error(400u16, "session name is required")
+            }
+            return handle_rotate(opts.pool, inner)
+        }
+        return json_error(404u16, "not found")
+    }
+
+    if req.method == "DELETE" {
+        if req.path.starts_with("/v1/sessions/") {
+            let name: view str = req.path[13u64..req.path.len()]
+            if name.is_empty() || name.contains("/") {
+                return json_error(400u16, "session name is required")
+            }
+            return handle_rotate(opts.pool, name)
+        }
+        return json_error(404u16, "not found")
+    }
+
+    json_error(404u16, "not found")
+}
+
+// ---------------------------------------------------------------------------
+// Non-Blocking `std.sys.Poll` Keep-Alive Reactor (Zero-Latency Shutdown)
+// ---------------------------------------------------------------------------
+
+priv struct ClientConn {
+    active: bool,
+    fd_raw: i32,
+    reg: bool,
+    interest: std.sys.Interest,
+    peer_ip: std.sys.IpAddr,
+    rx: std.bytes.Bytes,
+    rx_pos: u64,
+    tx: std.bytes.Bytes,
+    tx_pos: u64,
+    close_after_tx: bool,
+    last_active_ns: u64,
+}
+
+priv fn new_client_conn(fd_raw: i32, peer_ip: std.sys.IpAddr, now_ns: u64) -> ClientConn {
+    ClientConn {
+        active: true,
+        fd_raw,
+        reg: false,
+        interest: std.sys.Interest.empty(),
+        peer_ip,
+        rx: std.bytes.Bytes.with_capacity(2048),
+        rx_pos: 0u64,
+        tx: std.bytes.Bytes.with_capacity(4096),
+        tx_pos: 0u64,
+        close_after_tx: false,
+        last_active_ns: now_ns,
+    }
+}
+
+priv fn compact_rx(mut c: ClientConn) {
+    if c.rx_pos == 0u64 { return }
+    let len: u64 = c.rx.len()
+    if c.rx_pos >= len {
+        c.rx.clear()
+        c.rx_pos = 0u64
+        return
+    }
+    let rem: u64 = len - c.rx_pos
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rem)
+    tmp.push_bytes(c.rx.view_of()[c.rx_pos..len])
+    c.rx = move tmp
+    c.rx_pos = 0u64
+}
+
+priv fn close_slot(
+    mut poller: std.sys.Poller,
+    mut conns: Vec<ClientConn>,
+    mut free_slots: Vec<u64>,
+    mut active_conns: u64,
+    slot_idx: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if slot_idx >= conns.len() || !conns[slot_idx].active {
+        return
+    }
+    let fd_raw: i32 = conns[slot_idx].fd_raw
+    let was_reg: bool = conns[slot_idx].reg
+    egress.proxy_core.raw_deregister_and_close(mut poller, fd_raw, was_reg)
+    conns[slot_idx].active = false
+    conns[slot_idx].fd_raw = -1i32
+    conns[slot_idx].reg = false
+    conns[slot_idx].interest = std.sys.Interest.empty()
+    conns[slot_idx].rx.clear()
+    conns[slot_idx].rx_pos = 0u64
+    conns[slot_idx].tx.clear()
+    conns[slot_idx].tx_pos = 0u64
+    conns[slot_idx].close_after_tx = false
+    if active_conns > 0u64 {
+        active_conns -= 1u64
+    }
+    free_slots.push(slot_idx)
+}
+
+priv fn flush_tx(mut c: ClientConn) -> bool needs { std.sys.Net, std.os.Libc } {
+    // Returns false if a fatal write error occurred.
+    while c.tx_pos < c.tx.len() {
+        match egress.proxy_core.raw_send_from_fast(c.fd_raw, c.tx, c.tx_pos) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                c.tx_pos += n
+                if c.tx_pos >= c.tx.len() {
+                    c.tx.clear()
+                    c.tx_pos = 0u64
+                    break
+                }
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock || e.is_interrupted() {
+                    break
+                }
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Parses a listen address string (`"127.0.0.1:8080"`, `"[::1]:8080"`, `"localhost:8080"`, `":8080"`).
+pub fn parse_listen_addr(addr: str) -> std.sys.SocketAddr fails { ControlError } {
+    try {
+        egress.proxy_core.parse_listen_addr(addr)?
+    } catch {
+        egress.util.UtilError { msg } => fail ControlError { msg },
+    }
+}
+
+/// Linear job packet for transferring a control-reactor's handles across `fork` via `Channel`.
+priv linear struct ControlJob {
+    fd: std.os.Fd,
+    opts: ControlOptions,
+    shutdown: egress.proxy_core.ShutdownToken,
+}
+
+priv fn ControlJob.release(move j: ControlJob) needs { std.sys.Net } {
+    let ControlJob { fd, opts, shutdown } = move j
+    std.sys.Net.close_quiet(move fd)
+    ControlOptions.release(move opts)
+    egress.proxy_core.ShutdownToken.release(move shutdown)
+}
+
+priv fn enqueue_control_job(ch: std.sync.Channel<ControlJob>, move job: ControlJob) needs { std.sys.Net } {
+    match ch.try_send(move job) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => ControlJob.release(move item),
+        .Err(.Closed { item }) => ControlJob.release(move item),
+    }
+}
+
+/// Serves the Control API on an already-bound listening socket `listener` until `shutdown` triggers.
+pub fn serve_control_fd(
+    move listener: std.os.Fd,
+    move opts: ControlOptions,
+    move shutdown: egress.proxy_core.ShutdownToken,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, egress.native.CoreNative, egress.tor.TorNative } fails { ControlError } {
+    defer std.sys.Net.close_quiet(move listener)
+    defer ControlOptions.release(move opts)
+    defer egress.proxy_core.ShutdownToken.release(move shutdown)
+
+    try {
+        std.sys.Net.set_nonblocking(listener, true)?
+    } catch {
+        e => fail ControlError { msg: "control set_nonblocking failed: ${e.kind}" },
+    }
+
+    let poller: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        e => fail ControlError { msg: "control poller open failed: ${e.kind}" },
+    }
+    defer {
+        let _ = try std.sys.Poll.close(mut poller)
+    }
+
+    if (try poller.waker(egress.proxy_core.SHUTDOWN_WAKE_TOKEN)) is .Ok(w) {
+        shutdown.register_waker(move w)
+    }
+
+    try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            listener.borrow(),
+            egress.proxy_core.LISTENER_TOKEN,
+            std.sys.Interest.of(.Readable),
+        )?
+    } catch {
+        e => fail ControlError { msg: "control poller register listener failed: ${e.kind}" },
+    }
+
+    let conns: Vec<ClientConn> = []
+    let free_slots: Vec<u64> = []
+    let active_conns: u64 = 0u64
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+    let last_sweep_ns: u64 = std.sys.Clock.now()
+
+    while !shutdown.is_shutdown() {
+        events.clear()
+        // Fast non-blocking poll first: while connections are active and events are already
+        // queued, this avoids Poll.Live.wait's enter_blocking/exit_blocking P-token handoff.
+        let n_events: u64 = try {
+            std.sys.Poll.wait(mut poller, mut events, .Some(0u64))?
+        } catch {
+            e => {
+                if e.is_interrupted() {
+                    0u64
+                } else {
+                    fail ControlError { msg: "control poll wait failed: ${e.kind}" }
+                }
+            }
+        }
+        if n_events == 0u64 {
+            let poll_timeout: Option<u64> = if active_conns > 0u64 {
+                .Some(SWEEP_INTERVAL_NS)
+            } else {
+                .None
+            }
+            n_events = try {
+                std.sys.Poll.wait(mut poller, mut events, poll_timeout)?
+            } catch {
+                e => {
+                    if e.is_interrupted() {
+                        0u64
+                    } else {
+                        fail ControlError { msg: "control poll wait failed: ${e.kind}" }
+                    }
+                }
+            }
+        }
+
+        let now_ns: u64 = std.sys.Clock.now()
+        for ei in 0..n_events {
+            let ev: std.sys.PollEvent = events[ei]
+            if ev.token == egress.proxy_core.SHUTDOWN_WAKE_TOKEN {
+                if shutdown.is_shutdown() { break }
+                continue
+            }
+            if ev.token == egress.proxy_core.LISTENER_TOKEN {
+                loop {
+                    // Direct POSIX accept4(SOCK_CLOEXEC | SOCK_NONBLOCK) + TCP_NODELAY; avoids
+                    // Net.Live.accept_nonblocking's per-call fcntl(F_GETFL) probe.
+                    let cfd_raw: i32 = try {
+                        let cfd: std.os.Fd = std.os.accept_nonblocking(listener)?
+                        std.os.into_raw(move cfd)
+                    } catch {
+                        std.os.Errno { .. } => -1i32,
+                    }
+                    if cfd_raw < 0i32 { break }
+                    let peer_opt: Option<std.sys.IpAddr> = egress.util.peer_ip_raw(cfd_raw)
+                    let .Some(raw_peer) = peer_opt else {
+                        egress.proxy_core.raw_close(cfd_raw)
+                        continue
+                    }
+                    let peer_ip: std.sys.IpAddr = egress.netguard.unmap_ip(raw_peer)
+                    let slot_idx: u64 = match (try free_slots.pop()) {
+                        .Ok(idx) => {
+                            conns[idx] = new_client_conn(cfd_raw, peer_ip, now_ns)
+                            idx
+                        }
+                        .Err(_) => {
+                            let idx: u64 = conns.len()
+                            conns.push(new_client_conn(cfd_raw, peer_ip, now_ns))
+                            idx
+                        }
+                    }
+                    active_conns += 1u64
+                    let tok: std.sys.Token = std.sys.Token { raw: slot_idx + 1u64 }
+                    let reg: bool = false
+                    let cur_int: std.sys.Interest = std.sys.Interest.empty()
+                    egress.proxy_core.raw_sync_fd_interest(mut poller, cfd_raw, tok, mut reg, mut cur_int, true, false)
+                    conns[slot_idx].reg = reg
+                    conns[slot_idx].interest = cur_int
+                    if !reg {
+                        close_slot(mut poller, mut conns, mut free_slots, mut active_conns, slot_idx)
+                    }
+                }
+                continue
+            }
+
+            if ev.token.raw == 0u64 { continue }
+            let slot_idx: u64 = ev.token.raw - 1u64
+            if slot_idx >= conns.len() || !conns[slot_idx].active { continue }
+
+            let drop_conn: bool = false
+            let peer_eof: bool = false
+
+            if ev.readable && !conns[slot_idx].close_after_tx {
+                let reads: u64 = 0u64
+                while reads < 8u64 {
+                    let buffered: u64 = conns[slot_idx].rx.len() - conns[slot_idx].rx_pos
+                    if buffered >= MAX_RX_BUFFER_BYTES {
+                        break
+                    }
+                    let room: u64 = MAX_RX_BUFFER_BYTES - buffered
+                    let want: u64 = if room < READ_CHUNK_BYTES { room } else { READ_CHUNK_BYTES }
+                    match egress.proxy_core.raw_recv_upto(conns[slot_idx].fd_raw, mut conns[slot_idx].rx, want) {
+                        .Ok(n) => {
+                            if n == 0u64 {
+                                peer_eof = true
+                                break
+                            }
+                            conns[slot_idx].last_active_ns = now_ns
+                            reads += 1u64
+                            if n < want { break }
+                        }
+                        .Err(e) => {
+                            if e.kind is .WouldBlock || e.is_interrupted() {
+                                break
+                            }
+                            drop_conn = true
+                            break
+                        }
+                    }
+                }
+
+                // Parse and dispatch all complete HTTP/1.1 requests buffered in rx.
+                while !drop_conn && !conns[slot_idx].close_after_tx && conns[slot_idx].rx_pos < conns[slot_idx].rx.len() {
+                    let step: ParseStep = parse_http_request(conns[slot_idx].rx.view_of(), conns[slot_idx].rx_pos)
+                    match move step {
+                        .Incomplete => break,
+                        .BadRequest { msg } => {
+                            let resp: HttpResponse = json_error_close(400u16, msg)
+                            write_http_response(mut conns[slot_idx].tx, resp, false)
+                            conns[slot_idx].close_after_tx = true
+                            conns[slot_idx].rx.clear()
+                            conns[slot_idx].rx_pos = 0u64
+                            break
+                        }
+                        .PayloadTooLarge => {
+                            let resp: HttpResponse = json_error_close(413u16, "request body exceeds 64 KiB limit")
+                            write_http_response(mut conns[slot_idx].tx, resp, false)
+                            conns[slot_idx].close_after_tx = true
+                            conns[slot_idx].rx.clear()
+                            conns[slot_idx].rx_pos = 0u64
+                            break
+                        }
+                        .Complete { req, consumed } => {
+                            let ka: bool = req.keep_alive
+                            conns[slot_idx].rx_pos += consumed
+                            let resp: HttpResponse = dispatch_request(req, conns[slot_idx].peer_ip, opts)
+                            let close_now: bool = !ka || resp.force_close
+                            write_http_response(mut conns[slot_idx].tx, resp, !close_now)
+                            if close_now {
+                                conns[slot_idx].close_after_tx = true
+                                break
+                            }
+                        }
+                    }
+                }
+                compact_rx(mut conns[slot_idx])
+                if peer_eof {
+                    if conns[slot_idx].tx_pos >= conns[slot_idx].tx.len() {
+                        drop_conn = true
+                    } else {
+                        conns[slot_idx].close_after_tx = true
+                    }
+                }
+            }
+
+            if !drop_conn && (ev.writable || conns[slot_idx].tx_pos < conns[slot_idx].tx.len()) {
+                if !flush_tx(mut conns[slot_idx]) {
+                    drop_conn = true
+                } else {
+                    conns[slot_idx].last_active_ns = now_ns
+                }
+            }
+
+            if !drop_conn && conns[slot_idx].close_after_tx && conns[slot_idx].tx_pos >= conns[slot_idx].tx.len() {
+                drop_conn = true
+            }
+            if !drop_conn && (ev.error || (ev.hangup && conns[slot_idx].tx_pos >= conns[slot_idx].tx.len())) {
+                drop_conn = true
+            }
+
+            if drop_conn {
+                close_slot(mut poller, mut conns, mut free_slots, mut active_conns, slot_idx)
+            } else {
+                let need_write: bool = conns[slot_idx].tx_pos < conns[slot_idx].tx.len()
+                let want_read: bool = !conns[slot_idx].close_after_tx
+                let tok: std.sys.Token = std.sys.Token { raw: slot_idx + 1u64 }
+                let reg: bool = conns[slot_idx].reg
+                let cur_int: std.sys.Interest = conns[slot_idx].interest
+                egress.proxy_core.raw_sync_fd_interest(
+                    mut poller,
+                    conns[slot_idx].fd_raw,
+                    tok,
+                    mut reg,
+                    mut cur_int,
+                    want_read,
+                    need_write,
+                )
+                conns[slot_idx].reg = reg
+                conns[slot_idx].interest = cur_int
+                if !reg {
+                    close_slot(mut poller, mut conns, mut free_slots, mut active_conns, slot_idx)
+                }
+            }
+        }
+
+        if active_conns > 0u64 && now_ns.saturating_sub(last_sweep_ns) >= SWEEP_INTERVAL_NS {
+            last_sweep_ns = now_ns
+            for idx in 0..conns.len() {
+                if conns[idx].active && now_ns.saturating_sub(conns[idx].last_active_ns) > IDLE_CONN_TIMEOUT_NS {
+                    close_slot(mut poller, mut conns, mut free_slots, mut active_conns, idx)
+                }
+            }
+        }
+    }
+
+    let _ = try std.sys.Poll.deregister_fd(mut poller, listener.borrow())
+    for idx in 0..conns.len() {
+        if conns[idx].active {
+            close_slot(mut poller, mut conns, mut free_slots, mut active_conns, idx)
+        }
+    }
+}
+
+/// Serves the Control API across pre-bound `SO_REUSEPORT` `listeners` until `shutdown` triggers.
+pub fn serve_control_listeners(
+    move listeners: egress.proxy_core.BoundListeners,
+    move opts: ControlOptions,
+    move shutdown: egress.proxy_core.ShutdownToken,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.tasks.Tasks, egress.native.CoreNative, egress.tor.TorNative } {
+    let fds: Vec<std.os.Fd> = egress.proxy_core.BoundListeners.into_fds(move listeners)
+    let n: u64 = fds.len_linear()
+    if n == 0u64 {
+        fds.drain_with { move f => std.sys.Net.close_quiet(move f) }
+        ControlOptions.release(move opts)
+        egress.proxy_core.ShutdownToken.release(move shutdown)
+        return
+    }
+    if n == 1u64 {
+        let fd0_res: Result<std.os.Fd, NotFound> = try fds.pop_linear()
+        fds.drain_with { move f => std.sys.Net.close_quiet(move f) }
+        match move fd0_res {
+            .Ok(fd0) => {
+                let _ = try serve_control_fd(move fd0, move opts, move shutdown)
+            }
+            .Err(_) => {
+                ControlOptions.release(move opts)
+                egress.proxy_core.ShutdownToken.release(move shutdown)
+            }
+        }
+        return
+    }
+
+    let job_ch: std.sync.Channel<ControlJob> = std.sync.Channel.unbounded<ControlJob>()
+    defer std.sync.Channel.close_drain<ControlJob>(move job_ch) { move j => ControlJob.release(move j) }
+
+    let spawned: u64 = 0u64
+    while fds.len_linear() > 1u64 {
+        let fdi_res: Result<std.os.Fd, NotFound> = try fds.pop_linear()
+        let .Ok(fdi) = move fdi_res else { break }
+        enqueue_control_job(job_ch, ControlJob {
+            fd: move fdi,
+            opts: opts.share(),
+            shutdown: shutdown.share(),
+        })
+        spawned += 1u64
+    }
+
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _w in 0..spawned {
+            let t = fork {
+                if job_ch.try_recv() is .Ok(job) {
+                    let ControlJob { fd, opts: j_opts, shutdown: j_sh } = move job
+                    let _ = try serve_control_fd(move fd, move j_opts, move j_sh)
+                }
+            }
+            workers.push_linear(move t)
+        }
+        let fd0_res: Result<std.os.Fd, NotFound> = try fds.pop_linear()
+        fds.drain_with { move f => std.sys.Net.close_quiet(move f) }
+        match move fd0_res {
+            .Ok(fd0) => {
+                let _ = try serve_control_fd(move fd0, move opts, move shutdown)
+            }
+            .Err(_) => {
+                ControlOptions.release(move opts)
+                egress.proxy_core.ShutdownToken.release(move shutdown)
+            }
+        }
+        workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// Binds `listen_addr` and serves the Control API across `workers` reactors (`SO_REUSEPORT` when
+/// `workers > 1`) until `shutdown` triggers.
+pub fn serve_control(
+    listen_addr: str,
+    move opts: ControlOptions,
+    move shutdown: egress.proxy_core.ShutdownToken,
+    workers: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.tasks.Tasks, egress.native.CoreNative, egress.tor.TorNative } fails { ControlError } {
+    errdefer {
+        ControlOptions.release(move opts)
+        egress.proxy_core.ShutdownToken.release(move shutdown)
+    }
+    let sa: std.sys.SocketAddr = parse_listen_addr(listen_addr)?
+    let n_workers: u64 = if workers == 0u64 { 1u64 } else { workers }
+    let bound: egress.proxy_core.BoundListeners = try {
+        egress.proxy_core.bind_reuseport_listeners(sa, n_workers, 1024u32)?
+    } catch {
+        e => fail ControlError { msg: "listen failed: ${e.kind}" },
+    }
+    serve_control_listeners(move bound, move opts, move shutdown)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn make_test_pool() -> egress.pool.Pool needs { std.sys.Clock } {
+    let sc: egress.config.Socks5ProviderConfig = egress.config.Socks5ProviderConfig {
+        url: "socks5h://u:p@127.0.0.1:19001",
+        scheme: "socks5h",
+        host: "127.0.0.1",
+        port: 19001u16,
+        host_port: "127.0.0.1:19001",
+        username: "u",
+        password: "p",
+        country: "de",
+        city: "de-fra",
+        sessions: 2u64,
+    }
+    let specs: Vec<egress.pool.SlotSpec> = egress.pool.specs_from_direct_socks("mullvad", sc)
+    let entries: Vec<egress.pool.EntrySpec> = [
+        egress.pool.EntrySpec { id: "jp-tyo", country: "jp", city: "jp-tyo", endpoint: "198.51.100.1:51820" },
+    ]
+    let pool: egress.pool.Pool = egress.pool.Pool.new_with_specs(move specs, move entries, egress.pool.PoolOptions.default())
+    let ip1: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([198u8, 51u8, 100u8, 1u8]))
+    let ip2: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([198u8, 51u8, 100u8, 2u8]))
+    pool.set_known_ip("mullvad-session-001", ip1)
+    pool.set_known_ip("mullvad-session-002", ip2)
+    pool
+}
+
+priv fn make_test_opts(move pool: egress.pool.Pool, token: str) -> ControlOptions needs { std.sys.Clock } {
+    ControlOptions {
+        pool: move pool,
+        allowlist: egress.netguard.IpAllowlist.from_nets([]),
+        token: token.clone(),
+        version: "0.3.0-test",
+        started_at_wall_ns: std.sys.Clock.wall().ns,
+        started_at_mono_ns: std.sys.Clock.now(),
+    }
+}
+
+priv fn make_req(method: str, path: str, query: str, auth: str, body: str) -> HttpRequest {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len())
+    b.push_str(body)
+    HttpRequest {
+        method: method.clone(),
+        path: path.clone(),
+        query: query.clone(),
+        authorization: auth.clone(),
+        body: std.bytes.Bytes.into_vec(move b),
+        keep_alive: true,
+    }
+}
+
+test "all 15 control API routes, auth, ACL, strict JSON, and rotate regression" {
+    provide { std.sys.Clock.Live, egress.native.CoreNative, egress.tor.TorNative } {
+        let pool: egress.pool.Pool = make_test_pool()
+        let ctrl_tok: str = "ctrl-fixture-01"
+        let opts: ControlOptions = make_test_opts(move pool, ctrl_tok)
+        defer ControlOptions.release(move opts)
+
+        let pol: egress.policy.Policy = egress.policy.Policy.parse("cc=de;sess=alpha;ttl=600")?
+        let pick: egress.pool.PickResult = opts.pool.acquire_direct(pol, "example.com")?
+        let bound_slot: str = pick.meta.slot_id.clone()
+        let bound_ip: str = match pick.meta.public_ip {
+            .Some(ip) => ip.text(),
+            .None => "198.51.100.1",
+        }
+        opts.pool.release_lease(pick.lease)
+
+        let lo: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([127u8, 0u8, 0u8, 1u8]))
+        let auth: str = "Bearer $ctrl_tok"
+
+        // 1. Missing bearer token -> 401 with WWW-Authenticate
+        let unauth: HttpResponse = dispatch_request(make_req("GET", "/healthz", "", "", ""), lo, opts)
+        assert unauth.status == 401u16
+        assert unauth.www_authenticate == "Bearer realm=\"global-egress\""
+
+        // 2. GET /healthz (pretty-printed 2-space indent matching Rust serde_json::to_vec_pretty)
+        let r_hz: HttpResponse = dispatch_request(make_req("GET", "/healthz", "", auth, ""), lo, opts)
+        assert r_hz.status == 200u16 && r_hz.body.contains("\n  \"status\": \"ok\"\n")
+
+        // 3. GET /v1/info
+        let r_info: HttpResponse = dispatch_request(make_req("GET", "/v1/info", "", auth, ""), lo, opts)
+        assert r_info.status == 200u16 && r_info.body.contains("\"version\": \"0.3.0-test\"") && r_info.body.contains("\"slots\": 2")
+
+        // 4. GET /v1/stats
+        let r_stats: HttpResponse = dispatch_request(make_req("GET", "/v1/stats", "", auth, ""), lo, opts)
+        assert r_stats.status == 200u16 && r_stats.body.contains("\"slots\": 2")
+
+        // 5. GET /v1/metrics
+        let r_met: HttpResponse = dispatch_request(make_req("GET", "/v1/metrics", "", auth, ""), lo, opts)
+        assert r_met.status == 200u16
+        assert r_met.content_type == "text/plain; version=0.0.4; charset=utf-8"
+        assert r_met.body.contains("global_egress_request_results_total")
+
+        // 6. GET /v1/providers
+        let r_prov: HttpResponse = dispatch_request(make_req("GET", "/v1/providers", "", auth, ""), lo, opts)
+        assert r_prov.status == 200u16 && r_prov.body.contains("\"count\": 1")
+
+        // 7. GET /v1/country-acquisitions
+        let r_ca: HttpResponse = dispatch_request(make_req("GET", "/v1/country-acquisitions", "", auth, ""), lo, opts)
+        assert r_ca.status == 200u16 && r_ca.body.contains("\"country\": \"de\"")
+
+        // 8. GET /v1/slots with filter & limit
+        let r_sl: HttpResponse = dispatch_request(make_req("GET", "/v1/slots", "country=de&with_ip=1&limit=1", auth, ""), lo, opts)
+        assert r_sl.status == 200u16 && r_sl.body.contains("\"count\": 1")
+        let r_sl_bad: HttpResponse = dispatch_request(make_req("GET", "/v1/slots", "limit=nope", auth, ""), lo, opts)
+        assert r_sl_bad.status == 400u16
+
+        // 9. GET /v1/entries & /v1/ips
+        let r_ent: HttpResponse = dispatch_request(make_req("GET", "/v1/entries", "", auth, ""), lo, opts)
+        assert r_ent.status == 200u16 && r_ent.body.contains("\"jp-tyo\"")
+        let r_ips: HttpResponse = dispatch_request(make_req("GET", "/v1/ips", "", auth, ""), lo, opts)
+        assert r_ips.status == 200u16 && r_ips.body.contains("\"count\": 2")
+
+        // 10. GET /v1/whoami & GET /v1/sessions/{name}
+        let r_who_bad: HttpResponse = dispatch_request(make_req("GET", "/v1/whoami", "", auth, ""), lo, opts)
+        assert r_who_bad.status == 400u16
+        let r_who: HttpResponse = dispatch_request(make_req("GET", "/v1/whoami", "sess=alpha", auth, ""), lo, opts)
+        assert r_who.status == 200u16 && r_who.body.contains(bound_slot)
+        let r_sess: HttpResponse = dispatch_request(make_req("GET", "/v1/sessions/alpha", "", auth, ""), lo, opts)
+        assert r_sess.status == 200u16 && r_sess.body.contains(bound_slot)
+
+        // 11. Regression: POST /v1/sessions/rotate (overlapping prefix/suffix) -> 400
+        let r_rot_bad: HttpResponse = dispatch_request(make_req("POST", "/v1/sessions/rotate", "", auth, ""), lo, opts)
+        assert r_rot_bad.status == 400u16
+
+        // 12. Strict JSON unknown field rejected with 400; alias "target" accepted
+        let r_unk: HttpResponse = dispatch_request(
+            make_req("POST", "/v1/report", "", auth, "{\"slot\":\"$bound_slot\",\"public_ip\":\"$bound_ip\",\"scope\":\"api\",\"extra\":1}"),
+            lo,
+            opts,
+        )
+        assert r_unk.status == 400u16
+
+        let r_pref: HttpResponse = dispatch_request(
+            make_req("POST", "/v1/prefer", "", auth, "{\"slot\":\"$bound_slot\",\"public_ip\":\"$bound_ip\",\"target\":\"api.example\",\"ttl\":\"10m\"}"),
+            lo,
+            opts,
+        )
+        assert r_pref.status == 200u16 && r_pref.body.contains("\"preferred_count\": 1")
+
+        let r_rep: HttpResponse = dispatch_request(
+            make_req("POST", "/v1/report", "", auth, "{\"session\":\"alpha\",\"public_ip\":\"$bound_ip\",\"scope\":\"api.example\",\"status\":\"blocked\",\"cooldown\":\"5m\"}"),
+            lo,
+            opts,
+        )
+        assert r_rep.status == 200u16 && r_rep.body.contains("\"session_rotated\": true")
+
+        // 13. POST /v1/sessions/{name}/rotate & DELETE /v1/sessions/{name}
+        let r_rot: HttpResponse = dispatch_request(make_req("POST", "/v1/sessions/alpha/rotate", "", auth, ""), lo, opts)
+        assert r_rot.status == 200u16 && r_rot.body.contains("\"rotated\": false")
+        let r_del: HttpResponse = dispatch_request(make_req("DELETE", "/v1/sessions/alpha", "", auth, ""), lo, opts)
+        assert r_del.status == 200u16 && r_del.body.contains("\"session\": \"alpha\"")
+    }
+}
+
+test "HTTP/1.1 parser enforces 64 KiB cap on fixed and chunked bodies and keep-alive framing" {
+    // 1. Oversized Content-Length -> immediate 413 without needing body bytes
+    let big_cl: str = "POST /v1/report HTTP/1.1\r\nHost: localhost\r\nContent-Length: 70000\r\n\r\n"
+    let big_cl_bs: [u8] = big_cl
+    assert parse_http_request(big_cl_bs, 0u64) is .PayloadTooLarge
+
+    // 2. Oversized Transfer-Encoding: chunked -> immediate 413
+    let big_ch: str = "POST /v1/report HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n10001\r\n"
+    let big_ch_bs: [u8] = big_ch
+    assert parse_http_request(big_ch_bs, 0u64) is .PayloadTooLarge
+
+    // 3. Valid chunked body decoding
+    let valid_ch: str = "POST /v1/report HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+    let valid_ch_bs: [u8] = valid_ch
+    match parse_http_request(valid_ch_bs, 0u64) {
+        .Complete { req, consumed } => {
+            assert consumed == valid_ch_bs.len()
+            assert req.keep_alive
+            assert std.text.from_utf8_slice(req.body.view_of())? == "hello world"
+        }
+        _ => assert false,
+    }
+
+    // 4. Two pipelined HTTP/1.1 keep-alive GET requests
+    let pipe: str = "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\nGET /v1/stats HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    let pipe_bs: [u8] = pipe
+    match parse_http_request(pipe_bs, 0u64) {
+        .Complete { req: r1, consumed: c1 } => {
+            assert r1.path == "/healthz" && r1.keep_alive
+            match parse_http_request(pipe_bs, c1) {
+                .Complete { req: r2, consumed: c2 } => {
+                    assert r2.path == "/v1/stats" && !r2.keep_alive
+                    assert c1 + c2 == pipe_bs.len()
+                }
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+}
+
+test "live TCP keep-alive round-trip on serve_control_fd" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, egress.native.CoreNative, egress.tor.TorNative } {
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64i32 },
+        )?
+        let port: u16 = match (try std.sys.Net.local_port(listener)) {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            }
+        }
+
+        let pool: egress.pool.Pool = make_test_pool()
+        let opts: ControlOptions = make_test_opts(move pool, "live-tok")
+        let (sh_handle, sh_token): (egress.proxy_core.ShutdownHandle, egress.proxy_core.ShutdownToken) = egress.proxy_core.shutdown_pair()
+        let job_ch: std.sync.Channel<ControlJob> = std.sync.Channel.unbounded<ControlJob>()
+        defer std.sync.Channel.close_drain<ControlJob>(move job_ch) { move j => ControlJob.release(move j) }
+        enqueue_control_job(job_ch, ControlJob {
+            fd: move listener,
+            opts: move opts,
+            shutdown: move sh_token,
+        })
+
+        scope {
+            let srv = fork {
+                if job_ch.try_recv() is .Ok(job) {
+                    let ControlJob { fd, opts: j_opts, shutdown: j_sh } = move job
+                    let _ = try serve_control_fd(move fd, move j_opts, move j_sh)
+                }
+            }
+            defer std.tasks.Task.join_ok(move srv)
+            defer egress.proxy_core.ShutdownHandle.trigger(move sh_handle)
+
+            let cli: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            defer std.sys.Net.close_quiet(move cli)
+
+            // Send two sequential requests on the same persistent HTTP/1.1 connection.
+            let req1: str = "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer live-tok\r\n\r\n"
+            std.sys.Net.send(cli, req1)?
+            let rx1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+            let resp1: str = ""
+            for _ in 0..8 {
+                let n: u64 = std.sys.Net.recv_upto(cli, mut rx1, 512u64)?
+                if n == 0u64 { break }
+                resp1 = rx1.to_str()?
+                if resp1.contains("\"status\": \"ok\"") { break }
+            }
+            assert resp1.starts_with("HTTP/1.1 200 OK\r\n")
+            assert resp1.contains("Connection: keep-alive\r\n")
+            assert resp1.contains("\"status\": \"ok\"")
+
+            let req2: str = "GET /v1/metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer live-tok\r\nConnection: close\r\n\r\n"
+            std.sys.Net.send(cli, req2)?
+            let rx2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+            loop {
+                let n: u64 = std.sys.Net.recv_upto(cli, mut rx2, 4096u64)?
+                if n == 0u64 { break }
+            }
+            let resp2: str = rx2.to_str()?
+            assert resp2.starts_with("HTTP/1.1 200 OK\r\n")
+            assert resp2.contains("global_egress_request_results_total")
+        }
+    }
+}

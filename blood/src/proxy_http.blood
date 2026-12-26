@@ -1,0 +1,3319 @@
+/// HTTP/1.1 CONNECT tunnel & plain HTTP forward proxy with multi-reactor
+/// `SO_REUSEPORT` + `std.sys.Poll` (`epoll`) event loops and strict bidirectional
+/// header hygiene.
+///
+/// Exact semantic port of Rust `src/proxy/http.rs` (`egress.proxy_http`).
+namespace egress.proxy_http
+
+// ---------------------------------------------------------------------------
+// Protocol Caps & Timeouts (exact match to Rust src/proxy/http.rs)
+// ---------------------------------------------------------------------------
+
+/// Maximum length in bytes of a single HTTP request/status/header line (16 KiB).
+pub const MAX_HTTP_LINE_LEN: u64 = 16_384u64
+
+/// Maximum number of headers allowed in an HTTP request or response head.
+pub const MAX_HTTP_HEADERS: u64 = 128u64
+
+/// Maximum buffered bytes for an HTTP head before rejecting with 400 / 502 (256 KiB).
+pub const MAX_HTTP_HEAD_BYTES: u64 = 262_144u64
+
+/// Maximum plain HTTP forward request body length (64 MiB -> 413 Payload Too Large).
+pub const MAX_REQUEST_BODY_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+/// Maximum length in bytes of an HTTP chunked-encoding size/trailer line (4 KiB).
+pub const MAX_CHUNK_LINE_LEN: u64 = 4_096u64
+
+/// Client HTTP request head/body read timeout (30 seconds).
+pub const HEAD_READ_TIMEOUT_NS: u64 = 30_000_000_000u64
+
+/// Upstream HTTP response head read timeout (60 seconds).
+pub const RESPONSE_HEAD_TIMEOUT_NS: u64 = 60_000_000_000u64
+
+/// Maximum accepted client connections drained per listener readiness event.
+priv const MAX_ACCEPTS_PER_TICK: u64 = 128u64
+
+/// Maximum pending outbound client buffer before pausing upstream reads on forward streaming (128 KiB).
+priv const FORWARD_HIGH_WATER: u64 = 131_072u64
+
+// ---------------------------------------------------------------------------
+// Pure HTTP/1.1 Parsing, Auth & Hygiene Helpers (exported for M5 microbench)
+// ---------------------------------------------------------------------------
+
+/// Single parsed HTTP header `(name, value)`.
+@derive(Eq, Show)
+pub struct HttpHeader {
+    pub name: str,
+    pub value: str,
+}
+
+/// Structured HTTP error carrying status code and safe generic error body.
+@derive(Eq, Show)
+pub struct HttpHeadError {
+    pub status: u16,
+    pub msg: str,
+}
+
+/// Parsed HTTP/1.1 client request head plus consumed byte count (so pipelined bytes or
+/// request body bytes immediately following `\r\n\r\n` are preserved verbatim).
+@derive(Eq, Show)
+pub struct ParsedRequestHead {
+    pub method: str,
+    pub target: str,
+    pub version: str,
+    pub headers: Vec<HttpHeader>,
+    pub consumed: u64,
+}
+
+/// Incremental result of parsing a client HTTP/1.1 request head.
+@derive(Eq, Show)
+pub enum RequestHeadStep {
+    NeedMore,
+    Complete { head: ParsedRequestHead },
+}
+
+/// Parsed HTTP/1.1 upstream response head plus consumed byte count.
+@derive(Eq, Show)
+pub struct ParsedResponseHead {
+    pub status_line: str,
+    pub status_code: u16,
+    pub headers: Vec<HttpHeader>,
+    pub consumed: u64,
+}
+
+/// Incremental result of parsing an upstream HTTP/1.1 response head.
+@derive(Eq, Show)
+pub enum ResponseHeadStep {
+    NeedMore,
+    Complete { head: ParsedResponseHead },
+}
+
+/// Parsed `http://host[:port]/path` forward-proxy target URI.
+@derive(Eq, Show)
+pub struct ParsedHttpUrl {
+    pub host: str,
+    pub port: u16,
+    pub host_header: str,
+    pub origin_form_path: str,
+}
+
+/// Returns `true` iff `b` is an RFC 9110 HTTP token byte (`tchar`).
+@inline
+priv fn is_tchar(b: u8) -> bool {
+    if b <= 0x20u8 || b >= 0x7fu8 {
+        return false
+    }
+    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+        return true
+    }
+    b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' || b == '*'
+        || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' || b == '`'
+        || b == '|' || b == '~'
+}
+
+/// Validates an HTTP header field name per RFC 9110 (`1*tchar`, strictly ASCII, no spaces/CTLs).
+/// Operates directly on raw bytes — safely rejects multibyte UTF-8 without trapping.
+pub fn is_valid_header_name(name: str) -> bool {
+    let n: u64 = name.len()
+    if n == 0 { return false }
+    for i in 0..n {
+        if !is_tchar(name.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates raw byte slice as an HTTP header field name (`1*tchar`).
+priv fn is_valid_header_name_bytes(bs: [u8]) -> bool {
+    let n: u64 = bs.len()
+    if n == 0 { return false }
+    for i in 0..n {
+        if !is_tchar(bs[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Trims leading and trailing ASCII spaces (`0x20`) and horizontal tabs (`0x09`) from a byte slice.
+priv fn trim_ows_bytes(bs: [u8]) -> [u8] {
+    let start: u64 = 0
+    let end: u64 = bs.len()
+    while start < end && (bs[start] == ' ' || bs[start] == '\t') {
+        start += 1
+    }
+    while end > start && (bs[end - 1] == ' ' || bs[end - 1] == '\t') {
+        end -= 1
+    }
+    bs[start..end]
+}
+
+/// Finds the first index of byte `needle` in `bs[from..]`, or `bs.len()` if absent.
+@inline
+priv fn find_byte_from(bs: [u8], from: u64, needle: u8) -> u64 {
+    let n: u64 = bs.len()
+    let i: u64 = from
+    while i < n {
+        if bs[i] == needle { return i }
+        i += 1
+    }
+    n
+}
+
+/// Checks that header value bytes contain no CR, LF, or NUL.
+priv fn header_value_bytes_clean(bs: [u8]) -> bool {
+    for i in 0..bs.len() {
+        let b: u8 = bs[i]
+        if b == 0u8 || b == '\r' || b == '\n' {
+            return false
+        }
+    }
+    true
+}
+
+/// Incrementally parses an HTTP/1.1 client request head from raw bytes `buf`.
+/// Enforces 16 KiB line cap, 128 header cap, strict RFC 9110 header name tokens (rejects
+/// non-ASCII names with 400), and UTF-8 validity without ever trapping on untrusted bytes.
+pub fn parse_request_head(buf: [u8]) -> RequestHeadStep fails { HttpHeadError } {
+    let n: u64 = buf.len()
+    if n == 0 { return .NeedMore }
+
+    // 1. Parse request line: METHOD SP TARGET SP HTTP/1.x\r\n
+    let lf0: u64 = find_byte_from(buf, 0u64, '\n')
+    if lf0 == n {
+        if n > MAX_HTTP_LINE_LEN {
+            fail HttpHeadError { status: 400u16, msg: "HTTP request line too long" }
+        }
+        return .NeedMore
+    }
+    if lf0 + 1 > MAX_HTTP_LINE_LEN {
+        fail HttpHeadError { status: 400u16, msg: "HTTP request line too long" }
+    }
+    let line0_end: u64 = if lf0 > 0 && buf[lf0 - 1] == '\r' { lf0 - 1 } else { lf0 }
+    let line0: [u8] = buf[0..line0_end]
+    if line0.len() == 0 {
+        fail HttpHeadError { status: 400u16, msg: "empty HTTP request line" }
+    }
+
+    let sp1: u64 = find_byte_from(line0, 0u64, ' ')
+    if sp1 == 0 || sp1 == line0.len() {
+        fail HttpHeadError { status: 400u16, msg: "malformed HTTP request line" }
+    }
+    let sp2: u64 = find_byte_from(line0, sp1 + 1, ' ')
+    if sp2 == sp1 + 1 || sp2 == line0.len() {
+        fail HttpHeadError { status: 400u16, msg: "malformed HTTP request line" }
+    }
+    // Reject extra spaces in request line.
+    if find_byte_from(line0, sp2 + 1, ' ') < line0.len() {
+        fail HttpHeadError { status: 400u16, msg: "malformed HTTP request line" }
+    }
+
+    let method_b: [u8] = line0[0..sp1]
+    if !is_valid_header_name_bytes(method_b) {
+        fail HttpHeadError { status: 400u16, msg: "invalid HTTP method" }
+    }
+    let target_b: [u8] = line0[sp1 + 1..sp2]
+    let version_b: [u8] = line0[sp2 + 1..line0.len()]
+    if !header_value_bytes_clean(target_b) || !header_value_bytes_clean(version_b) {
+        fail HttpHeadError { status: 400u16, msg: "invalid control character in request line" }
+    }
+
+    let method: str = try {
+        std.text.from_utf8_slice(method_b)?
+    } catch {
+        _ => fail HttpHeadError { status: 400u16, msg: "invalid UTF-8 in HTTP method" },
+    }
+    let target: str = try {
+        std.text.from_utf8_slice(target_b)?
+    } catch {
+        _ => fail HttpHeadError { status: 400u16, msg: "invalid UTF-8 in HTTP target" },
+    }
+    let version: str = try {
+        std.text.from_utf8_slice(version_b)?
+    } catch {
+        _ => fail HttpHeadError { status: 400u16, msg: "invalid UTF-8 in HTTP version" },
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        if !version.starts_with("HTTP/1.") || version.len() != 8 {
+            fail HttpHeadError { status: 400u16, msg: "unsupported HTTP version" }
+        }
+    }
+
+    // 2. Parse header lines until empty line.
+    let headers: Vec<HttpHeader> = Vec.with_capacity<HttpHeader>(16)
+    let pos: u64 = lf0 + 1
+    loop {
+        if pos >= n {
+            return .NeedMore
+        }
+        let lf: u64 = find_byte_from(buf, pos, '\n')
+        if lf == n {
+            if n - pos > MAX_HTTP_LINE_LEN {
+                fail HttpHeadError { status: 400u16, msg: "HTTP header line too long" }
+            }
+            return .NeedMore
+        }
+        let raw_len: u64 = (lf + 1) - pos
+        if raw_len > MAX_HTTP_LINE_LEN {
+            fail HttpHeadError { status: 400u16, msg: "HTTP header line too long" }
+        }
+        let lend: u64 = if lf > pos && buf[lf - 1] == '\r' { lf - 1 } else { lf }
+        if lend == pos {
+            return .Complete {
+                head: ParsedRequestHead {
+                    method: move method,
+                    target: move target,
+                    version: move version,
+                    headers: move headers,
+                    consumed: lf + 1,
+                },
+            }
+        }
+        if headers.len() >= MAX_HTTP_HEADERS {
+            fail HttpHeadError { status: 400u16, msg: "too many HTTP headers" }
+        }
+        let hline: [u8] = buf[pos..lend]
+        let colon: u64 = find_byte_from(hline, 0u64, ':')
+        if colon == 0 || colon == hline.len() {
+            fail HttpHeadError { status: 400u16, msg: "malformed HTTP header" }
+        }
+        let name_b: [u8] = hline[0..colon]
+        if !is_valid_header_name_bytes(name_b) {
+            fail HttpHeadError { status: 400u16, msg: "invalid HTTP header name" }
+        }
+        let val_b: [u8] = trim_ows_bytes(hline[colon + 1..hline.len()])
+        if !header_value_bytes_clean(val_b) {
+            fail HttpHeadError { status: 400u16, msg: "invalid HTTP header value" }
+        }
+        let hname: str = try {
+            std.text.from_utf8_slice(name_b)?
+        } catch {
+            _ => fail HttpHeadError { status: 400u16, msg: "invalid UTF-8 in header name" },
+        }
+        let hval: str = try {
+            std.text.from_utf8_slice(val_b)?
+        } catch {
+            _ => fail HttpHeadError { status: 400u16, msg: "invalid UTF-8 in header value" },
+        }
+        headers.push(HttpHeader { name: move hname, value: move hval })
+        pos = lf + 1
+    }
+}
+
+/// Incrementally parses an upstream HTTP/1.1 response head from `buf` (`502` on malformed response).
+pub fn parse_response_head(buf: [u8]) -> ResponseHeadStep fails { HttpHeadError } {
+    let n: u64 = buf.len()
+    if n == 0 { return .NeedMore }
+
+    let lf0: u64 = find_byte_from(buf, 0u64, '\n')
+    if lf0 == n {
+        if n > MAX_HTTP_LINE_LEN {
+            fail HttpHeadError { status: 502u16, msg: "upstream HTTP status line too long" }
+        }
+        return .NeedMore
+    }
+    if lf0 + 1 > MAX_HTTP_LINE_LEN {
+        fail HttpHeadError { status: 502u16, msg: "upstream HTTP status line too long" }
+    }
+    let line0_end: u64 = if lf0 > 0 && buf[lf0 - 1] == '\r' { lf0 - 1 } else { lf0 }
+    let line0: [u8] = buf[0..line0_end]
+    if line0.len() < 12 || !header_value_bytes_clean(line0) {
+        fail HttpHeadError { status: 502u16, msg: "malformed upstream HTTP status line" }
+    }
+    let status_line: str = try {
+        std.text.from_utf8_slice(line0)?
+    } catch {
+        _ => fail HttpHeadError { status: 502u16, msg: "invalid UTF-8 in upstream status line" },
+    }
+    if !status_line.starts_with("HTTP/1.") {
+        fail HttpHeadError { status: 502u16, msg: "unsupported upstream HTTP version" }
+    }
+    let sp1: u64 = find_byte_from(line0, 0u64, ' ')
+    if sp1 >= line0.len() || sp1 + 4 > line0.len() {
+        fail HttpHeadError { status: 502u16, msg: "malformed upstream HTTP status code" }
+    }
+    // Skip any extra spaces between version and status code.
+    let code_start: u64 = sp1 + 1
+    while code_start < line0.len() && line0[code_start] == ' ' {
+        code_start += 1
+    }
+    if code_start + 3 > line0.len() {
+        fail HttpHeadError { status: 502u16, msg: "malformed upstream HTTP status code" }
+    }
+    let d0: u8 = line0[code_start]
+    let d1: u8 = line0[code_start + 1]
+    let d2: u8 = line0[code_start + 2]
+    if d0 < '0' || d0 > '9' || d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9' {
+        fail HttpHeadError { status: 502u16, msg: "invalid upstream HTTP status code" }
+    }
+    let status_code: u16 = ((d0 - '0').to_u16() * 100u16)
+        + ((d1 - '0').to_u16() * 10u16)
+        + (d2 - '0').to_u16()
+    if status_code < 100u16 || status_code > 599u16 {
+        fail HttpHeadError { status: 502u16, msg: "upstream HTTP status code out of range" }
+    }
+
+    let headers: Vec<HttpHeader> = Vec.with_capacity<HttpHeader>(16)
+    let pos: u64 = lf0 + 1
+    loop {
+        if pos >= n { return .NeedMore }
+        let lf: u64 = find_byte_from(buf, pos, '\n')
+        if lf == n {
+            if n - pos > MAX_HTTP_LINE_LEN {
+                fail HttpHeadError { status: 502u16, msg: "upstream HTTP header line too long" }
+            }
+            return .NeedMore
+        }
+        let raw_len: u64 = (lf + 1) - pos
+        if raw_len > MAX_HTTP_LINE_LEN {
+            fail HttpHeadError { status: 502u16, msg: "upstream HTTP header line too long" }
+        }
+        let lend: u64 = if lf > pos && buf[lf - 1] == '\r' { lf - 1 } else { lf }
+        if lend == pos {
+            return .Complete {
+                head: ParsedResponseHead {
+                    status_line: move status_line,
+                    status_code,
+                    headers: move headers,
+                    consumed: lf + 1,
+                },
+            }
+        }
+        if headers.len() >= MAX_HTTP_HEADERS {
+            fail HttpHeadError { status: 502u16, msg: "too many upstream HTTP headers" }
+        }
+        let hline: [u8] = buf[pos..lend]
+        let colon: u64 = find_byte_from(hline, 0u64, ':')
+        if colon == 0 || colon == hline.len() {
+            fail HttpHeadError { status: 502u16, msg: "malformed upstream HTTP header" }
+        }
+        let name_b: [u8] = hline[0..colon]
+        if !is_valid_header_name_bytes(name_b) {
+            fail HttpHeadError { status: 502u16, msg: "invalid upstream HTTP header name" }
+        }
+        let val_b: [u8] = trim_ows_bytes(hline[colon + 1..hline.len()])
+        if !header_value_bytes_clean(val_b) {
+            fail HttpHeadError { status: 502u16, msg: "invalid upstream HTTP header value" }
+        }
+        let hname: str = try {
+            std.text.from_utf8_slice(name_b)?
+        } catch {
+            _ => fail HttpHeadError { status: 502u16, msg: "invalid UTF-8 in upstream header name" },
+        }
+        let hval: str = try {
+            std.text.from_utf8_slice(val_b)?
+        } catch {
+            _ => fail HttpHeadError { status: 502u16, msg: "invalid UTF-8 in upstream header value" },
+        }
+        headers.push(HttpHeader { name: move hname, value: move hval })
+        pos = lf + 1
+    }
+}
+
+/// Parses an HTTP `Basic <base64(user:pass)>` credential value (ONLY ever called on
+/// `Proxy-Authorization`, NEVER on `Authorization`).
+pub fn parse_basic_auth(value: str) -> Option<(str, str)> {
+    let trimmed: view str = egress.util.trim_ascii_view(value)
+    if trimmed.len() < 6 { return .None }
+    let sp: u64 = 0
+    while sp < trimmed.len() && trimmed.byte(sp) != ' ' && trimmed.byte(sp) != '\t' {
+        sp += 1
+    }
+    if sp == trimmed.len() { return .None }
+    let scheme: view str = trimmed[0..sp]
+    if !egress.util.eq_ignore_ascii_case(scheme, "basic") {
+        return .None
+    }
+    let token: view str = egress.util.trim_ascii_view(trimmed[sp + 1..trimmed.len()])
+    if token.is_empty() { return .None }
+    let decoded: str = try {
+        egress.util.base64_decode_str(token)?
+    } catch {
+        _ => return .None,
+    }
+    let colon: u64 = 0
+    while colon < decoded.len() && decoded.byte(colon) != ':' {
+        colon += 1
+    }
+    if colon >= decoded.len() {
+        return .None
+    }
+    let user: view str = decoded[0..colon]
+    let pass: view str = decoded[colon + 1..decoded.len()]
+    .Some((user.to_owned(), pass.to_owned()))
+}
+
+/// Returns `true` if `name` is one of the 10 standard RFC 9110 / legacy hop-by-hop headers.
+pub fn is_hop_by_hop(name: str) -> bool {
+    egress.util.eq_ignore_ascii_case(name, "connection")
+        || egress.util.eq_ignore_ascii_case(name, "keep-alive")
+        || egress.util.eq_ignore_ascii_case(name, "proxy-authenticate")
+        || egress.util.eq_ignore_ascii_case(name, "proxy-authorization")
+        || egress.util.eq_ignore_ascii_case(name, "te")
+        || egress.util.eq_ignore_ascii_case(name, "trailer")
+        || egress.util.eq_ignore_ascii_case(name, "trailers")
+        || egress.util.eq_ignore_ascii_case(name, "transfer-encoding")
+        || egress.util.eq_ignore_ascii_case(name, "upgrade")
+        || egress.util.eq_ignore_ascii_case(name, "proxy-connection")
+}
+
+/// Returns `true` if `name` starts with `X-Egress-` (ASCII case-insensitive).
+@inline
+pub fn is_egress_header(name: str) -> bool {
+    egress.util.starts_with_ignore_ascii_case(name, "x-egress-")
+}
+
+/// Collects lowercased header names nominated by all `Connection:` headers (RFC 9110 §7.6.1).
+pub fn connection_nominated_headers(headers: [HttpHeader]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..headers.len() {
+        if !egress.util.eq_ignore_ascii_case(headers[i].name, "connection") {
+            continue
+        }
+        let val: view str = headers[i].value
+        let n: u64 = val.len()
+        let start: u64 = 0
+        while start <= n {
+            let end: u64 = start
+            while end < n && val.byte(end) != ',' {
+                end += 1
+            }
+            let tok: view str = egress.util.trim_ascii_view(val[start..end])
+            if !tok.is_empty() {
+                let tok_owned: str = tok.to_owned()
+                let lower: str = egress.util.to_ascii_lower(tok_owned)
+                if !out.contains(lower) {
+                    out.push(move lower)
+                }
+            }
+            if end >= n { break }
+            start = end + 1
+        }
+    }
+    out
+}
+
+/// Reports whether `name` must be stripped during bidirectional HTTP forwarding.
+pub fn should_strip_forward_header(
+    name: str,
+    nominated: [str],
+    preserve_transfer_encoding: bool,
+) -> bool {
+    if is_egress_header(name) {
+        return true
+    }
+    if is_hop_by_hop(name) {
+        if preserve_transfer_encoding && egress.util.eq_ignore_ascii_case(name, "transfer-encoding") {
+            return false
+        }
+        return true
+    }
+    for i in 0..nominated.len() {
+        if egress.util.eq_ignore_ascii_case(name, nominated[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Finds the first header value matching `name` (ASCII case-insensitive).
+pub fn find_header(headers: [HttpHeader], name: str) -> Option<str> {
+    for i in 0..headers.len() {
+        if egress.util.eq_ignore_ascii_case(headers[i].name, name) {
+            return .Some(headers[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Parses an HTTP `CONNECT` authority (`host:port`, rejecting port 0 or empty host).
+pub fn parse_connect_authority(target: str) -> (str, u16) fails { HttpHeadError } {
+    let hp: egress.util.HostPort = try {
+        egress.util.split_host_port(target)?
+    } catch {
+        _ => fail HttpHeadError { status: 400u16, msg: "invalid CONNECT target" },
+    }
+    if hp.host.is_empty() || hp.port == 0u16 {
+        fail HttpHeadError { status: 400u16, msg: "invalid CONNECT target" }
+    }
+    (hp.host, hp.port)
+}
+
+/// Parses an absolute `http://` forward-proxy URI. Rejects `https://` with `501` (requires CONNECT).
+pub fn parse_absolute_http_url(target: str) -> ParsedHttpUrl fails { HttpHeadError } {
+    if egress.util.starts_with_ignore_ascii_case(target, "https://") {
+        fail HttpHeadError { status: 501u16, msg: "HTTPS forward proxy requires CONNECT" }
+    }
+    if !egress.util.starts_with_ignore_ascii_case(target, "http://") {
+        fail HttpHeadError { status: 400u16, msg: "plain HTTP proxy requires an absolute http:// URI" }
+    }
+    let rest: view str = target[7..target.len()]
+    let rlen: u64 = rest.len()
+    if rlen == 0 {
+        fail HttpHeadError { status: 400u16, msg: "missing host in HTTP proxy URI" }
+    }
+
+    // Locate end of authority: first '/', '?', or '#'.
+    let auth_end: u64 = 0
+    while auth_end < rlen {
+        let b: u8 = rest.byte(auth_end)
+        if b == '/' || b == '?' || b == '#' { break }
+        auth_end += 1
+    }
+    let authority: view str = rest[0..auth_end]
+    if authority.is_empty() {
+        fail HttpHeadError { status: 400u16, msg: "empty authority in HTTP proxy URI" }
+    }
+    // Reject userinfo (`@`) and whitespace/CTL in authority.
+    for i in 0..authority.len() {
+        let b: u8 = authority.byte(i)
+        if b == '@' || b <= 0x20u8 || b == 0x7fu8 {
+            fail HttpHeadError { status: 400u16, msg: "invalid authority in HTTP proxy URI" }
+        }
+    }
+
+    // Strip any `#fragment` from path/query.
+    let path_end: u64 = auth_end
+    while path_end < rlen && rest.byte(path_end) != '#' {
+        path_end += 1
+    }
+    let origin_path: str = if auth_end >= path_end {
+        "/"
+    } else if rest.byte(auth_end) == '?' {
+        let q: view str = rest[auth_end..path_end]
+        "/$q"
+    } else {
+        let p: view str = rest[auth_end..path_end]
+        p.to_owned()
+    }
+
+    // Parse authority -> (host, port) with default port 80.
+    let (host, port): (str, u16) = if authority.byte(0) == '[' {
+        // Bracketed IPv6 literal: [addr] or [addr]:port
+        let rb: u64 = 1
+        while rb < authority.len() && authority.byte(rb) != ']' {
+            rb += 1
+        }
+        if rb >= authority.len() || rb == 1 {
+            fail HttpHeadError { status: 400u16, msg: "malformed IPv6 host in URI" }
+        }
+        let h: view str = authority[1..rb]
+        if rb + 1 == authority.len() {
+            (h.to_owned(), 80u16)
+        } else if authority.byte(rb + 1) == ':' {
+            let pstr: view str = authority[rb + 2..authority.len()]
+            let pu64: u64 = try {
+                std.num.parse_u64(pstr)?
+            } catch {
+                _ => fail HttpHeadError { status: 400u16, msg: "invalid port in URI" },
+            }
+            if pu64 == 0u64 || pu64 > 65535u64 {
+                fail HttpHeadError { status: 400u16, msg: "port out of range in URI" }
+            }
+            (h.to_owned(), pu64.to_u16())
+        } else {
+            fail HttpHeadError { status: 400u16, msg: "malformed IPv6 authority in URI" }
+        }
+    } else {
+        // Check if authority contains ':'
+        let colon: u64 = 0
+        while colon < authority.len() && authority.byte(colon) != ':' {
+            colon += 1
+        }
+        if colon >= authority.len() {
+            (authority.to_owned(), 80u16)
+        } else {
+            let h: view str = authority[0..colon]
+            let pstr: view str = authority[colon + 1..authority.len()]
+            if h.is_empty() || pstr.is_empty() {
+                fail HttpHeadError { status: 400u16, msg: "invalid host:port in URI" }
+            }
+            let pu64: u64 = try {
+                std.num.parse_u64(pstr)?
+            } catch {
+                _ => fail HttpHeadError { status: 400u16, msg: "invalid port in URI" },
+            }
+            if pu64 == 0u64 || pu64 > 65535u64 {
+                fail HttpHeadError { status: 400u16, msg: "port out of range in URI" }
+            }
+            (h.to_owned(), pu64.to_u16())
+        }
+    }
+
+    ParsedHttpUrl {
+        host: move host,
+        port,
+        host_header: authority.to_owned(),
+        origin_form_path: move origin_path,
+    }
+}
+
+/// Validates request `Content-Length` and rejects `Transfer-Encoding` request bodies (`501`).
+/// Returns expected body length (`0` if no `Content-Length` header).
+pub fn parse_request_body_length(headers: [HttpHeader]) -> u64 fails { HttpHeadError } {
+    let found_cl: Option<u64> = .None
+    for i in 0..headers.len() {
+        let name: view str = headers[i].name
+        let val: view str = headers[i].value
+        if egress.util.eq_ignore_ascii_case(name, "transfer-encoding") {
+            fail HttpHeadError { status: 501u16, msg: "chunked request bodies are not supported" }
+        }
+        if egress.util.eq_ignore_ascii_case(name, "content-length") {
+            let trimmed: view str = egress.util.trim_ascii_view(val)
+            if trimmed.is_empty() {
+                fail HttpHeadError { status: 400u16, msg: "invalid Content-Length" }
+            }
+            let parsed: u64 = try {
+                std.num.parse_u64(trimmed)?
+            } catch {
+                _ => fail HttpHeadError { status: 400u16, msg: "invalid Content-Length" },
+            }
+            match found_cl {
+                .None => found_cl = .Some(parsed),
+                .Some(prev) => if prev != parsed {
+                    fail HttpHeadError { status: 400u16, msg: "conflicting Content-Length headers" }
+                },
+            }
+        }
+    }
+    let body_len: u64 = found_cl ?? 0u64
+    if body_len > MAX_REQUEST_BODY_BYTES {
+        fail HttpHeadError { status: 413u16, msg: "request body exceeds 64 MiB limit" }
+    }
+    body_len
+}
+
+/// Standard HTTP/1.1 reason phrase for proxy status codes.
+pub fn reason_phrase(status: u16) -> str {
+    if status == 200u16 { "OK" }
+    else if status == 400u16 { "Bad Request" }
+    else if status == 403u16 { "Forbidden" }
+    else if status == 404u16 { "Not Found" }
+    else if status == 407u16 { "Proxy Authentication Required" }
+    else if status == 408u16 { "Request Timeout" }
+    else if status == 409u16 { "Conflict" }
+    else if status == 413u16 { "Payload Too Large" }
+    else if status == 501u16 { "Not Implemented" }
+    else if status == 502u16 { "Bad Gateway" }
+    else if status == 503u16 { "Service Unavailable" }
+    else if status == 504u16 { "Gateway Timeout" }
+    else { "Error" }
+}
+
+/// Builds a complete HTTP/1.1 error response (adds `Proxy-Authenticate` when `status == 407`).
+pub fn build_http_error_reply(status: u16, body: str, proxy_auth_challenge: bool) -> std.bytes.Bytes {
+    let reason: str = reason_phrase(status)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192 + body.len())
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_byte(' ')
+    out.push_str(reason)
+    out.push_str("\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nConnection: close\r\n")
+    if proxy_auth_challenge || status == 407u16 {
+        out.push_str("Proxy-Authenticate: Basic realm=\"global-egress\"\r\n")
+    }
+    out.push_str("\r\n")
+    out.push_str(body)
+    out
+}
+
+/// Appends `name: value\r\n` ONLY if `value` is non-empty and passes `egress.util.valid_header_value`.
+priv fn push_safe_egress_header(mut out: std.bytes.Bytes, name: str, value: str) {
+    if value.is_empty() { return }
+    if !egress.util.valid_header_value(value) { return }
+    out.push_str(name)
+    out.push_str(": ")
+    out.push_str(value)
+    out.push_str("\r\n")
+}
+
+/// Builds the HTTP/1.1 `200 Connection Established` reply with CRLF/CTL-validated `X-Egress-*`
+/// headers. `X-Egress-*` headers are emitted ONLY here (never on plain HTTP forward replies).
+pub fn build_connect_ok_reply(
+    meta: egress.pool.PickMeta,
+    session: str,
+    policy: str,
+) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    out.push_str("HTTP/1.1 200 Connection Established\r\n")
+    push_safe_egress_header(mut out, "X-Egress-Slot", meta.slot_id)
+    push_safe_egress_header(mut out, "X-Egress-Provider", meta.provider)
+    push_safe_egress_header(mut out, "X-Egress-Country", meta.country)
+    push_safe_egress_header(mut out, "X-Egress-City", meta.city)
+    if meta.public_ip is .Some(ip) {
+        push_safe_egress_header(mut out, "X-Egress-IP", ip.text())
+    }
+    push_safe_egress_header(mut out, "X-Egress-Session", session)
+    push_safe_egress_header(mut out, "X-Egress-Policy", policy)
+    out.push_str("\r\n")
+    out
+}
+
+/// Serializes a sanitized upstream HTTP/1.1 forward request head (stripping `Proxy-Authorization`,
+/// `X-Egress-*`, hop-by-hop, and `Connection`-nominated headers while preserving `Authorization`!).
+pub fn build_sanitized_forward_request_head(
+    head: ParsedRequestHead,
+    url: ParsedHttpUrl,
+) -> std.bytes.Bytes {
+    let nominated: Vec<str> = connection_nominated_headers(head.headers.view_of())
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    out.push_str(head.method)
+    out.push_byte(' ')
+    out.push_str(url.origin_form_path)
+    out.push_str(" HTTP/1.1\r\n")
+
+    let saw_host: bool = false
+    for i in 0..head.headers.len() {
+        let name: view str = head.headers[i].name
+        let val: view str = head.headers[i].value
+        if should_strip_forward_header(name, nominated.view_of(), false) {
+            continue
+        }
+        if egress.util.eq_ignore_ascii_case(name, "host") {
+            saw_host = true
+        }
+        out.push_str(name)
+        out.push_str(": ")
+        out.push_str(val)
+        out.push_str("\r\n")
+    }
+    if !saw_host {
+        out.push_str("Host: ")
+        out.push_str(url.host_header)
+        out.push_str("\r\n")
+    }
+    out.push_str("Connection: close\r\n\r\n")
+    out
+}
+
+/// Checks whether a header value contains the token `chunked` (ASCII case-insensitive).
+priv fn contains_chunked_token(val: str) -> bool {
+    let n: u64 = val.len()
+    let start: u64 = 0
+    while start <= n {
+        let end: u64 = start
+        while end < n && val.byte(end) != ',' {
+            end += 1
+        }
+        let tok: view str = egress.util.trim_ascii_view(val[start..end])
+        if egress.util.eq_ignore_ascii_case(tok, "chunked") {
+            return true
+        }
+        if end >= n { break }
+        start = end + 1
+    }
+    false
+}
+
+/// Serializes a sanitized upstream HTTP/1.1 response head (stripping `X-Egress-*`, hop-by-hop,
+/// and `Connection`-nominated headers) and determines body framing.
+/// Returns `(wire_head, is_chunked, opt_content_length)`.
+pub fn build_sanitized_forward_response_head(
+    resp: ParsedResponseHead,
+    req_method: str,
+) -> (std.bytes.Bytes, bool, Option<u64>) {
+    let nominated: Vec<str> = connection_nominated_headers(resp.headers.view_of())
+    let no_body: bool = egress.util.eq_ignore_ascii_case(req_method, "HEAD")
+        || resp.status_code == 204u16
+        || resp.status_code == 304u16
+        || (resp.status_code >= 100u16 && resp.status_code < 200u16)
+
+    let is_chunked: bool = false
+    let content_len: Option<u64> = .None
+    if !no_body {
+        for i in 0..resp.headers.len() {
+            let name: view str = resp.headers[i].name
+            let val: view str = resp.headers[i].value
+            if egress.util.eq_ignore_ascii_case(name, "transfer-encoding") && contains_chunked_token(val) {
+                is_chunked = true
+            } else if egress.util.eq_ignore_ascii_case(name, "content-length") {
+                let trimmed: view str = egress.util.trim_ascii_view(val)
+                let cl_opt: Option<u64> = try std.num.parse_u64(trimmed)
+                if cl_opt is .Some(v) {
+                    content_len = .Some(v)
+                }
+            }
+        }
+    }
+    if is_chunked {
+        // RFC 9112 §6.3: Transfer-Encoding overrides Content-Length.
+        content_len = .None
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    out.push_str(resp.status_line)
+    out.push_str("\r\n")
+    for i in 0..resp.headers.len() {
+        let name: view str = resp.headers[i].name
+        let val: view str = resp.headers[i].value
+        if should_strip_forward_header(name, nominated.view_of(), is_chunked) {
+            continue
+        }
+        // If chunked, drop Content-Length to avoid response smuggling.
+        if is_chunked && egress.util.eq_ignore_ascii_case(name, "content-length") {
+            continue
+        }
+        out.push_str(name)
+        out.push_str(": ")
+        out.push_str(val)
+        out.push_str("\r\n")
+    }
+    out.push_str("Connection: close\r\n\r\n")
+    (move out, is_chunked, content_len)
+}
+
+// ---------------------------------------------------------------------------
+// Incremental HTTP/1.1 Chunked Body Re-Encoder
+// ---------------------------------------------------------------------------
+
+/// Phase of incremental chunked response decoding.
+@derive(Copy, Eq, Show)
+pub enum ChunkPhase {
+    ReadSize,
+    ReadData { remaining: u64 },
+    ReadDataCrLf,
+    ReadTrailers,
+    Done,
+}
+
+/// Incremental HTTP/1.1 chunked body decoder & clean re-encoder (strips chunk extensions
+/// and trailers, validates hex lengths cleanly without trapping).
+@derive(Copy, Eq, Show)
+pub struct ChunkDecoder {
+    pub phase: ChunkPhase,
+}
+
+pub fn ChunkDecoder.new() -> ChunkDecoder {
+    ChunkDecoder { phase: .ReadSize }
+}
+
+/// Parses an ASCII hexadecimal chunk size (ignoring `;extensions` and OWS).
+priv fn parse_chunk_size_hex(line: [u8]) -> u64 fails { HttpHeadError } {
+    // Strip `;chunk-ext` if present.
+    let end: u64 = find_byte_from(line, 0u64, ';')
+    let digits: [u8] = trim_ows_bytes(line[0..end])
+    if digits.len() == 0 || digits.len() > 16 {
+        fail HttpHeadError { status: 502u16, msg: "invalid upstream chunk size" }
+    }
+    let val: u64 = 0
+    for i in 0..digits.len() {
+        let b: u8 = digits[i]
+        let nib: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10u8).to_u64()
+        } else {
+            fail HttpHeadError { status: 502u16, msg: "invalid hex digit in chunk size" }
+        }
+        if val > (std.u64.MAX >> 4u64) {
+            fail HttpHeadError { status: 502u16, msg: "chunk size overflow" }
+        }
+        val = (val << 4u64) | nib
+    }
+    val
+}
+
+/// Appends lowercase hex representation of `n` into `out`.
+priv fn push_hex_u64_minimal(mut out: std.bytes.Bytes, n: u64) {
+    if n == 0u64 {
+        out.push_byte('0')
+        return
+    }
+    let hex_digits: [u8; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ]
+    let tmp: [u8; 16] = [0u8; 16]
+    let len: u64 = 0
+    let v: u64 = n
+    while v > 0u64 {
+        tmp[len] = hex_digits[(v & 0xfu64)]
+        len += 1
+        v = v >> 4u64
+    }
+    let i: u64 = len
+    while i > 0u64 {
+        i -= 1
+        out.push_byte(tmp[i])
+    }
+}
+
+/// Advances `dec` over `input[0..]`, appending canonical re-encoded chunk frames into `out`.
+/// Returns `(consumed_input_bytes, done)`.
+pub fn ChunkDecoder.step(
+    mut dec: ChunkDecoder,
+    input: [u8],
+    mut out: std.bytes.Bytes,
+) -> (u64, bool) fails { HttpHeadError } {
+    let pos: u64 = 0
+    let n: u64 = input.len()
+
+    loop {
+        match dec.phase {
+            .Done => return (pos, true),
+
+            .ReadSize => {
+                if pos >= n { return (pos, false) }
+                let lf: u64 = find_byte_from(input, pos, '\n')
+                if lf == n {
+                    if n - pos > MAX_CHUNK_LINE_LEN {
+                        fail HttpHeadError { status: 502u16, msg: "upstream chunk line too long" }
+                    }
+                    return (pos, false)
+                }
+                if (lf + 1) - pos > MAX_CHUNK_LINE_LEN {
+                    fail HttpHeadError { status: 502u16, msg: "upstream chunk line too long" }
+                }
+                let lend: u64 = if lf > pos && input[lf - 1] == '\r' { lf - 1 } else { lf }
+                let chunk_len: u64 = parse_chunk_size_hex(input[pos..lend])?
+                pos = lf + 1
+                if chunk_len == 0u64 {
+                    dec.phase = .ReadTrailers
+                } else {
+                    dec.phase = .ReadData { remaining: chunk_len }
+                }
+            }
+
+            .ReadData { remaining } => {
+                let avail: u64 = n - pos
+                if avail == 0 { return (pos, false) }
+                let take: u64 = if avail < remaining { avail } else { remaining }
+                push_hex_u64_minimal(mut out, take)
+                out.push_str("\r\n")
+                out.push_bytes(input[pos..pos + take])
+                out.push_str("\r\n")
+                pos += take
+                if take == remaining {
+                    dec.phase = .ReadDataCrLf
+                } else {
+                    dec.phase = .ReadData { remaining: remaining - take }
+                }
+            }
+
+            .ReadDataCrLf => {
+                let avail: u64 = n - pos
+                if avail == 0 { return (pos, false) }
+                if input[pos] == '\r' {
+                    if avail < 2 { return (pos, false) }
+                    if input[pos + 1] != '\n' {
+                        fail HttpHeadError { status: 502u16, msg: "malformed chunk terminator" }
+                    }
+                    pos += 2
+                } else if input[pos] == '\n' {
+                    pos += 1
+                } else {
+                    fail HttpHeadError { status: 502u16, msg: "malformed chunk terminator" }
+                }
+                dec.phase = .ReadSize
+            }
+
+            .ReadTrailers => {
+                if pos >= n { return (pos, false) }
+                let line_start: u64 = pos
+                let lf: u64 = find_byte_from(input, pos, '\n')
+                if lf == n {
+                    if n - pos > MAX_CHUNK_LINE_LEN {
+                        fail HttpHeadError { status: 502u16, msg: "upstream trailer line too long" }
+                    }
+                    return (pos, false)
+                }
+                let lend: u64 = if lf > line_start && input[lf - 1] == '\r' { lf - 1 } else { lf }
+                pos = lf + 1
+                if lend == line_start {
+                    // Empty trailer line finishes chunked stream.
+                    out.push_str("0\r\n\r\n")
+                    dec.phase = .Done
+                    return (pos, true)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Non-Blocking Multi-Reactor HTTP Proxy Connection State Machine
+// ---------------------------------------------------------------------------
+
+priv enum RespBodyMode {
+    NoBody,
+    Fixed { remaining: u64 },
+    Chunked { decoder: ChunkDecoder },
+    UntilEof,
+}
+
+priv enum HttpPhase {
+    ReadHead {
+        rx: std.bytes.Bytes,
+    },
+    ReadReqBody {
+        req_bytes: std.bytes.Bytes,
+        body_remaining: u64,
+        pol: egress.policy.Policy,
+        host: str,
+        port: u16,
+        req_method: str,
+    },
+    DialConnect {
+        dial: egress.proxy_core.UpstreamDial,
+        pipelined: std.bytes.Bytes,
+        session: str,
+        policy: str,
+    },
+    WriteConnectOk {
+        tx: std.bytes.Bytes,
+        off: u64,
+        upstream_fd: i32,
+        upstream_reg: bool,
+        upstream_int: std.sys.Interest,
+        meta: egress.pool.PickMeta,
+        lease: egress.pool.LeaseHandle,
+        c2u_pipelined: std.bytes.Bytes,
+        u2c_trailing: std.bytes.Bytes,
+    },
+    RelayConnect {
+        upstream_fd: i32,
+        upstream_reg: bool,
+        upstream_int: std.sys.Interest,
+        meta: egress.pool.PickMeta,
+        lease: egress.pool.LeaseHandle,
+        relay: egress.proxy_core.RelayState,
+    },
+    DialForward {
+        dial: egress.proxy_core.UpstreamDial,
+        req_bytes: std.bytes.Bytes,
+        req_method: str,
+    },
+    SendForwardReq {
+        upstream_fd: i32,
+        upstream_reg: bool,
+        upstream_int: std.sys.Interest,
+        meta: egress.pool.PickMeta,
+        lease: egress.pool.LeaseHandle,
+        tx: std.bytes.Bytes,
+        off: u64,
+        up_rx: std.bytes.Bytes,
+        req_method: str,
+        bytes_sent: u64,
+        bytes_received: u64,
+    },
+    ReadForwardRespHead {
+        upstream_fd: i32,
+        upstream_reg: bool,
+        upstream_int: std.sys.Interest,
+        meta: egress.pool.PickMeta,
+        lease: egress.pool.LeaseHandle,
+        up_rx: std.bytes.Bytes,
+        req_method: str,
+        bytes_sent: u64,
+        bytes_received: u64,
+    },
+    StreamForwardResp {
+        upstream_fd: i32,
+        upstream_reg: bool,
+        upstream_int: std.sys.Interest,
+        meta: egress.pool.PickMeta,
+        lease: egress.pool.LeaseHandle,
+        body_mode: RespBodyMode,
+        up_rx: std.bytes.Bytes,
+        up_eof: bool,
+        cli_tx: std.bytes.Bytes,
+        cli_off: u64,
+        bytes_sent: u64,
+        bytes_received: u64,
+        last_activity_ns: u64,
+        last_timer_arm_ns: u64,
+    },
+    WriteErrorClose {
+        tx: std.bytes.Bytes,
+        off: u64,
+    },
+    Closed,
+}
+
+priv struct HttpConn {
+    client_fd: i32,
+    client_reg: bool,
+    client_int: std.sys.Interest,
+    resched_tick: u64,
+    phase: HttpPhase,
+}
+
+/// Drops the consumed prefix of `rx`, returning a compact buffer (or empty `Bytes.new()`).
+priv fn slice_tail_bytes(rx: std.bytes.Bytes, consumed: u64) -> std.bytes.Bytes {
+    let total: u64 = rx.len()
+    if consumed >= total {
+        return std.bytes.Bytes.new()
+    }
+    let rem: u64 = total - consumed
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rem)
+    out.push_bytes(rx.view_of()[consumed..total])
+    out
+}
+
+/// Flushes `tx[off..]` on `fd_raw`. Returns `1` if drained, `0` on `WouldBlock`, `-1` on error.
+priv fn flush_buf_raw(fd_raw: i32, tx: std.bytes.Bytes, mut off: u64, mut sent_counter: u64) -> i32 needs { std.sys.Net, std.os.Libc } {
+    while off < tx.len() {
+        let wres: Result<u64, std.sys.IoError> = egress.proxy_core.raw_send_from_fast(fd_raw, tx, off)
+        match wres {
+            .Ok(0u64) => return -1i32,
+            .Ok(n) => {
+                off += n
+                sent_counter += n
+            }
+            .Err(e) if e.kind is .WouldBlock => return 0i32,
+            .Err(_) => return -1i32,
+        }
+    }
+    1i32
+}
+
+/// Reads non-blocking bytes into `rx` up to `max_total`.
+/// Returns `1` if bytes arrived, `0` on `WouldBlock`, `-1` on EOF, `-2` on error/overflow.
+priv fn read_capped_raw(fd_raw: i32, mut rx: std.bytes.Bytes, max_total: u64) -> i32 needs { std.sys.Net, std.os.Libc } {
+    if rx.len() >= max_total {
+        return -2i32
+    }
+    let left: u64 = max_total - rx.len()
+    let chunk: u64 = if left > 16_384u64 { 16_384u64 } else { left }
+    let rres: Result<u64, std.sys.IoError> = egress.proxy_core.raw_recv_upto(fd_raw, mut rx, chunk)
+    match rres {
+        .Ok(0u64) => -1i32,
+        .Ok(_) => 1i32,
+        .Err(e) if e.kind is .WouldBlock => 0i32,
+        .Err(_) => -2i32,
+    }
+}
+
+/// Tears down an HTTP connection slot cleanly, closing sockets, deregistering, and releasing leases.
+priv fn close_http_slot(
+    mut slots: Vec<Option<HttpConn>>,
+    mut free_slots: Vec<u64>,
+    slot: u64,
+    deps: egress.proxy_core.ProxyDeps,
+    mut poller: std.sys.Poller,
+    mut timers: std.sys.TimerHeap,
+) needs { std.sys.Poll, std.sys.Net, egress.async_dial.AsyncNative, egress.tor.TorNative } {
+    timers.set(slot, .None)
+    let taken: Option<HttpConn> = std.mem.replace<Option<HttpConn>>(mut slots[slot], .None)
+    let .Some(conn) = taken else { return }
+    egress.proxy_core.raw_deregister_and_close(mut poller, conn.client_fd, conn.client_reg)
+    match conn.phase {
+        .DialConnect { dial, .. } => dial.abort(deps, mut poller),
+        .DialForward { dial, .. } => dial.abort(deps, mut poller),
+        .WriteConnectOk { upstream_fd, upstream_reg, lease, .. } => {
+            egress.proxy_core.raw_deregister_and_close(mut poller, upstream_fd, upstream_reg)
+            deps.pool.release_lease(lease)
+        }
+        .RelayConnect { upstream_fd, upstream_reg, meta, lease, relay } => {
+            egress.proxy_core.raw_deregister_and_close(mut poller, upstream_fd, upstream_reg)
+            if relay.bytes_sent > 0 || relay.bytes_received > 0 {
+                deps.pool.record_traffic(meta, relay.bytes_sent, relay.bytes_received)
+            }
+            deps.pool.release_lease(lease)
+        }
+        .SendForwardReq { upstream_fd, upstream_reg, meta, lease, bytes_sent, bytes_received, .. } => {
+            egress.proxy_core.raw_deregister_and_close(mut poller, upstream_fd, upstream_reg)
+            if bytes_sent > 0 || bytes_received > 0 {
+                deps.pool.record_traffic(meta, bytes_sent, bytes_received)
+            }
+            deps.pool.release_lease(lease)
+        }
+        .ReadForwardRespHead { upstream_fd, upstream_reg, meta, lease, bytes_sent, bytes_received, .. } => {
+            egress.proxy_core.raw_deregister_and_close(mut poller, upstream_fd, upstream_reg)
+            if bytes_sent > 0 || bytes_received > 0 {
+                deps.pool.record_traffic(meta, bytes_sent, bytes_received)
+            }
+            deps.pool.release_lease(lease)
+        }
+        .StreamForwardResp { upstream_fd, upstream_reg, meta, lease, bytes_sent, bytes_received, .. } => {
+            egress.proxy_core.raw_deregister_and_close(mut poller, upstream_fd, upstream_reg)
+            if bytes_sent > 0 || bytes_received > 0 {
+                deps.pool.record_traffic(meta, bytes_sent, bytes_received)
+            }
+            deps.pool.release_lease(lease)
+        }
+        _ => (),
+    }
+    free_slots.push(slot)
+}
+
+/// Helper: transitions connection to write an HTTP error response and close.
+priv fn transition_http_error(mut conn: HttpConn, status: u16, msg: str, auth_challenge: bool) {
+    let tx: std.bytes.Bytes = build_http_error_reply(status, msg, auth_challenge)
+    conn.phase = .WriteErrorClose { tx: move tx, off: 0 }
+}
+
+/// Authenticates an HTTP proxy request strictly via `Proxy-Authorization` (NEVER `Authorization`).
+priv fn authenticate_http_request(
+    deps: egress.proxy_core.ProxyDeps,
+    headers: [HttpHeader],
+) -> egress.policy.Policy needs { egress.native.CoreNative } fails { HttpHeadError } {
+    let proxy_auth: Option<str> = find_header(headers, "proxy-authorization")
+    match proxy_auth {
+        .None => {
+            if deps.must_auth() {
+                fail HttpHeadError { status: 407u16, msg: "proxy authentication required" }
+            }
+            try {
+                deps.parse_policy("")?
+            } catch {
+                egress.proxy_core.ParsePolicyError.Required => fail HttpHeadError { status: 407u16, msg: "egress policy required" },
+                egress.proxy_core.ParsePolicyError.Invalid { msg } => fail HttpHeadError { status: 400u16, msg: "invalid egress policy: $msg" },
+            }
+        }
+        .Some(raw_val) => {
+            let .Some((user, pass)) = parse_basic_auth(raw_val) else {
+                fail HttpHeadError { status: 407u16, msg: "invalid Proxy-Authorization header" }
+            }
+            if !deps.password_ok(pass) {
+                fail HttpHeadError { status: 407u16, msg: "invalid proxy credentials" }
+            }
+            try {
+                deps.parse_policy(user)?
+            } catch {
+                egress.proxy_core.ParsePolicyError.Required => fail HttpHeadError { status: 407u16, msg: "egress policy required" },
+                egress.proxy_core.ParsePolicyError.Invalid { msg } => fail HttpHeadError { status: 400u16, msg: "invalid egress policy: $msg" },
+            }
+        }
+    }
+}
+
+/// Applies an `UpstreamDial` outcome for an HTTP `CONNECT` request.
+priv fn apply_connect_dial_step(
+    mut conn: HttpConn,
+    move step: egress.proxy_core.DialStep,
+    move pipelined: std.bytes.Bytes,
+    move session: str,
+    move policy: str,
+    mut timers: std.sys.TimerHeap,
+    slot: u64,
+) {
+    match step {
+        .Pending { dial } => {
+            timers.set(slot, .Some(dial.deadline_ns()))
+            conn.phase = .DialConnect {
+                dial: move dial,
+                pipelined: move pipelined,
+                session: move session,
+                policy: move policy,
+            }
+        }
+        .Ready { out } => {
+            let tx: std.bytes.Bytes = build_connect_ok_reply(out.meta, session, policy)
+            conn.phase = .WriteConnectOk {
+                tx: move tx,
+                off: 0,
+                upstream_fd: out.fd_raw,
+                upstream_reg: out.registered,
+                upstream_int: out.interest,
+                meta: out.meta,
+                lease: out.lease,
+                c2u_pipelined: move pipelined,
+                u2c_trailing: out.trailing,
+            }
+        }
+        .Failed { err } => {
+            let (st, body): (u16, str) = err.http_status()
+            transition_http_error(mut conn, st, body, false)
+        }
+    }
+}
+
+/// Applies an `UpstreamDial` outcome for a plain HTTP forward request.
+priv fn apply_forward_dial_step(
+    mut conn: HttpConn,
+    move step: egress.proxy_core.DialStep,
+    move req_bytes: std.bytes.Bytes,
+    move req_method: str,
+    mut timers: std.sys.TimerHeap,
+    slot: u64,
+    now_ns: u64,
+) {
+    match step {
+        .Pending { dial } => {
+            timers.set(slot, .Some(dial.deadline_ns()))
+            conn.phase = .DialForward {
+                dial: move dial,
+                req_bytes: move req_bytes,
+                req_method: move req_method,
+            }
+        }
+        .Ready { out } => {
+            timers.set(slot, .Some(now_ns.saturating_add(RESPONSE_HEAD_TIMEOUT_NS)))
+            conn.phase = .SendForwardReq {
+                upstream_fd: out.fd_raw,
+                upstream_reg: out.registered,
+                upstream_int: out.interest,
+                meta: out.meta,
+                lease: out.lease,
+                tx: move req_bytes,
+                off: 0,
+                up_rx: out.trailing,
+                req_method: move req_method,
+                bytes_sent: 0,
+                bytes_received: 0,
+            }
+        }
+        .Failed { err } => {
+            let (st, body): (u16, str) = err.http_status()
+            transition_http_error(mut conn, st, body, false)
+        }
+    }
+}
+
+/// Drives an HTTP proxy connection forward through all ready non-blocking transitions.
+/// Returns `RelayStep.Done` when finished, `.Waiting` when parked on epoll, or `.Reschedule`
+/// when an `EPOLLET` CONNECT relay hit its per-turn fair pump budget.
+priv fn drive_http_conn(
+    mut conn: HttpConn,
+    slot: u64,
+    from_upstream: bool,
+    deps: egress.proxy_core.ProxyDeps,
+    mut poller: std.sys.Poller,
+    mut timers: std.sys.TimerHeap,
+    mut scratch: std.bytes.Bytes,
+    now_ns: u64,
+) -> egress.proxy_core.RelayStep needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.os.Libc, egress.native.CoreNative, egress.wgtunnel.WgNative, egress.tor.TorNative, egress.async_dial.AsyncNative } {
+    let ctok: std.sys.Token = egress.proxy_core.token_client(slot)
+    let utok: std.sys.Token = egress.proxy_core.token_upstream(slot)
+    let idle_ns: u64 = deps.relay_idle_timeout_ns()
+
+    loop {
+        let phase: HttpPhase = std.mem.replace<HttpPhase>(mut conn.phase, .Closed)
+        match move phase {
+            .Closed => return .Done,
+
+            .ReadHead { rx } => {
+                let parsed: Result<RequestHeadStep, HttpHeadError> = try parse_request_head(rx.view_of())
+                match parsed {
+                    .Err(he) => {
+                        transition_http_error(mut conn, he.status, he.msg, he.status == 407u16)
+                        continue
+                    }
+                    .Ok(.NeedMore) => {
+                        let rr: i32 = read_capped_raw(conn.client_fd, mut rx, MAX_HTTP_HEAD_BYTES)
+                        if rr == -1i32 { return .Done }
+                        if rr == -2i32 {
+                            transition_http_error(mut conn, 400u16, "HTTP request header too large", false)
+                            continue
+                        }
+                        if rr == 0i32 {
+                            conn.phase = .ReadHead { rx: move rx }
+                            egress.proxy_core.raw_sync_fd_interest(
+                                mut poller,
+                                conn.client_fd,
+                                ctok,
+                                mut conn.client_reg,
+                                mut conn.client_int,
+                                true,
+                                false,
+                            )
+                            return .Waiting
+                        }
+                        conn.phase = .ReadHead { rx: move rx }
+                        continue
+                    }
+                    .Ok(.Complete { head }) => {
+                        let tail: std.bytes.Bytes = slice_tail_bytes(rx, head.consumed)
+                        let auth_res: Result<egress.policy.Policy, HttpHeadError> = try {
+                            authenticate_http_request(deps, head.headers.view_of())?
+                        }
+                        let pol: egress.policy.Policy = match auth_res {
+                            .Ok(p) => p,
+                            .Err(he) => {
+                                transition_http_error(mut conn, he.status, he.msg, he.status == 407u16)
+                                continue
+                            }
+                        }
+
+                        if egress.util.eq_ignore_ascii_case(head.method, "CONNECT") {
+                            let target_res: Result<(str, u16), HttpHeadError> = try parse_connect_authority(head.target)
+                            let (host, port): (str, u16) = match target_res {
+                                .Ok(hp) => hp,
+                                .Err(he) => {
+                                    transition_http_error(mut conn, he.status, he.msg, false)
+                                    continue
+                                }
+                            }
+                            let session: str = pol.session.clone()
+                            let policy_str: str = pol.to_string()
+                            let has_pipelined: bool = tail.len() > 0u64
+                            let step: egress.proxy_core.DialStep = egress.proxy_core.UpstreamDial.start(
+                                deps,
+                                pol,
+                                host,
+                                port,
+                                mut poller,
+                                utok,
+                                now_ns,
+                            )
+                            apply_connect_dial_step(
+                                mut conn,
+                                move step,
+                                move tail,
+                                move session,
+                                move policy_str,
+                                mut timers,
+                                slot,
+                            )
+                            if conn.phase is .DialConnect { .. } {
+                                // Keep client_fd watched for Readable when no pipelined bytes
+                                // are already buffered so peer FIN/RST cancels in-flight CONNECT
+                                // dials immediately (commit 2bdd329) while pipelined+half-closed
+                                // clients still complete cleanly.
+                                egress.proxy_core.raw_sync_fd_interest(
+                                    mut poller,
+                                    conn.client_fd,
+                                    ctok,
+                                    mut conn.client_reg,
+                                    mut conn.client_int,
+                                    !has_pipelined,
+                                    false,
+                                )
+                                return .Waiting
+                            }
+                            continue
+                        }
+
+                        // Plain HTTP/1.1 forward proxy (`http://...`).
+                        let url_res: Result<ParsedHttpUrl, HttpHeadError> = try parse_absolute_http_url(head.target)
+                        let url: ParsedHttpUrl = match url_res {
+                            .Ok(u) => u,
+                            .Err(he) => {
+                                transition_http_error(mut conn, he.status, he.msg, false)
+                                continue
+                            }
+                        }
+                        let blen_res: Result<u64, HttpHeadError> = try parse_request_body_length(head.headers.view_of())
+                        let body_len: u64 = match blen_res {
+                            .Ok(v) => v,
+                            .Err(he) => {
+                                transition_http_error(mut conn, he.status, he.msg, false)
+                                continue
+                            }
+                        }
+                        // Pre-check netguard BEFORE buffering a large request body, recording
+                        // UpstreamFailure metrics identically to UpstreamDial.start (Rust parity).
+                        if (try deps.check_guard_port(url.port)) is .Err(_)
+                            || (try deps.check_guard_host(url.host)) is .Err(_)
+                        {
+                            egress.proxy_core.observe_guard_rejection(deps, pol, now_ns, std.sys.Clock.now())
+                            transition_http_error(mut conn, 403u16, "destination blocked by netguard", false)
+                            continue
+                        }
+
+                        let req_method: str = head.method.clone()
+                        let req_bytes: std.bytes.Bytes = build_sanitized_forward_request_head(head, url)
+                        let initial_take: u64 = if tail.len() < body_len { tail.len() } else { body_len }
+                        if initial_take > 0 {
+                            req_bytes.push_bytes(tail.view_of()[0..initial_take])
+                        }
+                        let rem: u64 = body_len - initial_take
+                        if rem > 0 {
+                            timers.set(slot, .Some(now_ns.saturating_add(HEAD_READ_TIMEOUT_NS)))
+                            conn.phase = .ReadReqBody {
+                                req_bytes: move req_bytes,
+                                body_remaining: rem,
+                                pol,
+                                host: url.host,
+                                port: url.port,
+                                req_method: move req_method,
+                            }
+                            continue
+                        }
+
+                        let step: egress.proxy_core.DialStep = egress.proxy_core.UpstreamDial.start(
+                            deps,
+                            pol,
+                            url.host,
+                            url.port,
+                            mut poller,
+                            utok,
+                            now_ns,
+                        )
+                        apply_forward_dial_step(
+                            mut conn,
+                            move step,
+                            move req_bytes,
+                            move req_method,
+                            mut timers,
+                            slot,
+                            now_ns,
+                        )
+                        if conn.phase is .DialForward { .. } {
+                            egress.proxy_core.raw_sync_fd_interest(
+                                mut poller,
+                                conn.client_fd,
+                                ctok,
+                                mut conn.client_reg,
+                                mut conn.client_int,
+                                false,
+                                false,
+                            )
+                            return .Waiting
+                        }
+                        continue
+                    }
+                }
+            }
+
+            .ReadReqBody { req_bytes, body_remaining, pol, host, port, req_method } => {
+                while body_remaining > 0 {
+                    let want: u64 = if body_remaining > 65_536u64 { 65_536u64 } else { body_remaining }
+                    let rres: Result<u64, std.sys.IoError> = egress.proxy_core.raw_recv_upto(
+                        conn.client_fd,
+                        mut req_bytes,
+                        want,
+                    )
+                    match rres {
+                        .Ok(0u64) => {
+                            transition_http_error(mut conn, 400u16, "unexpected EOF reading request body", false)
+                            break
+                        }
+                        .Ok(n) => {
+                            body_remaining = body_remaining.saturating_sub(n)
+                        }
+                        .Err(e) if e.kind is .WouldBlock => {
+                            conn.phase = .ReadReqBody {
+                                req_bytes: move req_bytes,
+                                body_remaining,
+                                pol,
+                                host,
+                                port,
+                                req_method,
+                            }
+                            egress.proxy_core.raw_sync_fd_interest(
+                                mut poller,
+                                conn.client_fd,
+                                ctok,
+                                mut conn.client_reg,
+                                mut conn.client_int,
+                                true,
+                                false,
+                            )
+                            return .Waiting
+                        }
+                        .Err(_) => return .Done,
+                    }
+                }
+                if conn.phase is .WriteErrorClose { .. } {
+                    continue
+                }
+                let step: egress.proxy_core.DialStep = egress.proxy_core.UpstreamDial.start(
+                    deps,
+                    pol,
+                    host,
+                    port,
+                    mut poller,
+                    utok,
+                    now_ns,
+                )
+                apply_forward_dial_step(
+                    mut conn,
+                    move step,
+                    move req_bytes,
+                    move req_method,
+                    mut timers,
+                    slot,
+                    now_ns,
+                )
+                if conn.phase is .DialForward { .. } {
+                    egress.proxy_core.raw_sync_fd_interest(
+                        mut poller,
+                        conn.client_fd,
+                        ctok,
+                        mut conn.client_reg,
+                        mut conn.client_int,
+                        false,
+                        false,
+                    )
+                    return .Waiting
+                }
+                continue
+            }
+
+            .DialConnect { dial, pipelined, session, policy } => {
+                if !from_upstream {
+                    let pk: i32 = egress.native.peek_eof(conn.client_fd)
+                    if pk == 1i32 {
+                        dial.abort(deps, mut poller)
+                        conn.phase = .Closed
+                        return .Done
+                    }
+                    if pk == 2i32 {
+                        // Pipelined bytes waiting in kernel buffer: disarm Readable so epoll
+                        // does not busy-loop while leaving those bytes untouched for RelayConnect.
+                        egress.proxy_core.raw_sync_fd_interest(
+                            mut poller,
+                            conn.client_fd,
+                            ctok,
+                            mut conn.client_reg,
+                            mut conn.client_int,
+                            false,
+                            false,
+                        )
+                    }
+                    conn.phase = .DialConnect {
+                        dial: move dial,
+                        pipelined: move pipelined,
+                        session: move session,
+                        policy: move policy,
+                    }
+                    return .Waiting
+                }
+                let step: egress.proxy_core.DialStep = dial.step(deps, mut poller, now_ns)
+                apply_connect_dial_step(
+                    mut conn,
+                    move step,
+                    move pipelined,
+                    move session,
+                    move policy,
+                    mut timers,
+                    slot,
+                )
+                if conn.phase is .DialConnect { .. } {
+                    return .Waiting
+                }
+                continue
+            }
+
+            .WriteConnectOk {
+                tx,
+                off,
+                upstream_fd,
+                upstream_reg,
+                upstream_int,
+                meta,
+                lease,
+                c2u_pipelined,
+                u2c_trailing,
+            } => {
+                let dummy_sent: u64 = 0
+                let st: i32 = flush_buf_raw(conn.client_fd, tx, mut off, mut dummy_sent)
+                if st < 0 {
+                    conn.phase = .WriteConnectOk {
+                        tx: move tx,
+                        off,
+                        upstream_fd,
+                        upstream_reg,
+                        upstream_int,
+                        meta,
+                        lease,
+                        c2u_pipelined: move c2u_pipelined,
+                        u2c_trailing: move u2c_trailing,
+                    }
+                    return .Done
+                }
+                if st == 0 {
+                    egress.proxy_core.raw_sync_fd_interest(
+                        mut poller,
+                        conn.client_fd,
+                        ctok,
+                        mut conn.client_reg,
+                        mut conn.client_int,
+                        false,
+                        true,
+                    )
+                    egress.proxy_core.raw_sync_fd_interest(
+                        mut poller,
+                        upstream_fd,
+                        utok,
+                        mut upstream_reg,
+                        mut upstream_int,
+                        false,
+                        false,
+                    )
+                    conn.phase = .WriteConnectOk {
+                        tx: move tx,
+                        off,
+                        upstream_fd,
+                        upstream_reg,
+                        upstream_int,
+                        meta,
+                        lease,
+                        c2u_pipelined: move c2u_pipelined,
+                        u2c_trailing: move u2c_trailing,
+                    }
+                    return .Waiting
+                }
+                // Arm edge-triggered EPOLLET (Readable | Writable | Edge) ONCE on both sockets
+                // BEFORE entering .RelayConnect so steady-state relaying does ZERO epoll_ctl syscalls.
+                let c_armed: bool = egress.proxy_core.raw_arm_edge_rw(
+                    mut poller,
+                    conn.client_fd,
+                    ctok,
+                    mut conn.client_reg,
+                    mut conn.client_int,
+                )
+                let u_armed: bool = egress.proxy_core.raw_arm_edge_rw(
+                    mut poller,
+                    upstream_fd,
+                    utok,
+                    mut upstream_reg,
+                    mut upstream_int,
+                )
+                if !c_armed || !u_armed {
+                    conn.phase = .WriteConnectOk {
+                        tx: move tx,
+                        off,
+                        upstream_fd,
+                        upstream_reg,
+                        upstream_int,
+                        meta,
+                        lease,
+                        c2u_pipelined: move c2u_pipelined,
+                        u2c_trailing: move u2c_trailing,
+                    }
+                    return .Done
+                }
+                let relay: egress.proxy_core.RelayState = egress.proxy_core.RelayState.init(
+                    move c2u_pipelined,
+                    move u2c_trailing,
+                    now_ns,
+                )
+                relay.sync_idle_timer(mut timers, slot, idle_ns, now_ns)
+                conn.phase = .RelayConnect {
+                    upstream_fd,
+                    upstream_reg,
+                    upstream_int,
+                    meta,
+                    lease,
+                    relay: move relay,
+                }
+                continue
+            }
+
+            .RelayConnect { upstream_fd, upstream_reg, upstream_int, meta, lease, relay } => {
+                let step: egress.proxy_core.RelayStep = relay.drive_edge_raw(
+                    conn.client_fd,
+                    upstream_fd,
+                    mut scratch,
+                    now_ns,
+                )
+                if !(step is .Done) {
+                    relay.sync_idle_timer(mut timers, slot, idle_ns, now_ns)
+                }
+                conn.phase = .RelayConnect {
+                    upstream_fd,
+                    upstream_reg,
+                    upstream_int,
+                    meta,
+                    lease,
+                    relay: move relay,
+                }
+                return step
+            }
+
+            .DialForward { dial, req_bytes, req_method } => {
+                if !from_upstream {
+                    conn.phase = .DialForward { dial: move dial, req_bytes: move req_bytes, req_method }
+                    return .Waiting
+                }
+                let step: egress.proxy_core.DialStep = dial.step(deps, mut poller, now_ns)
+                apply_forward_dial_step(mut conn, move step, move req_bytes, move req_method, mut timers, slot, now_ns)
+                if conn.phase is .DialForward { .. } {
+                    return .Waiting
+                }
+                continue
+            }
+
+            .SendForwardReq {
+                upstream_fd,
+                upstream_reg,
+                upstream_int,
+                meta,
+                lease,
+                tx,
+                off,
+                up_rx,
+                req_method,
+                bytes_sent,
+                bytes_received,
+            } => {
+                let st: i32 = flush_buf_raw(upstream_fd, tx, mut off, mut bytes_sent)
+                if st < 0 {
+                    egress.proxy_core.raw_deregister_and_close(mut poller, upstream_fd, upstream_reg)
+                    deps.pool.release_lease(lease)
+                    transition_http_error(mut conn, 502u16, "upstream request write failed", false)
+                    continue
+                }
+                if st == 0 {
+                    egress.proxy_core.raw_sync_fd_interest(
+                        mut poller,
+                        upstream_fd,
+                        utok,
+                        mut upstream_reg,
+                        mut upstream_int,
+                        false,
+                        true,
+                    )
+                    conn.phase = .SendForwardReq {
+                        upstream_fd,
+                        upstream_reg,
+                        upstream_int,
+                        meta,
+                        lease,
+                        tx: move tx,
+                        off,
+                        up_rx: move up_rx,
+                        req_method,
+                        bytes_sent,
+                        bytes_received,
+                    }
+                    return .Waiting
+                }
+                conn.phase = .ReadForwardRespHead {
+                    upstream_fd,
+                    upstream_reg,
+                    upstream_int,
+                    meta,
+                    lease,
+                    up_rx: move up_rx,
+                    req_method,
+                    bytes_sent,
+                    bytes_received,
+                }
+                continue
+            }
+
+            .ReadForwardRespHead {
+                upstream_fd,
+                upstream_reg,
+                upstream_int,
+                meta,
+                lease,
+                up_rx,
+                req_method,
+                bytes_sent,
+                bytes_received,
+            } => {
+                let parsed: Result<ResponseHeadStep, HttpHeadError> = try parse_response_head(up_rx.view_of())
+                match parsed {
+                    .Err(he) => {
+                        egress.proxy_core.raw_deregister_and_close(mut poller, upstream_fd, upstream_reg)
+                        if bytes_sent > 0 || bytes_received > 0 {
+                            deps.pool.record_traffic(meta, bytes_sent, bytes_received)
+                        }
+                        deps.pool.release_lease(lease)
+                        transition_http_error(mut conn, he.status, he.msg, false)
+                        continue
+                    }
+                    .Ok(.NeedMore) => {
+                        let prev_len: u64 = up_rx.len()
+                        let rr: i32 = read_capped_raw(upstream_fd, mut up_rx, MAX_HTTP_HEAD_BYTES)
+                        if up_rx.len() > prev_len {
+                            bytes_received += up_rx.len() - prev_len
+                        }
+                        if rr < 0 {
+                            egress.proxy_core.raw_deregister_and_close(mut poller, upstream_fd, upstream_reg)
+                            if bytes_sent > 0 || bytes_received > 0 {
+                                deps.pool.record_traffic(meta, bytes_sent, bytes_received)
+                            }
+                            deps.pool.release_lease(lease)
+                            transition_http_error(mut conn, 502u16, "upstream response failed", false)
+                            continue
+                        }
+                        if rr == 0i32 {
+                            egress.proxy_core.raw_sync_fd_interest(
+                                mut poller,
+                                upstream_fd,
+                                utok,
+                                mut upstream_reg,
+                                mut upstream_int,
+                                true,
+                                false,
+                            )
+                            conn.phase = .ReadForwardRespHead {
+                                upstream_fd,
+                                upstream_reg,
+                                upstream_int,
+                                meta,
+                                lease,
+                                up_rx: move up_rx,
+                                req_method,
+                                bytes_sent,
+                                bytes_received,
+                            }
+                            return .Waiting
+                        }
+                        conn.phase = .ReadForwardRespHead {
+                            upstream_fd,
+                            upstream_reg,
+                            upstream_int,
+                            meta,
+                            lease,
+                            up_rx: move up_rx,
+                            req_method,
+                            bytes_sent,
+                            bytes_received,
+                        }
+                        continue
+                    }
+                    .Ok(.Complete { head }) => {
+                        let tail: std.bytes.Bytes = slice_tail_bytes(up_rx, head.consumed)
+                        // Skip interim 1xx informational responses (except 101).
+                        if head.status_code >= 100u16 && head.status_code < 200u16 && head.status_code != 101u16 {
+                            conn.phase = .ReadForwardRespHead {
+                                upstream_fd,
+                                upstream_reg,
+                                upstream_int,
+                                meta,
+                                lease,
+                                up_rx: move tail,
+                                req_method,
+                                bytes_sent,
+                                bytes_received,
+                            }
+                            continue
+                        }
+                        let (cli_head, is_chunked, cl_opt): (std.bytes.Bytes, bool, Option<u64>) =
+                            build_sanitized_forward_response_head(head, req_method)
+                        let no_body: bool = egress.util.eq_ignore_ascii_case(req_method, "HEAD")
+                            || head.status_code == 204u16
+                            || head.status_code == 304u16
+                            || head.status_code == 101u16
+                        let body_mode: RespBodyMode = if no_body {
+                            .NoBody
+                        } else if is_chunked {
+                            .Chunked { decoder: ChunkDecoder.new() }
+                        } else if cl_opt is .Some(cl) {
+                            .Fixed { remaining: cl }
+                        } else {
+                            .UntilEof
+                        }
+                        timers.set(slot, .Some(now_ns.saturating_add(idle_ns)))
+                        conn.phase = .StreamForwardResp {
+                            upstream_fd,
+                            upstream_reg,
+                            upstream_int,
+                            meta,
+                            lease,
+                            body_mode,
+                            up_rx: move tail,
+                            up_eof: false,
+                            cli_tx: move cli_head,
+                            cli_off: 0,
+                            bytes_sent,
+                            bytes_received,
+                            last_activity_ns: now_ns,
+                            last_timer_arm_ns: now_ns,
+                        }
+                        continue
+                    }
+                }
+            }
+
+            .StreamForwardResp {
+                upstream_fd,
+                upstream_reg,
+                upstream_int,
+                meta,
+                lease,
+                body_mode,
+                up_rx,
+                up_eof,
+                cli_tx,
+                cli_off,
+                bytes_sent,
+                bytes_received,
+                last_activity_ns,
+                last_timer_arm_ns,
+            } => {
+                let progress: bool = false
+                let fatal: bool = false
+
+                // 1. Drain buffered outbound bytes to client first.
+                if cli_off < cli_tx.len() {
+                    let dummy: u64 = 0
+                    let st: i32 = flush_buf_raw(conn.client_fd, cli_tx, mut cli_off, mut dummy)
+                    if dummy > 0 { progress = true }
+                    if st < 0 {
+                        fatal = true
+                    } else if st == 1i32 {
+                        cli_tx.clear()
+                        cli_off = 0
+                    }
+                }
+
+                // 2. Pull from upstream, decode into `cli_tx`, and flush to client (never leaving
+                //    newly received bytes stranded unprocessed in `up_rx` when the iteration budget ends).
+                if !fatal {
+                    for iter in 0..4u64 {
+                        let body_already_done: bool = (body_mode is .NoBody)
+                            || (body_mode is .Fixed { remaining: 0u64 })
+                        if (iter > 0u64 || up_rx.is_empty())
+                            && !up_eof
+                            && !body_already_done
+                            && (cli_tx.len() - cli_off) < FORWARD_HIGH_WATER
+                        {
+                            let rres: Result<u64, std.sys.IoError> = egress.proxy_core.raw_recv_upto(
+                                upstream_fd,
+                                mut up_rx,
+                                egress.proxy_core.RELAY_CHUNK_SIZE,
+                            )
+                            match rres {
+                                .Ok(0u64) => up_eof = true,
+                                .Ok(n) => {
+                                    bytes_received += n
+                                    progress = true
+                                }
+                                .Err(e) if e.kind is .WouldBlock => break,
+                                .Err(_) => up_eof = true,
+                            }
+                        }
+
+                        // Process any bytes in up_rx according to body_mode.
+                        match body_mode {
+                            .NoBody => {
+                                up_rx.clear()
+                                up_eof = true
+                            }
+                            .Fixed { remaining } => {
+                                if remaining == 0u64 {
+                                    up_rx.clear()
+                                    up_eof = true
+                                } else if up_rx.len() > 0 {
+                                    let take: u64 = if up_rx.len() < remaining { up_rx.len() } else { remaining }
+                                    cli_tx.push_bytes(up_rx.view_of()[0..take])
+                                    up_rx = slice_tail_bytes(up_rx, take)
+                                    let left: u64 = remaining - take
+                                    body_mode = .Fixed { remaining: left }
+                                    if left == 0u64 { up_eof = true }
+                                    progress = true
+                                }
+                            }
+                            .Chunked { decoder } => {
+                                if up_rx.len() > 0 {
+                                    let dec_local: ChunkDecoder = decoder
+                                    let dec_res: Result<(u64, bool), HttpHeadError> = try {
+                                        dec_local.step(up_rx.view_of(), mut cli_tx)?
+                                    }
+                                    match dec_res {
+                                        .Err(_) => {
+                                            fatal = true
+                                            break
+                                        }
+                                        .Ok((consumed, done_ch)) => {
+                                            if consumed > 0 {
+                                                up_rx = slice_tail_bytes(up_rx, consumed)
+                                                progress = true
+                                            }
+                                            body_mode = .Chunked { decoder: dec_local }
+                                            if done_ch {
+                                                up_eof = true
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            .UntilEof => {
+                                if up_rx.len() > 0 {
+                                    cli_tx.push_bytes(up_rx.view_of())
+                                    up_rx.clear()
+                                    progress = true
+                                }
+                            }
+                        }
+
+                        // Flush cli_tx immediately to keep memory flat.
+                        if cli_off < cli_tx.len() {
+                            let dummy: u64 = 0
+                            let st: i32 = flush_buf_raw(conn.client_fd, cli_tx, mut cli_off, mut dummy)
+                            if dummy > 0 { progress = true }
+                            if st < 0 {
+                                fatal = true
+                                break
+                            }
+                            if st == 1i32 {
+                                cli_tx.clear()
+                                cli_off = 0
+                            }
+                        }
+
+                        if up_eof || (cli_tx.len() - cli_off) >= FORWARD_HIGH_WATER {
+                            break
+                        }
+                    }
+                }
+
+                if progress {
+                    last_activity_ns = now_ns
+                }
+
+                let cli_pending: bool = cli_off < cli_tx.len()
+                let finished: bool = fatal || (up_eof && !cli_pending)
+                if !finished {
+                    let u_want_r: bool = !up_eof && (cli_tx.len() - cli_off) < FORWARD_HIGH_WATER
+                    egress.proxy_core.raw_sync_fd_interest(
+                        mut poller,
+                        conn.client_fd,
+                        ctok,
+                        mut conn.client_reg,
+                        mut conn.client_int,
+                        false,
+                        cli_pending,
+                    )
+                    egress.proxy_core.raw_sync_fd_interest(
+                        mut poller,
+                        upstream_fd,
+                        utok,
+                        mut upstream_reg,
+                        mut upstream_int,
+                        u_want_r,
+                        false,
+                    )
+                    if idle_ns > 0u64 && now_ns.saturating_sub(last_timer_arm_ns) >= egress.proxy_core.IDLE_TIMER_REARM_GRANULARITY_NS {
+                        timers.set(slot, .Some(last_activity_ns.saturating_add(idle_ns)))
+                        last_timer_arm_ns = now_ns
+                    }
+                }
+                conn.phase = .StreamForwardResp {
+                    upstream_fd,
+                    upstream_reg,
+                    upstream_int,
+                    meta,
+                    lease,
+                    body_mode,
+                    up_rx: move up_rx,
+                    up_eof,
+                    cli_tx: move cli_tx,
+                    cli_off,
+                    bytes_sent,
+                    bytes_received,
+                    last_activity_ns,
+                    last_timer_arm_ns,
+                }
+                return if finished { .Done } else { .Waiting }
+            }
+
+            .WriteErrorClose { tx, off } => {
+                let dummy: u64 = 0
+                let st: i32 = flush_buf_raw(conn.client_fd, tx, mut off, mut dummy)
+                if st != 0i32 { return .Done }
+                conn.phase = .WriteErrorClose { tx: move tx, off }
+                egress.proxy_core.raw_sync_fd_interest(
+                    mut poller,
+                    conn.client_fd,
+                    ctok,
+                    mut conn.client_reg,
+                    mut conn.client_int,
+                    false,
+                    true,
+                )
+                return .Waiting
+            }
+        }
+    }
+}
+
+/// Handles a fired `TimerHeap` deadline for HTTP connection `slot`.
+priv fn handle_http_timeout(
+    mut conn: HttpConn,
+    slot: u64,
+    deps: egress.proxy_core.ProxyDeps,
+    mut poller: std.sys.Poller,
+    mut timers: std.sys.TimerHeap,
+    mut scratch: std.bytes.Bytes,
+    now_ns: u64,
+) -> egress.proxy_core.RelayStep needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.os.Libc, egress.native.CoreNative, egress.wgtunnel.WgNative, egress.tor.TorNative, egress.async_dial.AsyncNative } {
+    let phase: HttpPhase = std.mem.replace<HttpPhase>(mut conn.phase, .Closed)
+    match move phase {
+        .ReadHead { .. } | .ReadReqBody { .. } => {
+            transition_http_error(mut conn, 408u16, "request read timed out", false)
+            drive_http_conn(mut conn, slot, false, deps, mut poller, mut timers, mut scratch, now_ns)
+        }
+        .DialConnect { dial, pipelined, session, policy } => {
+            let step: egress.proxy_core.DialStep = dial.on_timeout(deps, mut poller, now_ns)
+            apply_connect_dial_step(
+                mut conn,
+                move step,
+                move pipelined,
+                move session,
+                move policy,
+                mut timers,
+                slot,
+            )
+            if conn.phase is .DialConnect { .. } { return .Waiting }
+            drive_http_conn(mut conn, slot, false, deps, mut poller, mut timers, mut scratch, now_ns)
+        }
+        .DialForward { dial, req_bytes, req_method } => {
+            let step: egress.proxy_core.DialStep = dial.on_timeout(deps, mut poller, now_ns)
+            apply_forward_dial_step(mut conn, move step, move req_bytes, move req_method, mut timers, slot, now_ns)
+            if conn.phase is .DialForward { .. } { return .Waiting }
+            drive_http_conn(mut conn, slot, false, deps, mut poller, mut timers, mut scratch, now_ns)
+        }
+        .RelayConnect { upstream_fd, upstream_reg, upstream_int, meta, lease, relay } => {
+            let expired: bool = relay.check_idle_expired(mut timers, slot, deps.relay_idle_timeout_ns(), now_ns)
+            conn.phase = .RelayConnect {
+                upstream_fd,
+                upstream_reg,
+                upstream_int,
+                meta,
+                lease,
+                relay: move relay,
+            }
+            if expired { .Done } else { .Waiting }
+        }
+        .StreamForwardResp {
+            upstream_fd,
+            upstream_reg,
+            upstream_int,
+            meta,
+            lease,
+            body_mode,
+            up_rx,
+            up_eof,
+            cli_tx,
+            cli_off,
+            bytes_sent,
+            bytes_received,
+            last_activity_ns,
+            last_timer_arm_ns,
+        } => {
+            let idle_ns: u64 = deps.relay_idle_timeout_ns()
+            let true_due: u64 = last_activity_ns.saturating_add(idle_ns)
+            let expired: bool = idle_ns > 0u64 && now_ns >= true_due
+            if !expired && idle_ns > 0u64 {
+                timers.set(slot, .Some(true_due))
+                last_timer_arm_ns = now_ns
+            }
+            conn.phase = .StreamForwardResp {
+                upstream_fd,
+                upstream_reg,
+                upstream_int,
+                meta,
+                lease,
+                body_mode,
+                up_rx: move up_rx,
+                up_eof,
+                cli_tx: move cli_tx,
+                cli_off,
+                bytes_sent,
+                bytes_received,
+                last_activity_ns,
+                last_timer_arm_ns,
+            }
+            if expired { .Done } else { .Waiting }
+        }
+        other => {
+            conn.phase = move other
+            .Done
+        }
+    }
+}
+
+/// Single-thread epoll reactor loop for one non-blocking HTTP proxy listening socket.
+pub fn serve_http_single(
+    move listener_fd: std.os.Fd,
+    move deps: egress.proxy_core.ProxyDeps,
+    move shutdown: egress.proxy_core.ShutdownToken,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.os.Libc, egress.native.CoreNative, egress.wgtunnel.WgNative, egress.tor.TorNative, egress.async_dial.AsyncNative } {
+    defer egress.proxy_core.ProxyDeps.release(move deps)
+    defer egress.proxy_core.ShutdownToken.release(move shutdown)
+    defer std.sys.Net.close_quiet(move listener_fd)
+
+    let _ = try std.sys.Net.set_nonblocking(listener_fd, true)
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let .Ok(poller) = poller_res else { return }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+
+    if (try poller.waker(egress.proxy_core.SHUTDOWN_WAKE_TOKEN)) is .Ok(w) {
+        shutdown.register_waker(move w)
+    }
+    let reg_res: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            listener_fd.borrow(),
+            egress.proxy_core.LISTENER_TOKEN,
+            std.sys.Interest.of(.Readable),
+        )?
+    }
+    if reg_res is .Err(_) { return }
+
+    let slots: Vec<Option<HttpConn>> = Vec.with_capacity<Option<HttpConn>>(128)
+    let free_slots: Vec<u64> = Vec.with_capacity<u64>(128)
+    let timers: std.sys.TimerHeap = std.sys.TimerHeap.new()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(256)
+    let reschedule: Vec<u64> = Vec.with_capacity<u64>(64)
+    let next_reschedule: Vec<u64> = Vec.with_capacity<u64>(64)
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(egress.proxy_core.RELAY_CHUNK_SIZE)
+    let tick: u64 = 0u64
+
+    while !shutdown.is_shutdown() {
+        tick += 1u64
+        // Fast non-blocking poll first: avoids Poll.Live.wait's enter_blocking/exit_blocking
+        // P-token handoff whenever epoll already has queued events or rescheduled relays exist.
+        events.clear()
+        let n_events: u64 = match (try std.sys.Poll.wait(mut poller, mut events, .Some(0u64))) {
+            .Ok(cnt) => cnt,
+            .Err(e) => {
+                if shutdown.is_shutdown() { break }
+                if !e.is_interrupted() { continue }
+                0u64
+            }
+        }
+        if n_events == 0u64 && reschedule.is_empty() {
+            let skip_blocking: bool = false
+            let wait_bound: Option<u64> = .None
+            if timers.next() is .Some(due) {
+                let now_pre: u64 = std.sys.Clock.now()
+                if due <= now_pre {
+                    skip_blocking = true
+                } else {
+                    wait_bound = .Some(due - now_pre)
+                }
+            }
+            if !skip_blocking {
+                events.clear()
+                match (try std.sys.Poll.wait(mut poller, mut events, wait_bound)) {
+                    .Ok(cnt) => n_events = cnt,
+                    .Err(_) => {
+                        if shutdown.is_shutdown() { break }
+                        continue
+                    }
+                }
+            }
+        }
+        let now_ns: u64 = std.sys.Clock.now()
+
+        for i in 0..n_events {
+            let ev: std.sys.PollEvent = events[i]
+            if ev.token == egress.proxy_core.SHUTDOWN_WAKE_TOKEN {
+                if shutdown.is_shutdown() { break }
+                continue
+            }
+
+            if ev.token == egress.proxy_core.LISTENER_TOKEN {
+                for _ in 0..MAX_ACCEPTS_PER_TICK {
+                    let cfd_raw: i32 = egress.proxy_core.raw_accept_nonblocking(listener_fd)
+                    if cfd_raw < 0 { break }
+                    let slot: u64 = if !free_slots.is_empty() {
+                        free_slots.pop() ?? slots.len()
+                    } else {
+                        let idx: u64 = slots.len()
+                        slots.push(.None)
+                        idx
+                    }
+                    let conn: HttpConn = if !deps.check_client_raw(cfd_raw) {
+                        timers.set(slot, .Some(now_ns.saturating_add(HEAD_READ_TIMEOUT_NS)))
+                        HttpConn {
+                            client_fd: cfd_raw,
+                            client_reg: false,
+                            client_int: std.sys.Interest.empty(),
+                            resched_tick: 0u64,
+                            phase: .WriteErrorClose {
+                                tx: build_http_error_reply(403u16, "client IP not allowed", false),
+                                off: 0,
+                            },
+                        }
+                    } else {
+                        timers.set(slot, .Some(now_ns.saturating_add(HEAD_READ_TIMEOUT_NS)))
+                        HttpConn {
+                            client_fd: cfd_raw,
+                            client_reg: false,
+                            client_int: std.sys.Interest.empty(),
+                            resched_tick: 0u64,
+                            phase: .ReadHead { rx: std.bytes.Bytes.with_capacity(512) },
+                        }
+                    }
+                    let step: egress.proxy_core.RelayStep = drive_http_conn(
+                        mut conn,
+                        slot,
+                        false,
+                        deps,
+                        mut poller,
+                        mut timers,
+                        mut scratch,
+                        now_ns,
+                    )
+                    if step is .Reschedule {
+                        if conn.resched_tick != tick {
+                            conn.resched_tick = tick
+                            next_reschedule.push(slot)
+                        }
+                    }
+                    slots[slot] = .Some(move conn)
+                    if step is .Done {
+                        close_http_slot(mut slots, mut free_slots, slot, deps, mut poller, mut timers)
+                    }
+                }
+                continue
+            }
+
+            let slot: u64 = egress.proxy_core.token_slot(ev.token)
+            let from_up: bool = egress.proxy_core.token_is_upstream(ev.token)
+            if slot >= slots.len() { continue }
+            let taken: Option<HttpConn> = std.mem.replace<Option<HttpConn>>(mut slots[slot], .None)
+            let .Some(conn) = taken else { continue }
+            let step: egress.proxy_core.RelayStep = drive_http_conn(mut conn, slot, from_up, deps, mut poller, mut timers, mut scratch, now_ns)
+            if step is .Reschedule {
+                if conn.resched_tick != tick {
+                    conn.resched_tick = tick
+                    next_reschedule.push(slot)
+                }
+            }
+            slots[slot] = .Some(move conn)
+            if step is .Done {
+                close_http_slot(mut slots, mut free_slots, slot, deps, mut poller, mut timers)
+            }
+        }
+
+        // Re-drive any EPOLLET CONNECT relays that hit the per-turn fair pump budget on the previous tick.
+        if !reschedule.is_empty() {
+            for ridx in 0..reschedule.len() {
+                let slot: u64 = reschedule[ridx]
+                if slot >= slots.len() { continue }
+                let taken: Option<HttpConn> = std.mem.replace<Option<HttpConn>>(mut slots[slot], .None)
+                let .Some(conn) = taken else { continue }
+                if conn.resched_tick == tick {
+                    slots[slot] = .Some(move conn)
+                    continue
+                }
+                let step: egress.proxy_core.RelayStep = drive_http_conn(mut conn, slot, false, deps, mut poller, mut timers, mut scratch, now_ns)
+                if step is .Reschedule {
+                    conn.resched_tick = tick
+                    next_reschedule.push(slot)
+                }
+                slots[slot] = .Some(move conn)
+                if step is .Done {
+                    close_http_slot(mut slots, mut free_slots, slot, deps, mut poller, mut timers)
+                }
+            }
+            reschedule.clear()
+        }
+
+        // Drain all expired connection timers (after socket events so fresh activity updates deadlines).
+        while timers.pop_due(now_ns) is .Some(slot) {
+            if slot >= slots.len() { continue }
+            let taken: Option<HttpConn> = std.mem.replace<Option<HttpConn>>(mut slots[slot], .None)
+            let .Some(conn) = taken else { continue }
+            let step: egress.proxy_core.RelayStep = handle_http_timeout(mut conn, slot, deps, mut poller, mut timers, mut scratch, now_ns)
+            if step is .Reschedule {
+                if conn.resched_tick != tick {
+                    conn.resched_tick = tick
+                    next_reschedule.push(slot)
+                }
+            }
+            slots[slot] = .Some(move conn)
+            if step is .Done {
+                close_http_slot(mut slots, mut free_slots, slot, deps, mut poller, mut timers)
+            }
+        }
+
+        if !next_reschedule.is_empty() {
+            let tmp: Vec<u64> = move reschedule
+            reschedule = move next_reschedule
+            next_reschedule = move tmp
+        }
+    }
+
+    let _ = try std.sys.Poll.deregister_fd(mut poller, listener_fd.borrow())
+    for s in 0..slots.len() {
+        if slots[s] is .Some(_) {
+            close_http_slot(mut slots, mut free_slots, s, deps, mut poller, mut timers)
+        }
+    }
+}
+
+/// Worker entrypoint pulling a single `ReactorJob` from `jobs` and running `serve_http_single`.
+priv fn serve_http_worker(
+    jobs: std.sync.Channel<egress.proxy_core.ReactorJob>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.os.Libc, egress.native.CoreNative, egress.wgtunnel.WgNative, egress.tor.TorNative, egress.async_dial.AsyncNative } {
+    let rec: Result<egress.proxy_core.ReactorJob, std.sync.ChannelClosed> = try jobs.recv()
+    match rec {
+        .Ok(job) => {
+            let (lfd, deps, shutdown): (
+                std.os.Fd,
+                egress.proxy_core.ProxyDeps,
+                egress.proxy_core.ShutdownToken,
+            ) = egress.proxy_core.ReactorJob.into_parts(move job)
+            serve_http_single(move lfd, move deps, move shutdown)
+        }
+        .Err(_) => (),
+    }
+}
+
+/// Runs `listeners.fds.len()` `SO_REUSEPORT` HTTP epoll reactors in parallel until `shutdown` triggers.
+pub fn serve_http_listeners(
+    move listeners: egress.proxy_core.BoundListeners,
+    move deps: egress.proxy_core.ProxyDeps,
+    move shutdown: egress.proxy_core.ShutdownToken,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.os.Libc, std.tasks.Tasks, egress.native.CoreNative, egress.wgtunnel.WgNative, egress.tor.TorNative, egress.async_dial.AsyncNative } {
+    let fds: Vec<std.os.Fd> = egress.proxy_core.BoundListeners.into_fds(move listeners)
+    let n: u64 = fds.len_linear()
+    if n == 0u64 {
+        fds.drain_with { move f => std.sys.Net.close_quiet(move f) }
+        egress.proxy_core.ProxyDeps.release(move deps)
+        egress.proxy_core.ShutdownToken.release(move shutdown)
+        return
+    }
+    if n == 1u64 {
+        let fd0: std.os.Fd = try {
+            fds.pop_linear()?
+        } catch {
+            _ => {
+                fds.drain_with { move f => std.sys.Net.close_quiet(move f) }
+                egress.proxy_core.ProxyDeps.release(move deps)
+                egress.proxy_core.ShutdownToken.release(move shutdown)
+                return
+            }
+        }
+        fds.drain_with { move f => std.sys.Net.close_quiet(move f) }
+        serve_http_single(move fd0, move deps, move shutdown)
+        return
+    }
+
+    let jobs: std.sync.Channel<egress.proxy_core.ReactorJob> =
+        std.sync.Channel.unbounded<egress.proxy_core.ReactorJob>()
+    defer std.sync.Channel.close_drain<egress.proxy_core.ReactorJob>(move jobs) { move j =>
+        egress.proxy_core.ReactorJob.release(move j)
+    }
+
+    let extra: u64 = n - 1u64
+    let queued: u64 = 0u64
+    for _ in 0..extra {
+        let fdi: std.os.Fd = try {
+            fds.pop_linear()?
+        } catch {
+            _ => break,
+        }
+        let job: egress.proxy_core.ReactorJob = egress.proxy_core.ReactorJob.new(
+            move fdi,
+            deps.share(),
+            shutdown.share(),
+        )
+        match jobs.try_send(move job) {
+            .Ok(_) => queued += 1u64,
+            .Err(.Closed { item: j2 }) => egress.proxy_core.ReactorJob.release(move j2),
+            .Err(.Full { item: j2 }) => egress.proxy_core.ReactorJob.release(move j2),
+        }
+    }
+
+    let fd0_opt: Option<std.os.Fd> = try {
+        .Some(fds.pop_linear()?)
+    } catch {
+        _ => .None,
+    }
+    fds.drain_with { move f => std.sys.Net.close_quiet(move f) }
+
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..queued {
+            let t = fork { serve_http_worker(jobs) }
+            workers.push_linear(move t)
+        }
+        match fd0_opt {
+            .Some(fd0) => serve_http_single(move fd0, move deps, move shutdown),
+            .None => {
+                egress.proxy_core.ProxyDeps.release(move deps)
+                egress.proxy_core.ShutdownToken.release(move shutdown)
+            }
+        }
+        workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// Runs `serve_http_listeners` by receiving a `ListenersJob` from `jobs` (ready for `fork { ... }` callers).
+pub fn serve_http_listeners_job(
+    jobs: std.sync.Channel<egress.proxy_core.ListenersJob>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.os.Libc, std.tasks.Tasks, egress.native.CoreNative, egress.wgtunnel.WgNative, egress.tor.TorNative, egress.async_dial.AsyncNative } {
+    let rec: Result<egress.proxy_core.ListenersJob, std.sync.ChannelClosed> = try jobs.recv()
+    match rec {
+        .Ok(job) => {
+            let (listeners, deps, shutdown): (
+                egress.proxy_core.BoundListeners,
+                egress.proxy_core.ProxyDeps,
+                egress.proxy_core.ShutdownToken,
+            ) = egress.proxy_core.ListenersJob.into_parts(move job)
+            serve_http_listeners(move listeners, move deps, move shutdown)
+        }
+        .Err(_) => (),
+    }
+}
+
+/// Binds `reactors` (`0` = auto `clamp(Tasks.width(), 1, 8)`) `SO_REUSEPORT` HTTP listeners on `addr`
+/// and serves until `shutdown` triggers.
+pub fn serve_http(
+    addr: std.sys.SocketAddr,
+    move deps: egress.proxy_core.ProxyDeps,
+    move shutdown: egress.proxy_core.ShutdownToken,
+    reactors: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.os.Libc, std.tasks.Tasks, egress.native.CoreNative, egress.wgtunnel.WgNative, egress.tor.TorNative, egress.async_dial.AsyncNative } fails { std.sys.IoError } {
+    errdefer {
+        egress.proxy_core.ProxyDeps.release(move deps)
+        egress.proxy_core.ShutdownToken.release(move shutdown)
+    }
+    let n: u64 = egress.proxy_core.default_reactor_count(reactors)
+    let bound: egress.proxy_core.BoundListeners = egress.proxy_core.bind_reuseport_listeners(addr, n, 4096u32)?
+    serve_http_listeners(move bound, move deps, move shutdown)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "M5 HTTP request head parsing, Proxy-Authorization, UTF-8 safety, and bidirectional header hygiene" {
+    // 1. CONNECT request with Proxy-Authorization + pipelined bytes + X-Egress-* spoof
+    let cred: str = egress.util.base64_encode(b"cc=de;sess=job-1:proxy-secret")
+    let raw_connect: str = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Basic $cred\r\nX-Egress-Slot: spoofed\r\n\r\nPIPE!"
+    let step: RequestHeadStep = parse_request_head(raw_connect)?
+    let .Complete { head } = step else { assert false; return }
+    assert head.method == "CONNECT"
+    assert head.target == "example.com:443"
+    assert head.version == "HTTP/1.1"
+    assert raw_connect[head.consumed..raw_connect.len()] == "PIPE!"
+    let pa: Option<str> = find_header(head.headers.view_of(), "proxy-authorization")
+    let .Some(pa_v) = pa else { assert false; return }
+    assert parse_basic_auth(pa_v) == .Some(("cc=de;sess=job-1", "proxy-secret"))
+
+    // 2. Plain forward request hygiene: strips Proxy-Authorization, X-Egress-*, hop-by-hop
+    //    (including both Trailer and Trailers), and Connection-nominated headers, while PRESERVING origin Authorization!
+    assert is_hop_by_hop("Trailer")
+    assert is_hop_by_hop("Trailers")
+    let raw_fwd: str = "GET http://target.bench.invalid:8080/hygiene?x=1 HTTP/1.1\r\nHost: target.bench.invalid:8080\r\nProxy-Authorization: Basic $cred\r\nAuthorization: Bearer origin-tok\r\nConnection: keep-alive, X-Custom-Hop\r\nX-Custom-Hop: drop-me\r\nTrailer: X-Checksum\r\nX-Egress-IP: 1.2.3.4\r\nX-Keep: yes\r\n\r\n"
+    let .Complete { head: fhead } = parse_request_head(raw_fwd)? else { assert false; return }
+    let url: ParsedHttpUrl = parse_absolute_http_url(fhead.target)?
+    assert url.host == "target.bench.invalid" && url.port == 8080u16 && url.origin_form_path == "/hygiene?x=1"
+    let wire_req: str = build_sanitized_forward_request_head(fhead, url).to_str()?
+    assert wire_req.starts_with("GET /hygiene?x=1 HTTP/1.1\r\n")
+    assert wire_req.contains("Authorization: Bearer origin-tok\r\n")
+    assert wire_req.contains("X-Keep: yes\r\n")
+    assert !wire_req.contains("Proxy-Authorization:")
+    assert !wire_req.contains("X-Custom-Hop:")
+    assert !wire_req.contains("Trailer:")
+    assert !wire_req.contains("X-Egress-IP:")
+
+    // 3. Response header hygiene strips X-Egress-*, Trailer, and Connection-nominated headers
+    let raw_resp: str = "HTTP/1.1 200 OK\r\nConnection: X-Resp-Hop\r\nX-Resp-Hop: secret\r\nTrailer: X-Digest\r\nX-Egress-Slot: evil\r\nContent-Length: 2\r\nX-Origin: ok\r\n\r\nOK"
+    let .Complete { head: rhead } = parse_response_head(raw_resp)? else { assert false; return }
+    assert rhead.status_code == 200u16
+    let (wire_resp_b, is_ch, cl_opt): (std.bytes.Bytes, bool, Option<u64>) = build_sanitized_forward_response_head(rhead, "GET")
+    let wire_resp: str = wire_resp_b.to_str()?
+    assert !is_ch && cl_opt == .Some(2u64)
+    assert wire_resp.contains("X-Origin: ok\r\n")
+    assert !wire_resp.contains("X-Resp-Hop:")
+    assert !wire_resp.contains("Trailer:")
+    assert !wire_resp.contains("X-Egress-Slot:")
+
+    // 4. Multibyte UTF-8 header names rejected cleanly with 400 (zero panic/trap!)
+    assert !is_valid_header_name("ééééé")
+    assert !is_valid_header_name("가나다라마")
+    assert (try parse_request_head("GET http://example.com/ HTTP/1.1\r\nééééé: v\r\n\r\n")) is .Err(HttpHeadError { status: 400u16, .. })
+    assert (try parse_request_head("GET http://example.com/ HTTP/1.1\r\n가나다라마: v\r\n\r\n")) is .Err(HttpHeadError { status: 400u16, .. })
+
+    // 5. Reject https:// plain forward (501), chunked req body (501), >64 MiB body (413)
+    assert (try parse_absolute_http_url("https://example.com/")) is .Err(HttpHeadError { status: 501u16, .. })
+    let te_hdrs: Vec<HttpHeader> = [HttpHeader { name: "Transfer-Encoding", value: "chunked" }]
+    assert (try parse_request_body_length(te_hdrs.view_of())) is .Err(HttpHeadError { status: 501u16, .. })
+    let big_hdrs: Vec<HttpHeader> = [HttpHeader { name: "Content-Length", value: "67108865" }]
+    assert (try parse_request_body_length(big_hdrs.view_of())) is .Err(HttpHeadError { status: 413u16, .. })
+
+    // 6. CONNECT 200 X-Egress-* header injection defense (valid_header_value)
+    let meta: egress.pool.PickMeta = egress.pool.PickMeta {
+        slot_id: "de-fra-001",
+        slot_idx: 0,
+        provider: "mock",
+        kind: .DirectSocks,
+        country: "de",
+        city: "de-fra\r\nInjected: yes",
+        public_ip: .Some(.V4(std.sys.Ipv4Addr.from_octets([198u8, 51u8, 100u8, 10u8]))),
+        entry_id: "",
+        rotating: false,
+        chained: false,
+        requested_country: "de",
+    }
+    let ok_rep: str = build_connect_ok_reply(meta, "parity-http", "cc=de;sess=parity-http").to_str()?
+    assert ok_rep.contains("X-Egress-Slot: de-fra-001\r\n")
+    assert ok_rep.contains("X-Egress-Provider: mock\r\n")
+    assert ok_rep.contains("X-Egress-Country: de\r\n")
+    assert ok_rep.contains("X-Egress-IP: 198.51.100.10\r\n")
+    assert ok_rep.contains("X-Egress-Session: parity-http\r\n")
+    assert ok_rep.contains("X-Egress-Policy: cc=de;sess=parity-http\r\n")
+    assert !ok_rep.contains("Injected:")
+    assert !ok_rep.contains("X-Egress-City:")
+
+    let bad_rep: str = build_connect_ok_reply(meta, "bad\r\nEvil: 1", "cc=de\nEvil: 2").to_str()?
+    assert !bad_rep.contains("X-Egress-Session:")
+    assert !bad_rep.contains("X-Egress-Policy:")
+    assert !bad_rep.contains("Evil:")
+}
+
+test "ChunkDecoder decodes split chunks, extensions, and trailers cleanly" {
+    let dec: ChunkDecoder = ChunkDecoder.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    let wire: str = "5;ext=1\r\nHello\r\n6\r\n World\r\n0\r\nX-Trailer: drop\r\n\r\n"
+    let (c1, d1): (u64, bool) = dec.step(wire[0..12], mut out)?
+    assert !d1
+    let (c2, d2): (u64, bool) = dec.step(wire[c1..wire.len()], mut out)?
+    assert d2 && c1 + c2 == wire.len()
+    let reencoded: str = out.to_str()?
+    // Streaming re-encoder may split the 5-byte chunk at the 12-byte read boundary (`3\r\nHel` + `2\r\nlo`),
+    // while stripping chunk extensions (`;ext=1`) and trailers (`X-Trailer: drop`).
+    assert reencoded == "3\r\nHel\r\n2\r\nlo\r\n6\r\n World\r\n0\r\n\r\n"
+
+    // When a full chunk is present in a single buffer, it emits one exact chunk frame.
+    let dec2: ChunkDecoder = ChunkDecoder.new()
+    let out2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    let (c_all, d_all): (u64, bool) = dec2.step(wire, mut out2)?
+    assert d_all && c_all == wire.len()
+    assert out2.to_str()? == "5\r\nHello\r\n6\r\n World\r\n0\r\n\r\n"
+}
+
+/// Minimal loopback mock upstream SOCKS5 server serving 2 connections:
+/// conn 1 (CONNECT): echoes payload + half-close;
+/// conn 2 (plain HTTP forward): reads HTTP request, asserts hygiene, replies with chunked response + spoofed X-Egress header.
+priv fn run_mock_upstream_http_pair(lraw: i32) -> bool needs { std.sys.Net } {
+    let lfd: std.os.Fd = std.os.from_raw(lraw)
+    let ok1: bool = false
+    let ok2: bool = false
+
+    for idx in 0..2u64 {
+        let acc_raw: i32 = try {
+            let f: std.os.Fd = std.sys.Net.accept(lfd)?
+            std.os.into_raw(move f)
+        } catch {
+            _ => -1i32,
+        }
+        if acc_raw < 0 { break }
+        let cfd: std.os.Fd = std.os.from_raw(acc_raw)
+        defer std.sys.Net.close_quiet(move cfd)
+
+        // SOCKS5 no-auth handshake
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+        while buf.len() < 3 {
+            let n: u64 = std.sys.Net.recv_upto(cfd, mut buf, 3 - buf.len()) ?? 0u64
+            if n == 0 { break }
+        }
+        let _ = try std.sys.Net.send(cfd, [5u8, 0u8])
+        buf.clear()
+        let trail_start: u64 = 0
+        loop {
+            if (try egress.proxy_socks5.parse_connect_request(buf.view_of())) is .Ok(.Complete { consumed, .. }) {
+                trail_start = consumed
+                let reply: std.bytes.Bytes = egress.proxy_socks5.build_reply(
+                    egress.proxy_socks5.REP_SUCCEEDED,
+                    .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 80u16)),
+                )
+                let _ = try std.sys.Net.send(cfd, reply.view_of())
+                break
+            }
+            let n: u64 = std.sys.Net.recv_upto(cfd, mut buf, 256) ?? 0u64
+            if n == 0 { break }
+        }
+
+        if idx == 0u64 {
+            // Conn 1: echo CONNECT payload (including any trailing bytes sent right after CONNECT)
+            if buf.len() > trail_start {
+                let _ = try std.sys.Net.send(cfd, buf.view_of()[trail_start..buf.len()])
+            }
+            let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+            loop {
+                chunk.clear()
+                let n: u64 = std.sys.Net.recv_upto(cfd, mut chunk, 1024) ?? 0u64
+                if n == 0 { break }
+                let _ = try std.sys.Net.send(cfd, chunk.view_of())
+            }
+            let _ = try std.sys.Net.shutdown_write(cfd)
+            ok1 = true
+        } else {
+            // Conn 2: read HTTP request head, verify hygiene, send chunked response with spoofed X-Egress header
+            let req: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+            if buf.len() > trail_start {
+                req.push_bytes(buf.view_of()[trail_start..buf.len()])
+            }
+            loop {
+                if (try parse_request_head(req.view_of())) is .Ok(.Complete { .. }) { break }
+                let n: u64 = std.sys.Net.recv_upto(cfd, mut req, 1024) ?? 0u64
+                if n == 0 { break }
+            }
+            let req_s: str = req.to_str() ?? ""
+            let req_clean: bool = req_s.starts_with("GET /chunked HTTP/1.1\r\n")
+                && req_s.contains("Authorization: Bearer keep-me\r\n")
+                && !req_s.contains("Proxy-Authorization:")
+                && !req_s.contains("X-Egress-Spoof:")
+            let resp: str = if req_clean {
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Egress-Origin: strip-me\r\nX-Origin-Ok: 1\r\n\r\n5\r\nhello\r\n6\r\n-world\r\n0\r\n\r\n"
+            } else {
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 3\r\n\r\nBAD"
+            }
+            let _ = try std.sys.Net.send(cfd, resp)
+            let _ = try std.sys.Net.shutdown_write(cfd)
+            ok2 = req_clean
+        }
+    }
+    let _ = std.os.into_raw(move lfd)
+    ok1 && ok2
+}
+
+priv fn run_http_e2e_client(proxy_addr: std.sys.SocketAddr) -> (bool, bool, bool) needs { std.sys.Net } {
+    // 1. Authorization-only (without Proxy-Authorization) must fail 407 when auth required.
+    let auth_407_ok: bool = try {
+        let fd: std.os.Fd = std.sys.Net.connect(proxy_addr, .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let dummy_auth: str = egress.util.base64_encode(b"user:fixture")
+        let req: str = "CONNECT target.bench.invalid:443 HTTP/1.1\r\nHost: target.bench.invalid:443\r\nAuthorization: Basic $dummy_auth\r\n\r\n"
+        std.sys.Net.send(fd, req)?
+        let resp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+        loop {
+            let n: u64 = std.sys.Net.recv_upto(fd, mut resp, 512) ?? 0u64
+            if n == 0 { break }
+        }
+        let s: str = resp.to_str() ?? ""
+        s.starts_with("HTTP/1.1 407 ") && s.contains("Proxy-Authenticate: Basic")
+    } catch {
+        _ => false,
+    }
+
+    let cred: str = egress.util.base64_encode(b"cc=de;sess=e2e-http:secret")
+
+    // 2. CONNECT tunnel with pipelined bytes + X-Egress-* reply headers + echo
+    let connect_ok: bool = try {
+        let fd: std.os.Fd = std.sys.Net.connect(proxy_addr, .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let req: str = "CONNECT target.bench.invalid:443 HTTP/1.1\r\nHost: target.bench.invalid:443\r\nProxy-Authorization: Basic $cred\r\n\r\nPIPED-PAYLOAD"
+        std.sys.Net.send(fd, req)?
+        std.sys.Net.shutdown_write(fd)?
+        let resp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+        loop {
+            let n: u64 = std.sys.Net.recv_upto(fd, mut resp, 512) ?? 0u64
+            if n == 0 { break }
+        }
+        let s: str = resp.to_str() ?? ""
+        s.starts_with("HTTP/1.1 200 Connection Established\r\n")
+            && s.contains("X-Egress-Slot: ")
+            && s.contains("X-Egress-Provider: mock\r\n")
+            && s.contains("X-Egress-Country: de\r\n")
+            && s.contains("X-Egress-Session: e2e-http\r\n")
+            && s.contains("X-Egress-Policy: cc=de;sess=e2e-http\r\n")
+            && s.ends_with("\r\n\r\nPIPED-PAYLOAD")
+    } catch {
+        _ => false,
+    }
+
+    // 3. Plain HTTP/1.1 forward with bidirectional header hygiene & chunked response
+    let forward_ok: bool = try {
+        let fd: std.os.Fd = std.sys.Net.connect(proxy_addr, .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let req: str = "GET http://target.bench.invalid/chunked HTTP/1.1\r\nHost: target.bench.invalid\r\nProxy-Authorization: Basic $cred\r\nAuthorization: Bearer keep-me\r\nX-Egress-Spoof: bad\r\n\r\n"
+        std.sys.Net.send(fd, req)?
+        let resp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+        loop {
+            let n: u64 = std.sys.Net.recv_upto(fd, mut resp, 512) ?? 0u64
+            if n == 0 { break }
+        }
+        let s: str = resp.to_str() ?? ""
+        s.starts_with("HTTP/1.1 200 OK\r\n")
+            && s.contains("X-Origin-Ok: 1\r\n")
+            && !s.contains("X-Egress-Origin:")
+            && s.ends_with("5\r\nhello\r\n6\r\n-world\r\n0\r\n\r\n")
+    } catch {
+        _ => false,
+    }
+
+    // 4. Plain HTTP/1.1 forward netguard rejection returns 403 and records upstream_failure metrics.
+    let guard_403_ok: bool = try {
+        let fd: std.os.Fd = std.sys.Net.connect(proxy_addr, .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let req: str = "GET http://127.0.0.1/blocked HTTP/1.1\r\nHost: 127.0.0.1\r\nProxy-Authorization: Basic $cred\r\n\r\n"
+        std.sys.Net.send(fd, req)?
+        let resp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+        loop {
+            let n: u64 = std.sys.Net.recv_upto(fd, mut resp, 512) ?? 0u64
+            if n == 0 { break }
+        }
+        let s: str = resp.to_str() ?? ""
+        s.starts_with("HTTP/1.1 403 ")
+    } catch {
+        _ => false,
+    }
+
+    (auth_407_ok, connect_ok, forward_ok && guard_403_ok)
+}
+
+test "HTTP epoll reactor enforces Proxy-Authorization, CONNECT pipelining + X-Egress-*, and chunked plain forward hygiene" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc, egress.native.CoreNative, egress.wgtunnel.WgNative, egress.tor.TorNative, egress.async_dial.AsyncNative } {
+            provide { std.tasks.PoolTasks } {
+            let lo: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16)
+            let up_listener: std.os.Fd = std.sys.Net.listen(lo, std.sys.ListenOptions { backlog: 16 })?
+            defer std.sys.Net.close_quiet(move up_listener)
+            let up_port: u16 = std.sys.Net.local_port(up_listener)?
+            let up_raw: i32 = up_listener.borrow().raw_fd()
+
+            let scfg: egress.config.Socks5ProviderConfig = egress.config.Socks5ProviderConfig {
+                url: "socks5://127.0.0.1:$up_port",
+                scheme: "socks5",
+                host: "127.0.0.1",
+                port: up_port,
+                host_port: "127.0.0.1:$up_port",
+                username: "",
+                password: "",
+                country: "de",
+                city: "de-fra",
+                sessions: 0,
+            }
+            let specs: Vec<egress.pool.SlotSpec> = egress.pool.specs_from_direct_socks("mock", scfg)
+            let entries: Vec<egress.pool.EntrySpec> = []
+            let guard: egress.netguard.Guard = egress.netguard.Guard.default_guard()
+            let allow: egress.netguard.IpAllowlist = egress.netguard.IpAllowlist.new(["127.0.0.1/32"])?
+            let bound: egress.proxy_core.BoundListeners = egress.proxy_core.bind_reuseport_listeners(lo, 2u64, 64u32)?
+            let proxy_addr: std.sys.SocketAddr = bound.addr
+            let pool: egress.pool.Pool = egress.pool.Pool.new_with_specs(specs, entries, egress.pool.PoolOptions.default())
+            let pool_metrics: egress.pool.Pool = pool.share()
+            defer egress.pool.Pool.release(move pool_metrics)
+            let deps: egress.proxy_core.ProxyDeps = egress.proxy_core.ProxyDeps.new(
+                move pool,
+                move guard,
+                move allow,
+                egress.proxy_core.ProxyConfig {
+                    password: "secret",
+                    require_auth: true,
+                    require_policy: false,
+                },
+            )
+            let (sh_handle, sh_tok): (egress.proxy_core.ShutdownHandle, egress.proxy_core.ShutdownToken) = egress.proxy_core.shutdown_pair()
+
+            let srv_ch: std.sync.Channel<egress.proxy_core.ListenersJob> =
+                std.sync.Channel.unbounded<egress.proxy_core.ListenersJob>()
+            defer std.sync.Channel.close_drain<egress.proxy_core.ListenersJob>(move srv_ch) { move j =>
+                egress.proxy_core.ListenersJob.release(move j)
+            }
+            let ljob: egress.proxy_core.ListenersJob = egress.proxy_core.ListenersJob.new(
+                move bound,
+                move deps,
+                move sh_tok,
+            )
+            match srv_ch.try_send(move ljob) {
+                .Ok(_) => (),
+                .Err(.Closed { item: j2 }) => egress.proxy_core.ListenersJob.release(move j2),
+                .Err(.Full { item: j2 }) => egress.proxy_core.ListenersJob.release(move j2),
+            }
+
+            let (up_ok, auth_ok, conn_ok, fwd_ok): (bool, bool, bool, bool) = scope {
+                let up = fork { run_mock_upstream_http_pair(up_raw) }
+                let srv = fork { serve_http_listeners_job(srv_ch) }
+
+                let (aok, cok, fok): (bool, bool, bool) = run_http_e2e_client(proxy_addr)
+                egress.proxy_core.ShutdownHandle.trigger(move sh_handle)
+
+                std.tasks.Task.join_ok(move srv)
+                let uok: bool = std.tasks.Task.join_ok(move up)
+                (uok, aok, cok, fok)
+            }
+            assert up_ok
+            assert auth_ok
+            assert conn_ok
+            assert fwd_ok
+            let mtext: str = pool_metrics.render_metrics()
+            assert mtext.contains("global_egress_request_results_total{result=\"upstream_failure\",country=\"none\",entry=\"none\"} 1\n")
+            }
+        }
+    }
+}
+
+/// Loopback mock upstream SOCKS5 server that completes greeting + CONNECT read, then hangs
+/// without replying until the proxy aborts and closes the upstream socket (returns `true` on EOF).
+priv fn run_mock_upstream_http_hang_until_eof(lraw: i32) -> bool needs { std.sys.Net } {
+    let lfd: std.os.Fd = std.os.from_raw(lraw)
+    let acc: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(lfd)
+    let _ = std.os.into_raw(move lfd)
+    let .Ok(cfd) = acc else { return false }
+    defer std.sys.Net.close_quiet(move cfd)
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    while buf.len() < 3 {
+        let n: u64 = std.sys.Net.recv_upto(cfd, mut buf, 3 - buf.len()) ?? 0u64
+        if n == 0u64 { return true }
+    }
+    if (try std.sys.Net.send(cfd, [5u8, 0u8])).is_err() { return true }
+
+    buf.clear()
+    loop {
+        if (try egress.proxy_socks5.parse_connect_request(buf.view_of())) is .Ok(.Complete { .. }) {
+            break
+        }
+        let n: u64 = std.sys.Net.recv_upto(cfd, mut buf, 256) ?? 0u64
+        if n == 0u64 { return true }
+    }
+
+    // Hold upstream SOCKS5 CONNECT open until proxy closes it on client disconnect.
+    let sink: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    loop {
+        sink.clear()
+        let n: u64 = std.sys.Net.recv_upto(cfd, mut sink, 64) ?? 0u64
+        if n == 0u64 { return true }
+    }
+}
+
+/// Loopback mock upstream SOCKS5 server that delays 60 ms before replying `REP_SUCCEEDED`,
+/// then echoes all payload until EOF (tests pipelined bytes arriving mid-dial).
+priv fn run_mock_upstream_http_delayed_echo(lraw: i32) -> bool needs { std.sys.Net, egress.native.CoreNative } {
+    let lfd: std.os.Fd = std.os.from_raw(lraw)
+    let acc: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(lfd)
+    let _ = std.os.into_raw(move lfd)
+    let .Ok(cfd) = acc else { return false }
+    defer std.sys.Net.close_quiet(move cfd)
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    while buf.len() < 3 {
+        let n: u64 = std.sys.Net.recv_upto(cfd, mut buf, 3 - buf.len()) ?? 0u64
+        if n == 0u64 { return false }
+    }
+    if (try std.sys.Net.send(cfd, [5u8, 0u8])).is_err() { return false }
+
+    buf.clear()
+    let trail_start: u64 = 0u64
+    loop {
+        if (try egress.proxy_socks5.parse_connect_request(buf.view_of())) is .Ok(.Complete { consumed, .. }) {
+            trail_start = consumed
+            break
+        }
+        let n: u64 = std.sys.Net.recv_upto(cfd, mut buf, 256) ?? 0u64
+        if n == 0u64 { return false }
+    }
+
+    egress.native.sleep_ms(60i64)
+    let reply: std.bytes.Bytes = egress.proxy_socks5.build_reply(
+        egress.proxy_socks5.REP_SUCCEEDED,
+        .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 443u16)),
+    )
+    if (try std.sys.Net.send(cfd, reply.view_of())).is_err() { return false }
+    if buf.len() > trail_start {
+        if (try std.sys.Net.send(cfd, buf.view_of()[trail_start..buf.len()])).is_err() { return false }
+    }
+
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+    loop {
+        chunk.clear()
+        let n: u64 = std.sys.Net.recv_upto(cfd, mut chunk, 1024) ?? 0u64
+        if n == 0u64 { break }
+        if (try std.sys.Net.send(cfd, chunk.view_of())).is_err() { return false }
+    }
+    let _ = try std.sys.Net.shutdown_write(cfd)
+    true
+}
+
+priv fn run_http_pipelined_mid_dial_client(proxy_addr: std.sys.SocketAddr) -> str needs { std.sys.Net, egress.native.CoreNative } {
+    try {
+        let fd: std.os.Fd = std.sys.Net.connect(proxy_addr, .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let cred: str = egress.util.base64_encode(b"cc=de:secret")
+        let req: str = "CONNECT target.bench.invalid:443 HTTP/1.1\r\nHost: target.bench.invalid:443\r\nProxy-Authorization: Basic $cred\r\n\r\n"
+        std.sys.Net.send(fd, req)?
+        // Wait until the proxy is parked in .DialConnect watching client_fd Readable,
+        // then send pipelined bytes while the upstream dial is still in flight.
+        egress.native.sleep_ms(15i64)
+        std.sys.Net.send(fd, "pipelined-hello")?
+
+        let resp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+        let text: str = ""
+        loop {
+            let n: u64 = std.sys.Net.recv_upto(fd, mut resp, 512) ?? 0u64
+            if n == 0u64 { break }
+            text = resp.to_str() ?? ""
+            if text.ends_with("\r\n\r\npipelined-hello") {
+                let _ = try std.sys.Net.shutdown_write(fd)
+                break
+            }
+        }
+        text
+    } catch {
+        _ => "",
+    }
+}
+
+test "HTTP CONNECT cancels in-flight dial on client disconnect with 0 failures and 0 timeout metrics" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc, egress.native.CoreNative, egress.wgtunnel.WgNative, egress.tor.TorNative, egress.async_dial.AsyncNative } {
+            provide { std.tasks.PoolTasks } {
+                let lo: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16)
+                let up_listener: std.os.Fd = std.sys.Net.listen(lo, std.sys.ListenOptions { backlog: 16 })?
+                defer std.sys.Net.close_quiet(move up_listener)
+                let up_port: u16 = std.sys.Net.local_port(up_listener)?
+                let up_raw: i32 = up_listener.borrow().raw_fd()
+
+                let scfg: egress.config.Socks5ProviderConfig = egress.config.Socks5ProviderConfig {
+                    url: "socks5://127.0.0.1:$up_port",
+                    scheme: "socks5",
+                    host: "127.0.0.1",
+                    port: up_port,
+                    host_port: "127.0.0.1:$up_port",
+                    username: "",
+                    password: "",
+                    country: "de",
+                    city: "de-fra",
+                    sessions: 1,
+                }
+                let specs: Vec<egress.pool.SlotSpec> = egress.pool.specs_from_direct_socks("mock", scfg)
+                let entries: Vec<egress.pool.EntrySpec> = []
+                let guard: egress.netguard.Guard = egress.netguard.Guard.default_guard()
+                let allow: egress.netguard.IpAllowlist = egress.netguard.IpAllowlist.new(["127.0.0.1/32"])?
+                let bound: egress.proxy_core.BoundListeners = egress.proxy_core.bind_reuseport_listeners(lo, 1u64, 32u32)?
+                let proxy_addr: std.sys.SocketAddr = bound.addr
+                let pool: egress.pool.Pool = egress.pool.Pool.new_with_specs(specs, entries, egress.pool.PoolOptions.default())
+                let pool_obs: egress.pool.Pool = pool.share()
+                defer egress.pool.Pool.release(move pool_obs)
+                let deps: egress.proxy_core.ProxyDeps = egress.proxy_core.ProxyDeps.new(
+                    move pool,
+                    move guard,
+                    move allow,
+                    egress.proxy_core.ProxyConfig {
+                        password: "secret",
+                        require_auth: true,
+                        require_policy: false,
+                        dial_timeout_ns: 30_000_000_000u64,
+                        dial_attempts: 3u64,
+                    },
+                )
+                let (sh_handle, sh_tok): (egress.proxy_core.ShutdownHandle, egress.proxy_core.ShutdownToken) = egress.proxy_core.shutdown_pair()
+                let srv_ch: std.sync.Channel<egress.proxy_core.ListenersJob> =
+                    std.sync.Channel.unbounded<egress.proxy_core.ListenersJob>()
+                defer std.sync.Channel.close_drain<egress.proxy_core.ListenersJob>(move srv_ch) { move j =>
+                    egress.proxy_core.ListenersJob.release(move j)
+                }
+                let ljob: egress.proxy_core.ListenersJob = egress.proxy_core.ListenersJob.new(
+                    move bound,
+                    move deps,
+                    move sh_tok,
+                )
+                match srv_ch.try_send(move ljob) {
+                    .Ok(_) => (),
+                    .Err(.Closed { item: j2 }) => egress.proxy_core.ListenersJob.release(move j2),
+                    .Err(.Full { item: j2 }) => egress.proxy_core.ListenersJob.release(move j2),
+                }
+
+                let (up_ok, saw_lease, released_lease, elapsed_ns): (bool, bool, bool, u64) = scope {
+                    let up = fork { run_mock_upstream_http_hang_until_eof(up_raw) }
+                    let srv = fork { serve_http_listeners_job(srv_ch) }
+
+                    let cred: str = egress.util.base64_encode(b"cc=de:secret")
+                    let saw: bool = false
+                    let rel: bool = false
+                    let t_cancel: u64 = 0u64
+                    let t_done: u64 = 0u64
+                    match (try std.sys.Net.connect(proxy_addr, .None)) {
+                        .Ok(cfd) => {
+                            let req: str = "CONNECT target.bench.invalid:443 HTTP/1.1\r\nHost: target.bench.invalid:443\r\nProxy-Authorization: Basic $cred\r\n\r\n"
+                            let _ = try std.sys.Net.send(cfd, req)
+                            for _ in 0..200u64 {
+                                if pool_obs.stats().active_leases == 1u64 {
+                                    saw = true
+                                    break
+                                }
+                                egress.native.sleep_ms(5i64)
+                            }
+                            egress.native.sleep_ms(20i64)
+                            t_cancel = std.sys.Clock.now()
+                            std.sys.Net.close_quiet(move cfd)
+                            for _ in 0..400u64 {
+                                if pool_obs.stats().active_leases == 0u64 {
+                                    rel = true
+                                    break
+                                }
+                                egress.native.sleep_ms(5i64)
+                            }
+                            t_done = std.sys.Clock.now()
+                        }
+                        .Err(_) => (),
+                    }
+
+                    egress.proxy_core.ShutdownHandle.trigger(move sh_handle)
+                    std.tasks.Task.join_ok(move srv)
+                    let uok: bool = std.tasks.Task.join_ok(move up)
+                    (uok, saw, rel, t_done.saturating_sub(t_cancel))
+                }
+
+                assert up_ok
+                assert saw_lease
+                assert released_lease
+                assert elapsed_ns < 5_000_000_000u64
+                let st: egress.pool.Stats = pool_obs.stats()
+                assert st.active_leases == 0u64
+                assert st.failures == 0u64
+                let mtext: str = pool_obs.render_metrics()
+                assert !mtext.contains("global_egress_request_timeouts_total{")
+                assert !mtext.contains("result=\"timeout\"")
+            }
+        }
+    }
+}
+
+test "HTTP CONNECT preserves pipelined bytes sent while upstream dial is in flight" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc, egress.native.CoreNative, egress.wgtunnel.WgNative, egress.tor.TorNative, egress.async_dial.AsyncNative } {
+            provide { std.tasks.PoolTasks } {
+                let lo: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16)
+                let up_listener: std.os.Fd = std.sys.Net.listen(lo, std.sys.ListenOptions { backlog: 16 })?
+                defer std.sys.Net.close_quiet(move up_listener)
+                let up_port: u16 = std.sys.Net.local_port(up_listener)?
+                let up_raw: i32 = up_listener.borrow().raw_fd()
+
+                let scfg: egress.config.Socks5ProviderConfig = egress.config.Socks5ProviderConfig {
+                    url: "socks5://127.0.0.1:$up_port",
+                    scheme: "socks5",
+                    host: "127.0.0.1",
+                    port: up_port,
+                    host_port: "127.0.0.1:$up_port",
+                    username: "",
+                    password: "",
+                    country: "de",
+                    city: "de-fra",
+                    sessions: 1,
+                }
+                let specs: Vec<egress.pool.SlotSpec> = egress.pool.specs_from_direct_socks("mock", scfg)
+                let entries: Vec<egress.pool.EntrySpec> = []
+                let guard: egress.netguard.Guard = egress.netguard.Guard.default_guard()
+                let allow: egress.netguard.IpAllowlist = egress.netguard.IpAllowlist.new(["127.0.0.1/32"])?
+                let bound: egress.proxy_core.BoundListeners = egress.proxy_core.bind_reuseport_listeners(lo, 1u64, 32u32)?
+                let proxy_addr: std.sys.SocketAddr = bound.addr
+                let pool: egress.pool.Pool = egress.pool.Pool.new_with_specs(specs, entries, egress.pool.PoolOptions.default())
+                let deps: egress.proxy_core.ProxyDeps = egress.proxy_core.ProxyDeps.new(
+                    move pool,
+                    move guard,
+                    move allow,
+                    egress.proxy_core.ProxyConfig {
+                        password: "secret",
+                        require_auth: true,
+                        require_policy: false,
+                    },
+                )
+                let (sh_handle, sh_tok): (egress.proxy_core.ShutdownHandle, egress.proxy_core.ShutdownToken) = egress.proxy_core.shutdown_pair()
+                let srv_ch: std.sync.Channel<egress.proxy_core.ListenersJob> =
+                    std.sync.Channel.unbounded<egress.proxy_core.ListenersJob>()
+                defer std.sync.Channel.close_drain<egress.proxy_core.ListenersJob>(move srv_ch) { move j =>
+                    egress.proxy_core.ListenersJob.release(move j)
+                }
+                let ljob: egress.proxy_core.ListenersJob = egress.proxy_core.ListenersJob.new(
+                    move bound,
+                    move deps,
+                    move sh_tok,
+                )
+                match srv_ch.try_send(move ljob) {
+                    .Ok(_) => (),
+                    .Err(.Closed { item: j2 }) => egress.proxy_core.ListenersJob.release(move j2),
+                    .Err(.Full { item: j2 }) => egress.proxy_core.ListenersJob.release(move j2),
+                }
+
+                let (up_ok, resp_text): (bool, str) = scope {
+                    let up = fork { run_mock_upstream_http_delayed_echo(up_raw) }
+                    let srv = fork { serve_http_listeners_job(srv_ch) }
+
+                    let txt: str = run_http_pipelined_mid_dial_client(proxy_addr)
+                    egress.proxy_core.ShutdownHandle.trigger(move sh_handle)
+                    std.tasks.Task.join_ok(move srv)
+                    let uok: bool = std.tasks.Task.join_ok(move up)
+                    (uok, txt)
+                }
+
+                assert up_ok
+                assert resp_text.starts_with("HTTP/1.1 200 Connection Established\r\n")
+                assert resp_text.ends_with("\r\n\r\npipelined-hello")
+            }
+        }
+    }
+}

@@ -1,0 +1,1021 @@
+/// Bounded-label counters, histograms, and deterministic Prometheus 0.0.4 snapshots
+/// matching `deploy/grafana/global-egress.json` and Rust `src/pool/metrics.rs`.
+///
+/// Exports all 14 metric families in exact deterministic order (`egress.pool`).
+namespace egress.pool
+
+pub const REQUEST_DURATION_BUCKETS: [f64; 10] = [
+    0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+]
+
+pub const TUNNEL_DURATION_BUCKETS: [f64; 11] = [
+    0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 12.0, 20.0, 30.0,
+]
+
+/// Bounded-label request outcome enum (variant order matches Rust `#[derive(Ord)]`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RequestResult {
+    BatchFull,
+    Busy,
+    DialFailure,
+    Exhausted,
+    NoCandidate,
+    SessionFull,
+    Success,
+    Timeout,
+    UpstreamFailure,
+}
+
+pub fn RequestResult.as_str(r: RequestResult) -> str {
+    match r {
+        .Success => "success",
+        .Busy => "busy",
+        .Exhausted => "exhausted",
+        .BatchFull => "batch_full",
+        .SessionFull => "session_full",
+        .NoCandidate => "no_candidate",
+        .DialFailure => "dial_failure",
+        .UpstreamFailure => "upstream_failure",
+        .Timeout => "timeout",
+    }
+}
+
+/// Phase in which a timeout occurred (variant order matches Rust `#[derive(Ord)]`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TimeoutPhase {
+    Acquire,
+    Unknown,
+    Upstream,
+}
+
+pub fn TimeoutPhase.as_str(p: TimeoutPhase) -> str {
+    match p {
+        .Acquire => "acquire",
+        .Unknown => "unknown",
+        .Upstream => "upstream",
+    }
+}
+
+/// Entry tunnel health bucket (variant order matches Rust `#[derive(Ord)]`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum EntryHealth {
+    Open,
+    Idle,
+    Disabled,
+}
+
+pub fn EntryHealth.as_str(h: EntryHealth) -> str {
+    match h {
+        .Open => "open",
+        .Idle => "idle",
+        .Disabled => "disabled",
+    }
+}
+
+/// Reason an entry tunnel failed (variant order matches Rust `#[derive(Ord)]`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum EntryFailureReason {
+    Dial,
+    Open,
+}
+
+pub fn EntryFailureReason.as_str(r: EntryFailureReason) -> str {
+    match r {
+        .Open => "open",
+        .Dial => "dial",
+    }
+}
+
+/// Role of a WireGuard tunnel open event (variant order matches Rust `#[derive(Ord)]`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TunnelRole {
+    Direct,
+    Entry,
+}
+
+pub fn TunnelRole.as_str(r: TunnelRole) -> str {
+    match r {
+        .Entry => "entry",
+        .Direct => "direct",
+    }
+}
+
+/// Outcome of a WireGuard tunnel open event (variant order matches Rust `#[derive(Ord)]`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TunnelResult {
+    Failure,
+    Success,
+}
+
+pub fn TunnelResult.as_str(r: TunnelResult) -> str {
+    match r {
+        .Success => "success",
+        .Failure => "failure",
+    }
+}
+
+/// Accumulated cumulative Prometheus histogram buckets + count + sum.
+@derive(Eq, Show)
+pub struct HistogramMetric {
+    pub bounds: Vec<f64>,
+    pub counts: Vec<u64>,
+    pub count: u64,
+    pub sum: f64,
+}
+
+pub fn HistogramMetric.with_bounds(bounds: [f64]) -> HistogramMetric {
+    let b: Vec<f64> = Vec.with_capacity<f64>(bounds.len())
+    for x in bounds { b.push(x) }
+    let c: Vec<u64> = Vec.filled<u64>(bounds.len(), 0)
+    HistogramMetric {
+        bounds: move b,
+        counts: move c,
+        count: 0,
+        sum: 0.0,
+    }
+}
+
+pub fn HistogramMetric.observe(mut h: HistogramMetric, secs: f64) {
+    let val: f64 = if secs < 0.0 || !secs.is_finite() { 0.0 } else { secs }
+    for i in 0..h.bounds.len() {
+        if val <= h.bounds[i] {
+            h.counts[i] += 1
+        }
+    }
+    h.count += 1
+    h.sum += val
+}
+
+pub fn HistogramMetric.clone_hist(h: HistogramMetric) -> HistogramMetric {
+    let b: Vec<f64> = Vec.with_capacity<f64>(h.bounds.len())
+    for x in h.bounds { b.push(x) }
+    let c: Vec<u64> = Vec.with_capacity<u64>(h.counts.len())
+    for x in h.counts { c.push(x) }
+    HistogramMetric {
+        bounds: move b,
+        counts: move c,
+        count: h.count,
+        sum: h.sum,
+    }
+}
+
+/// Bidirectional payload byte counters for one `(country, entry)` pair.
+@derive(Copy, Eq, Show)
+pub struct PayloadTotals {
+    pub sent: u64 = 0,
+    pub received: u64 = 0,
+}
+
+// ---------------------------------------------------------------------------
+// Internal Composite Map Keys
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash)
+priv struct ReqResultKey {
+    result: RequestResult,
+    country: str,
+    entry: str,
+}
+
+@derive(Eq, Ord, Hash)
+priv struct ReqDurKey {
+    result: RequestResult,
+    entry: str,
+}
+
+@derive(Eq, Ord, Hash)
+priv struct TimeoutKey {
+    phase: TimeoutPhase,
+    country: str,
+    entry: str,
+}
+
+@derive(Eq, Ord, Hash)
+priv struct StrPairKey {
+    first: str,
+    second: str,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct TunnelKey {
+    role: TunnelRole,
+    result: TunnelResult,
+}
+
+/// Mutable in-pool metrics store updated under `PoolState` lock.
+pub struct MetricsState {
+    priv request_results: Map<ReqResultKey, u64>,
+    priv request_durations: Map<ReqDurKey, HistogramMetric>,
+    priv request_timeouts: Map<TimeoutKey, u64>,
+    priv entry_failures: Map<EntryFailureReason, u64>,
+    priv requested_countries: Map<str, u64>,
+    priv selected_countries: Map<str, u64>,
+    priv country_fallbacks: Map<StrPairKey, u64>,
+    priv payload_bytes: Map<StrPairKey, PayloadTotals>,
+    priv tunnel_opens: Map<TunnelKey, u64>,
+    priv tunnel_open_durations: Map<TunnelKey, HistogramMetric>,
+}
+
+/// Creates a zeroed `MetricsState`.
+pub fn MetricsState.new() -> MetricsState {
+    MetricsState {
+        request_results: Map.new(),
+        request_durations: Map.new(),
+        request_timeouts: Map.new(),
+        entry_failures: Map.new(),
+        requested_countries: Map.new(),
+        selected_countries: Map.new(),
+        country_fallbacks: Map.new(),
+        payload_bytes: Map.new(),
+        tunnel_opens: Map.new(),
+        tunnel_open_durations: Map.new(),
+    }
+}
+
+/// Input event for `Pool.observe_request` / `MetricsState.observe_request`.
+@derive(Eq, Show)
+pub struct RequestObservation {
+    pub result: RequestResult,
+    pub requested_country: str = "",
+    pub selected_country: Option<str> = .None,
+    pub entry: Option<str> = .None,
+    pub has_lease: bool = false,
+    pub duration_ns: u64 = 0,
+    pub timeout_phase: TimeoutPhase = .Unknown,
+}
+
+/// Normalizes an optional bounded label (`"none"` when absent/empty, ASCII lowercased).
+pub fn normalize_metric_label(raw: Option<str>, fallback: str) -> str {
+    match raw {
+        .Some(v) => {
+            let trimmed: view str = v.trim_view()
+            if trimmed.is_empty() {
+                fallback.clone()
+            } else {
+                egress.util.to_ascii_lower(trimmed.to_owned())
+            }
+        }
+        .None => fallback.clone(),
+    }
+}
+
+/// Reports whether `s` is a 2-letter ASCII country code (`is_ascii_alphabetic` on both bytes).
+pub fn is_country_code(s: str) -> bool {
+    let bs: [u8] = s
+    bs.len() == 2 && std.text.is_ascii_alpha(bs[0]) && std.text.is_ascii_alpha(bs[1])
+}
+
+/// Records one completed or failed proxy request into `m` (exact Rust `Pool::observe_request` label parity).
+pub fn MetricsState.observe_request(mut m: MetricsState, obs: RequestObservation) {
+    let req_cc_raw: str = normalize_metric_label(.Some(obs.requested_country.clone()), "any")
+    let req_cc: str = if is_country_code(req_cc_raw) { req_cc_raw } else { "any" }
+    let country: str = normalize_metric_label(obs.selected_country, "none")
+    let entry: str = if obs.has_lease {
+        normalize_metric_label(obs.entry, "direct")
+    } else {
+        "none"
+    }
+    let duration_secs: f64 = obs.duration_ns.to_f64() / 1_000_000_000.0
+
+    let rkey: ReqResultKey = ReqResultKey {
+        result: obs.result,
+        country: country.clone(),
+        entry: entry.clone(),
+    }
+    let _ = m.request_results.update_or_insert(
+        move rkey,
+        { => 1u64 },
+        { mut c => c += 1 },
+    )
+
+    let dkey: ReqDurKey = ReqDurKey {
+        result: obs.result,
+        entry: entry.clone(),
+    }
+    let _ = m.request_durations.update_or_insert(
+        move dkey,
+        { =>
+            let h: HistogramMetric = HistogramMetric.with_bounds(REQUEST_DURATION_BUCKETS)
+            h.observe(duration_secs)
+            h
+        },
+        { mut h => h.observe(duration_secs) },
+    )
+
+    if obs.result == .Timeout {
+        let tkey: TimeoutKey = TimeoutKey {
+            phase: obs.timeout_phase,
+            country: country.clone(),
+            entry: entry.clone(),
+        }
+        let _ = m.request_timeouts.update_or_insert(
+            move tkey,
+            { => 1u64 },
+            { mut c => c += 1 },
+        )
+    }
+
+    let _ = m.requested_countries.update_or_insert_str(
+        req_cc,
+        { => 1u64 },
+        { mut c => c += 1 },
+    )
+
+    if obs.has_lease {
+        let _ = m.selected_countries.update_or_insert_str(
+            country,
+            { => 1u64 },
+            { mut c => c += 1 },
+        )
+        if req_cc != "any" && country != "none" && country != req_cc {
+            let fkey: StrPairKey = StrPairKey {
+                first: req_cc.clone(),
+                second: country.clone(),
+            }
+            let _ = m.country_fallbacks.update_or_insert(
+                move fkey,
+                { => 1u64 },
+                { mut c => c += 1 },
+            )
+        }
+    }
+}
+
+/// Records bidirectional payload bytes for a completed lease
+/// (exact Rust `Pool::record_traffic` label defaults: country -> `"unknown"`, entry -> `"direct"`).
+pub fn MetricsState.observe_payload(
+    mut m: MetricsState,
+    country: Option<str>,
+    entry: Option<str>,
+    sent: u64,
+    received: u64,
+) {
+    if sent == 0 && received == 0 {
+        return
+    }
+    let cc: str = normalize_metric_label(country, "unknown")
+    let en: str = normalize_metric_label(entry, "direct")
+    let key: StrPairKey = StrPairKey { first: move cc, second: move en }
+    let _ = m.payload_bytes.update_or_insert(
+        move key,
+        { => PayloadTotals { sent, received } },
+        { mut tot =>
+            tot.sent = tot.sent.saturating_add(sent)
+            tot.received = tot.received.saturating_add(received)
+        },
+    )
+}
+
+/// Records an entry tunnel dial/open failure.
+pub fn MetricsState.observe_entry_failure(mut m: MetricsState, reason: EntryFailureReason) {
+    let _ = m.entry_failures.update_or_insert(
+        reason,
+        { => 1u64 },
+        { mut c => c += 1 },
+    )
+}
+
+/// Records a WireGuard tunnel open attempt and its duration.
+pub fn MetricsState.observe_tunnel_open(
+    mut m: MetricsState,
+    role: TunnelRole,
+    result: TunnelResult,
+    duration_ns: u64,
+) {
+    let key: TunnelKey = TunnelKey { role, result }
+    let _ = m.tunnel_opens.update_or_insert(
+        key,
+        { => 1u64 },
+        { mut c => c += 1 },
+    )
+    let secs: f64 = duration_ns.to_f64() / 1_000_000_000.0
+    let _ = m.tunnel_open_durations.update_or_insert(
+        key,
+        { =>
+            let h: HistogramMetric = HistogramMetric.with_bounds(TUNNEL_DURATION_BUCKETS)
+            h.observe(secs)
+            h
+        },
+        { mut h => h.observe(secs) },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot Types (Deterministic Sorted Output)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct MetricBucket {
+    pub le: f64,
+    pub count: u64,
+}
+
+@derive(Eq, Show)
+pub struct RequestResultMetric {
+    pub result: RequestResult,
+    pub country: str,
+    pub entry: str,
+    pub count: u64,
+}
+
+@derive(Eq, Show)
+pub struct RequestDurationMetric {
+    pub result: RequestResult,
+    pub entry: str,
+    pub buckets: Vec<MetricBucket>,
+    pub count: u64,
+    pub sum: f64,
+}
+
+@derive(Eq, Show)
+pub struct RequestTimeoutMetric {
+    pub phase: TimeoutPhase,
+    pub country: str,
+    pub entry: str,
+    pub count: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct EntryStateMetric {
+    pub state: EntryHealth,
+    pub count: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct EntryFailureMetric {
+    pub reason: EntryFailureReason,
+    pub count: u64,
+}
+
+@derive(Eq, Show)
+pub struct CountryCountMetric {
+    pub country: str,
+    pub count: u64,
+}
+
+@derive(Eq, Show)
+pub struct CountryFallbackMetric {
+    pub requested: str,
+    pub selected: str,
+    pub count: u64,
+}
+
+@derive(Eq, Show)
+pub struct PayloadBytesMetric {
+    pub country: str,
+    pub entry: str,
+    pub sent: u64,
+    pub received: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct TunnelOpenMetric {
+    pub role: TunnelRole,
+    pub result: TunnelResult,
+    pub count: u64,
+}
+
+@derive(Eq, Show)
+pub struct TunnelDurationMetric {
+    pub role: TunnelRole,
+    pub result: TunnelResult,
+    pub buckets: Vec<MetricBucket>,
+    pub count: u64,
+    pub sum: f64,
+}
+
+/// Complete point-in-time snapshot rendered by `GET /v1/metrics`.
+pub struct MetricsSnapshot {
+    pub request_results: Vec<RequestResultMetric>,
+    pub request_durations: Vec<RequestDurationMetric>,
+    pub request_timeouts: Vec<RequestTimeoutMetric>,
+    pub entry_states: Vec<EntryStateMetric>,
+    pub unique_batches: u64,
+    pub batch_burned_exits: u64,
+    pub batch_selectable_exits: u64,
+    pub entry_failures: Vec<EntryFailureMetric>,
+    pub requested_countries: Vec<CountryCountMetric>,
+    pub selected_countries: Vec<CountryCountMetric>,
+    pub country_fallbacks: Vec<CountryFallbackMetric>,
+    pub payload_bytes: Vec<PayloadBytesMetric>,
+    pub tunnel_opens: Vec<TunnelOpenMetric>,
+    pub tunnel_open_durations: Vec<TunnelDurationMetric>,
+}
+
+priv fn hist_to_buckets(h: HistogramMetric) -> Vec<MetricBucket> {
+    let out: Vec<MetricBucket> = Vec.with_capacity<MetricBucket>(h.bounds.len())
+    for i in 0..h.bounds.len() {
+        out.push(MetricBucket { le: h.bounds[i], count: h.counts[i] })
+    }
+    out
+}
+
+/// Builds a deterministically sorted `MetricsSnapshot` from `m` and live pool gauges.
+pub fn MetricsState.snapshot(
+    m: MetricsState,
+    open_entries: u64,
+    idle_entries: u64,
+    disabled_entries: u64,
+    unique_batches: u64,
+    batch_burned_exits: u64,
+    batch_selectable_exits: u64,
+) -> MetricsSnapshot {
+    let request_results: Vec<RequestResultMetric> = Vec.with_capacity<RequestResultMetric>(m.request_results.len())
+    m.request_results.for_each { k, v =>
+        request_results.push(RequestResultMetric {
+            result: k.result,
+            country: k.country.clone(),
+            entry: k.entry.clone(),
+            count: v,
+        })
+    }
+    request_results.sort_by { a, b =>
+        let c1: Ordering = std.Ord.cmp(a.result, b.result)
+        if c1 != .Equal { return c1 }
+        let c2: Ordering = std.Ord.cmp(a.country, b.country)
+        if c2 != .Equal { return c2 }
+        std.Ord.cmp(a.entry, b.entry)
+    }
+
+    let request_durations: Vec<RequestDurationMetric> = Vec.with_capacity<RequestDurationMetric>(m.request_durations.len())
+    m.request_durations.for_each { k, h =>
+        request_durations.push(RequestDurationMetric {
+            result: k.result,
+            entry: k.entry.clone(),
+            buckets: hist_to_buckets(h),
+            count: h.count,
+            sum: h.sum,
+        })
+    }
+    request_durations.sort_by { a, b =>
+        let c1: Ordering = std.Ord.cmp(a.result, b.result)
+        if c1 != .Equal { return c1 }
+        std.Ord.cmp(a.entry, b.entry)
+    }
+
+    let request_timeouts: Vec<RequestTimeoutMetric> = Vec.with_capacity<RequestTimeoutMetric>(m.request_timeouts.len())
+    m.request_timeouts.for_each { k, v =>
+        request_timeouts.push(RequestTimeoutMetric {
+            phase: k.phase,
+            country: k.country.clone(),
+            entry: k.entry.clone(),
+            count: v,
+        })
+    }
+    request_timeouts.sort_by { a, b =>
+        let c1: Ordering = std.Ord.cmp(a.phase, b.phase)
+        if c1 != .Equal { return c1 }
+        let c2: Ordering = std.Ord.cmp(a.country, b.country)
+        if c2 != .Equal { return c2 }
+        std.Ord.cmp(a.entry, b.entry)
+    }
+
+    let entry_states: Vec<EntryStateMetric> = [
+        EntryStateMetric { state: .Open, count: open_entries },
+        EntryStateMetric { state: .Idle, count: idle_entries },
+        EntryStateMetric { state: .Disabled, count: disabled_entries },
+    ]
+
+    let entry_failures: Vec<EntryFailureMetric> = Vec.with_capacity<EntryFailureMetric>(m.entry_failures.len())
+    m.entry_failures.for_each { k, v =>
+        entry_failures.push(EntryFailureMetric { reason: k, count: v })
+    }
+    entry_failures.sort_by { a, b => std.Ord.cmp(a.reason, b.reason) }
+
+    let requested_countries: Vec<CountryCountMetric> = Vec.with_capacity<CountryCountMetric>(m.requested_countries.len())
+    m.requested_countries.for_each { k, v =>
+        requested_countries.push(CountryCountMetric { country: k.clone(), count: v })
+    }
+    requested_countries.sort_by { a, b => std.Ord.cmp(a.country, b.country) }
+
+    let selected_countries: Vec<CountryCountMetric> = Vec.with_capacity<CountryCountMetric>(m.selected_countries.len())
+    m.selected_countries.for_each { k, v =>
+        selected_countries.push(CountryCountMetric { country: k.clone(), count: v })
+    }
+    selected_countries.sort_by { a, b => std.Ord.cmp(a.country, b.country) }
+
+    let country_fallbacks: Vec<CountryFallbackMetric> = Vec.with_capacity<CountryFallbackMetric>(m.country_fallbacks.len())
+    m.country_fallbacks.for_each { k, v =>
+        country_fallbacks.push(CountryFallbackMetric {
+            requested: k.first.clone(),
+            selected: k.second.clone(),
+            count: v,
+        })
+    }
+    country_fallbacks.sort_by { a, b =>
+        let c1: Ordering = std.Ord.cmp(a.requested, b.requested)
+        if c1 != .Equal { return c1 }
+        std.Ord.cmp(a.selected, b.selected)
+    }
+
+    let payload_bytes: Vec<PayloadBytesMetric> = Vec.with_capacity<PayloadBytesMetric>(m.payload_bytes.len())
+    m.payload_bytes.for_each { k, v =>
+        payload_bytes.push(PayloadBytesMetric {
+            country: k.first.clone(),
+            entry: k.second.clone(),
+            sent: v.sent,
+            received: v.received,
+        })
+    }
+    payload_bytes.sort_by { a, b =>
+        let c1: Ordering = std.Ord.cmp(a.country, b.country)
+        if c1 != .Equal { return c1 }
+        std.Ord.cmp(a.entry, b.entry)
+    }
+
+    let tunnel_opens: Vec<TunnelOpenMetric> = Vec.with_capacity<TunnelOpenMetric>(m.tunnel_opens.len())
+    m.tunnel_opens.for_each { k, v =>
+        tunnel_opens.push(TunnelOpenMetric { role: k.role, result: k.result, count: v })
+    }
+    tunnel_opens.sort_by { a, b =>
+        let c1: Ordering = std.Ord.cmp(a.role, b.role)
+        if c1 != .Equal { return c1 }
+        std.Ord.cmp(a.result, b.result)
+    }
+
+    let tunnel_open_durations: Vec<TunnelDurationMetric> = Vec.with_capacity<TunnelDurationMetric>(m.tunnel_open_durations.len())
+    m.tunnel_open_durations.for_each { k, h =>
+        tunnel_open_durations.push(TunnelDurationMetric {
+            role: k.role,
+            result: k.result,
+            buckets: hist_to_buckets(h),
+            count: h.count,
+            sum: h.sum,
+        })
+    }
+    tunnel_open_durations.sort_by { a, b =>
+        let c1: Ordering = std.Ord.cmp(a.role, b.role)
+        if c1 != .Equal { return c1 }
+        std.Ord.cmp(a.result, b.result)
+    }
+
+    MetricsSnapshot {
+        request_results: move request_results,
+        request_durations: move request_durations,
+        request_timeouts: move request_timeouts,
+        entry_states: move entry_states,
+        unique_batches,
+        batch_burned_exits,
+        batch_selectable_exits,
+        entry_failures: move entry_failures,
+        requested_countries: move requested_countries,
+        selected_countries: move selected_countries,
+        country_fallbacks: move country_fallbacks,
+        payload_bytes: move payload_bytes,
+        tunnel_opens: move tunnel_opens,
+        tunnel_open_durations: move tunnel_open_durations,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Prometheus 0.0.4 Text Exposition Renderer
+// ---------------------------------------------------------------------------
+
+/// Formats a floating-point Prometheus value (`0`, `1`, `0.01`, `2.5`, etc.)
+/// matching Rust `format_float`.
+pub fn format_float(v: f64) -> str {
+    if v == 0.0 {
+        return "0"
+    }
+    if !v.is_finite() {
+        return if v.is_nan() { "NaN" } else if v < 0.0 { "-Inf" } else { "+Inf" }
+    }
+    let out: str = ""
+    std.text.push_f64_shortest_compact(mut out, v)
+    out
+}
+
+/// Escapes a Prometheus label value (`\` -> `\\`, `\n` -> `\n`, `"` -> `\"`).
+pub fn prom_label(v: str) -> str {
+    let bs: [u8] = v
+    let n: u64 = bs.len()
+    let needs_escape: bool = for i in 0..n {
+        let b: u8 = bs[i]
+        if b == '\\' || b == '\n' || b == '"' { break true }
+    } else {
+        false
+    }
+    if !needs_escape {
+        return v.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 4)
+    for i in 0..n {
+        let b: u8 = bs[i]
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '"' {
+            out.push_str("\\\"")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_prom_label(mut out: std.bytes.Bytes, v: str) {
+    let bs: [u8] = v
+    for i in 0..bs.len() {
+        let b: u8 = bs[i]
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '"' {
+            out.push_str("\\\"")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+/// Renders all 14 metric families in Prometheus text exposition format 0.0.4,
+/// matching Rust `src/pool/metrics.rs::render_prometheus` byte-for-byte.
+pub fn render_prometheus(snap: MetricsSnapshot) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+
+    // 1. global_egress_request_results_total
+    out.push_str("# HELP global_egress_request_results_total Proxy requests partitioned by result, selected country, and entry.\n")
+    out.push_str("# TYPE global_egress_request_results_total counter\n")
+    for item in snap.request_results {
+        out.push_str("global_egress_request_results_total{result=\"")
+        push_prom_label(mut out, item.result.as_str())
+        out.push_str("\",country=\"")
+        push_prom_label(mut out, item.country)
+        out.push_str("\",entry=\"")
+        push_prom_label(mut out, item.entry)
+        out.push_str("\"} ")
+        out.push_u64(item.count)
+        out.push_byte('\n')
+    }
+
+    // 2. global_egress_request_duration_seconds
+    out.push_str("# HELP global_egress_request_duration_seconds Proxy request setup duration in seconds.\n")
+    out.push_str("# TYPE global_egress_request_duration_seconds histogram\n")
+    for item in snap.request_durations {
+        for bucket in item.buckets {
+            out.push_str("global_egress_request_duration_seconds_bucket{result=\"")
+            push_prom_label(mut out, item.result.as_str())
+            out.push_str("\",entry=\"")
+            push_prom_label(mut out, item.entry)
+            out.push_str("\",le=\"")
+            out.push_str(format_float(bucket.le))
+            out.push_str("\"} ")
+            out.push_u64(bucket.count)
+            out.push_byte('\n')
+        }
+        out.push_str("global_egress_request_duration_seconds_bucket{result=\"")
+        push_prom_label(mut out, item.result.as_str())
+        out.push_str("\",entry=\"")
+        push_prom_label(mut out, item.entry)
+        out.push_str("\",le=\"+Inf\"} ")
+        out.push_u64(item.count)
+        out.push_byte('\n')
+        out.push_str("global_egress_request_duration_seconds_sum{result=\"")
+        push_prom_label(mut out, item.result.as_str())
+        out.push_str("\",entry=\"")
+        push_prom_label(mut out, item.entry)
+        out.push_str("\"} ")
+        out.push_str(format_float(item.sum))
+        out.push_byte('\n')
+        out.push_str("global_egress_request_duration_seconds_count{result=\"")
+        push_prom_label(mut out, item.result.as_str())
+        out.push_str("\",entry=\"")
+        push_prom_label(mut out, item.entry)
+        out.push_str("\"} ")
+        out.push_u64(item.count)
+        out.push_byte('\n')
+    }
+
+    // 3. global_egress_request_timeouts_total
+    out.push_str("# HELP global_egress_request_timeouts_total Timed out proxy requests by phase, country, and entry.\n")
+    out.push_str("# TYPE global_egress_request_timeouts_total counter\n")
+    for item in snap.request_timeouts {
+        out.push_str("global_egress_request_timeouts_total{phase=\"")
+        push_prom_label(mut out, item.phase.as_str())
+        out.push_str("\",country=\"")
+        push_prom_label(mut out, item.country)
+        out.push_str("\",entry=\"")
+        push_prom_label(mut out, item.entry)
+        out.push_str("\"} ")
+        out.push_u64(item.count)
+        out.push_byte('\n')
+    }
+
+    // 4. global_egress_entry_state
+    out.push_str("# HELP global_egress_entry_state Number of entry tunnels in each state.\n")
+    out.push_str("# TYPE global_egress_entry_state gauge\n")
+    for item in snap.entry_states {
+        out.push_str("global_egress_entry_state{state=\"")
+        push_prom_label(mut out, item.state.as_str())
+        out.push_str("\"} ")
+        out.push_u64(item.count)
+        out.push_byte('\n')
+    }
+
+    // 5. global_egress_unique_batches
+    out.push_str("# HELP global_egress_unique_batches Active unique-IP batches.\n")
+    out.push_str("# TYPE global_egress_unique_batches gauge\n")
+    out.push_str("global_egress_unique_batches ")
+    out.push_u64(snap.unique_batches)
+    out.push_byte('\n')
+
+    // 6. global_egress_batch_burned_exits
+    out.push_str("# HELP global_egress_batch_burned_exits Total exits burned across active unique-IP batches.\n")
+    out.push_str("# TYPE global_egress_batch_burned_exits gauge\n")
+    out.push_str("global_egress_batch_burned_exits ")
+    out.push_u64(snap.batch_burned_exits)
+    out.push_byte('\n')
+
+    // 7. global_egress_batch_selectable_exits
+    out.push_str("# HELP global_egress_batch_selectable_exits Healthy exits currently selectable for unique-IP batches.\n")
+    out.push_str("# TYPE global_egress_batch_selectable_exits gauge\n")
+    out.push_str("global_egress_batch_selectable_exits ")
+    out.push_u64(snap.batch_selectable_exits)
+    out.push_byte('\n')
+
+    // 8. global_egress_entry_failures_total
+    out.push_str("# HELP global_egress_entry_failures_total Entry tunnel open and dial failures.\n")
+    out.push_str("# TYPE global_egress_entry_failures_total counter\n")
+    for item in snap.entry_failures {
+        out.push_str("global_egress_entry_failures_total{reason=\"")
+        push_prom_label(mut out, item.reason.as_str())
+        out.push_str("\"} ")
+        out.push_u64(item.count)
+        out.push_byte('\n')
+    }
+
+    // 9. global_egress_requested_country_total
+    out.push_str("# HELP global_egress_requested_country_total Requests partitioned by requested country.\n")
+    out.push_str("# TYPE global_egress_requested_country_total counter\n")
+    for item in snap.requested_countries {
+        out.push_str("global_egress_requested_country_total{country=\"")
+        push_prom_label(mut out, item.country)
+        out.push_str("\"} ")
+        out.push_u64(item.count)
+        out.push_byte('\n')
+    }
+
+    // 10. global_egress_selected_country_total
+    out.push_str("# HELP global_egress_selected_country_total Leases partitioned by selected country.\n")
+    out.push_str("# TYPE global_egress_selected_country_total counter\n")
+    for item in snap.selected_countries {
+        out.push_str("global_egress_selected_country_total{country=\"")
+        push_prom_label(mut out, item.country)
+        out.push_str("\"} ")
+        out.push_u64(item.count)
+        out.push_byte('\n')
+    }
+
+    // 11. global_egress_country_fallback_total
+    out.push_str("# HELP global_egress_country_fallback_total Requests whose selected country differed from the requested country.\n")
+    out.push_str("# TYPE global_egress_country_fallback_total counter\n")
+    for item in snap.country_fallbacks {
+        out.push_str("global_egress_country_fallback_total{requested=\"")
+        push_prom_label(mut out, item.requested)
+        out.push_str("\",selected=\"")
+        push_prom_label(mut out, item.selected)
+        out.push_str("\"} ")
+        out.push_u64(item.count)
+        out.push_byte('\n')
+    }
+
+    // 12. global_egress_payload_bytes_total
+    out.push_str("# HELP global_egress_payload_bytes_total Payload bytes relayed by direction, country, and entry.\n")
+    out.push_str("# TYPE global_egress_payload_bytes_total counter\n")
+    for item in snap.payload_bytes {
+        out.push_str("global_egress_payload_bytes_total{direction=\"sent\",country=\"")
+        push_prom_label(mut out, item.country)
+        out.push_str("\",entry=\"")
+        push_prom_label(mut out, item.entry)
+        out.push_str("\"} ")
+        out.push_u64(item.sent)
+        out.push_byte('\n')
+        out.push_str("global_egress_payload_bytes_total{direction=\"received\",country=\"")
+        push_prom_label(mut out, item.country)
+        out.push_str("\",entry=\"")
+        push_prom_label(mut out, item.entry)
+        out.push_str("\"} ")
+        out.push_u64(item.received)
+        out.push_byte('\n')
+    }
+
+    // 13. global_egress_tunnel_opens_total
+    out.push_str("# HELP global_egress_tunnel_opens_total WireGuard tunnel open attempts by role and result.\n")
+    out.push_str("# TYPE global_egress_tunnel_opens_total counter\n")
+    for item in snap.tunnel_opens {
+        out.push_str("global_egress_tunnel_opens_total{role=\"")
+        push_prom_label(mut out, item.role.as_str())
+        out.push_str("\",result=\"")
+        push_prom_label(mut out, item.result.as_str())
+        out.push_str("\"} ")
+        out.push_u64(item.count)
+        out.push_byte('\n')
+    }
+
+    // 14. global_egress_tunnel_open_duration_seconds
+    out.push_str("# HELP global_egress_tunnel_open_duration_seconds WireGuard tunnel open duration in seconds.\n")
+    out.push_str("# TYPE global_egress_tunnel_open_duration_seconds histogram\n")
+    for item in snap.tunnel_open_durations {
+        for bucket in item.buckets {
+            out.push_str("global_egress_tunnel_open_duration_seconds_bucket{role=\"")
+            push_prom_label(mut out, item.role.as_str())
+            out.push_str("\",result=\"")
+            push_prom_label(mut out, item.result.as_str())
+            out.push_str("\",le=\"")
+            out.push_str(format_float(bucket.le))
+            out.push_str("\"} ")
+            out.push_u64(bucket.count)
+            out.push_byte('\n')
+        }
+        out.push_str("global_egress_tunnel_open_duration_seconds_bucket{role=\"")
+        push_prom_label(mut out, item.role.as_str())
+        out.push_str("\",result=\"")
+        push_prom_label(mut out, item.result.as_str())
+        out.push_str("\",le=\"+Inf\"} ")
+        out.push_u64(item.count)
+        out.push_byte('\n')
+        out.push_str("global_egress_tunnel_open_duration_seconds_sum{role=\"")
+        push_prom_label(mut out, item.role.as_str())
+        out.push_str("\",result=\"")
+        push_prom_label(mut out, item.result.as_str())
+        out.push_str("\"} ")
+        out.push_str(format_float(item.sum))
+        out.push_byte('\n')
+        out.push_str("global_egress_tunnel_open_duration_seconds_count{role=\"")
+        push_prom_label(mut out, item.role.as_str())
+        out.push_str("\",result=\"")
+        push_prom_label(mut out, item.result.as_str())
+        out.push_str("\"} ")
+        out.push_u64(item.count)
+        out.push_byte('\n')
+    }
+
+    out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "renders deterministic prometheus exposition with all 14 families" {
+    let m: MetricsState = MetricsState.new()
+    m.observe_request(RequestObservation {
+        result: .Success,
+        requested_country: "jp",
+        selected_country: .Some("us"),
+        entry: .Some("entry-1"),
+        has_lease: true,
+        duration_ns: 200_000_000, // 0.2s
+        timeout_phase: .Unknown,
+    })
+    m.observe_request(RequestObservation {
+        result: .Timeout,
+        requested_country: "de",
+        selected_country: .None,
+        entry: .None,
+        has_lease: false,
+        duration_ns: 1_500_000_000, // 1.5s
+        timeout_phase: .Upstream,
+    })
+    m.observe_payload(.Some("us"), .Some("entry-1"), 128, 512)
+    m.observe_entry_failure(.Dial)
+    m.observe_tunnel_open(.Entry, .Success, 400_000_000)
+
+    let snap: MetricsSnapshot = m.snapshot(2, 1, 0, 3, 5, 10)
+    let text: str = render_prometheus(snap)
+
+    assert text.contains("global_egress_request_results_total{result=\"success\",country=\"us\",entry=\"entry-1\"} 1\n")
+    assert text.contains("global_egress_request_duration_seconds_bucket{result=\"success\",entry=\"entry-1\",le=\"0.1\"} 0\n")
+    assert text.contains("global_egress_request_duration_seconds_bucket{result=\"success\",entry=\"entry-1\",le=\"0.25\"} 1\n")
+    assert text.contains("global_egress_request_duration_seconds_bucket{result=\"success\",entry=\"entry-1\",le=\"+Inf\"} 1\n")
+    assert text.contains("global_egress_request_duration_seconds_sum{result=\"success\",entry=\"entry-1\"} 0.2\n")
+    assert text.contains("global_egress_request_timeouts_total{phase=\"upstream\",country=\"none\",entry=\"none\"} 1\n")
+    assert text.contains("global_egress_entry_state{state=\"open\"} 2\n")
+    assert text.contains("global_egress_entry_state{state=\"idle\"} 1\n")
+    assert text.contains("global_egress_entry_state{state=\"disabled\"} 0\n")
+    assert text.contains("global_egress_unique_batches 3\n")
+    assert text.contains("global_egress_batch_burned_exits 5\n")
+    assert text.contains("global_egress_batch_selectable_exits 10\n")
+    assert text.contains("global_egress_entry_failures_total{reason=\"dial\"} 1\n")
+    assert text.contains("global_egress_requested_country_total{country=\"jp\"} 1\n")
+    assert text.contains("global_egress_selected_country_total{country=\"us\"} 1\n")
+    assert text.contains("global_egress_country_fallback_total{requested=\"jp\",selected=\"us\"} 1\n")
+    assert text.contains("global_egress_payload_bytes_total{direction=\"sent\",country=\"us\",entry=\"entry-1\"} 128\n")
+    assert text.contains("global_egress_payload_bytes_total{direction=\"received\",country=\"us\",entry=\"entry-1\"} 512\n")
+    assert text.contains("global_egress_tunnel_opens_total{role=\"entry\",result=\"success\"} 1\n")
+    assert text.contains("global_egress_tunnel_open_duration_seconds_bucket{role=\"entry\",result=\"success\",le=\"0.5\"} 1\n")
+}
+
+test "format_float and prom_label escaping" {
+    assert format_float(0.0) == "0"
+    assert format_float(1.0) == "1"
+    assert format_float(10.0) == "10"
+    assert format_float(0.025) == "0.025"
+    assert format_float(2.5) == "2.5"
+    assert prom_label("plain") == "plain"
+    assert prom_label("a\"b\\c\nd") == "a\\\"b\\\\c\\nd"
+    assert is_country_code("jp") && is_country_code("US")
+    assert !is_country_code("any") && !is_country_code("j1")
+}

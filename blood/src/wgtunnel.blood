@@ -1,0 +1,451 @@
+/// Userspace WireGuard + IPv4/IPv6 + TCP + UDP/DNS netstack FFI wrapper (`egress.wgtunnel`).
+///
+/// Backed by the C11 engine in `blood/csrc/ge_wgtunnel.{h,c}` using OpenSSL 3.x (`-lcrypto`).
+/// Zero `std.Unsafe` in Blood code; all C ABI crossings live behind `priv` methods on `WgNative`.
+namespace egress.wgtunnel
+
+/// Default WireGuard tunnel MTU (safe for both IPv4 and IPv6).
+pub const DEFAULT_MTU: u16 = 1280u16
+
+/// Default WireGuard persistent keepalive interval in seconds.
+pub const DEFAULT_KEEPALIVE_SECS: u16 = 25u16
+
+/// Default in-tunnel DNS cache TTL (5 minutes).
+pub const DEFAULT_DNS_CACHE_TTL_MS: i64 = 300_000i64
+
+/// Extended in-tunnel DNS cache TTL for Mullvad/relay SOCKS5 hops (1 hour, commit `17bafda`).
+pub const RELAY_DNS_CACHE_TTL_MS: i64 = 3_600_000i64
+
+/// Raw C FFI bindings to `blood/csrc/ge_wgtunnel.c`.
+pub shareable extern service WgNative {
+    priv fn validate_key_b64(b64: [u8]) -> i32 = "ge_wg_validate_key_b64"
+
+    priv fn derive_pubkey_b64(
+        priv_b64: [u8],
+        mut out_b64: [u8],
+        mut out_len: std.ffi.CSize,
+    ) -> i32 = "ge_wg_derive_pubkey_b64"
+
+    priv fn generate_keypair_b64(
+        mut priv_out: [u8],
+        mut priv_len: std.ffi.CSize,
+        mut pub_out: [u8],
+        mut pub_len: std.ffi.CSize,
+    ) -> i32 = "ge_wg_generate_keypair_b64"
+
+    priv fn tunnel_open(
+        priv_b64: [u8],
+        peer_pub_b64: [u8],
+        psk_b64: [u8],
+        endpoint: [u8],
+        addresses_csv: [u8],
+        dns_csv: [u8],
+        mtu: u16,
+        keepalive_secs: u16,
+        local_port: u16,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> Option<std.ffi.MutPtr<u8>> = "ge_wg_tunnel_open"
+
+    priv fn tunnel_retain(handle: std.ffi.MutPtr<u8>) = "ge_wg_tunnel_retain"
+    priv fn tunnel_release(handle: std.ffi.MutPtr<u8>) = "ge_wg_tunnel_release"
+    priv fn tunnel_close(handle: std.ffi.MutPtr<u8>) = "ge_wg_tunnel_close"
+
+    priv fn tunnel_local_port(handle: std.ffi.MutPtr<u8>) -> i32 = "ge_wg_tunnel_local_port"
+
+    priv fn tunnel_set_peer_endpoint(
+        handle: std.ffi.MutPtr<u8>,
+        ep: [u8],
+    ) -> i32 = "ge_wg_tunnel_set_peer_endpoint"
+
+    priv fn dial_tcp_measured(
+        handle: std.ffi.MutPtr<u8>,
+        host: [u8],
+        port: u16,
+        timeout_ms: i64,
+        dns_ttl_ms: i64,
+        mut tcp_rtt_ns: u64,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "ge_wg_dial_tcp_measured"
+
+    priv fn listen_tcp_once(
+        handle: std.ffi.MutPtr<u8>,
+        port: u16,
+        timeout_ms: i64,
+        mut err_buf: [u8],
+        mut err_len: std.ffi.CSize,
+    ) -> i32 = "ge_wg_listen_tcp_once"
+
+    priv fn tunnel_stats(
+        handle: std.ffi.MutPtr<u8>,
+        mut bytes_sent: u64,
+        mut bytes_received: u64,
+        mut active_conns: u64,
+    ) = "ge_wg_tunnel_stats"
+
+    priv fn tunnel_handshake_ready(handle: std.ffi.MutPtr<u8>) -> i32 = "ge_wg_tunnel_handshake_ready"
+}
+
+/// Classification of WireGuard tunnel and in-tunnel netstack errors.
+@derive(Copy, Eq, Show)
+pub enum WgErrorKind {
+    Timeout,
+    ConnectionRefused,
+    Dns,
+    Config,
+    Other,
+}
+
+/// Error returned by WireGuard key, tunnel, and in-tunnel dial operations.
+/// Never contains private key or preshared key material.
+@derive(Eq, Show)
+pub struct WgError {
+    pub kind: WgErrorKind,
+    pub msg: str,
+}
+
+@inline
+pub fn WgError.is_timeout(e: WgError) -> bool {
+    e.kind == WgErrorKind.Timeout
+}
+
+@inline
+pub fn WgError.is_connection_refused(e: WgError) -> bool {
+    e.kind == WgErrorKind.ConnectionRefused
+}
+
+@inline
+pub fn WgError.is_dns(e: WgError) -> bool {
+    e.kind == WgErrorKind.Dns
+}
+
+/// Configuration required to open a userspace WireGuard tunnel.
+/// Intentionally omits `Show` so private and preshared keys are never logged.
+pub struct TunnelConfig {
+    pub private_key: str,
+    pub peer_public_key: str,
+    pub preshared_key: str = "",
+    pub endpoint: str,
+    pub addresses: Vec<str>,
+    pub dns: Vec<str> = [],
+    pub mtu: u16 = 1280u16,
+    pub keepalive_secs: u16 = 25u16,
+    pub local_port: u16 = 0u16,
+}
+
+/// Handle to a live userspace WireGuard tunnel and its epoll reactor thread.
+pub struct TunnelHandle {
+    priv raw: std.ffi.MutPtr<u8>,
+    pub open: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn err_from_buf(buf: [u8], len: std.ffi.CSize, fallback: str) -> str {
+    let n: u64 = len.to_u64()
+    if n == 0u64 || n > buf.len() {
+        return fallback.clone()
+    }
+    std.text.from_utf8_slice(buf[0u64..n]) ?? fallback.clone()
+}
+
+priv fn classify_dial_code(code: i32) -> WgErrorKind {
+    if code == -2i32 {
+        WgErrorKind.Timeout
+    } else if code == -3i32 {
+        WgErrorKind.ConnectionRefused
+    } else if code == -4i32 {
+        WgErrorKind.Dns
+    } else {
+        WgErrorKind.Other
+    }
+}
+
+priv fn decode_utf8_csize(
+    buf: [u8],
+    len: std.ffi.CSize,
+    err_msg: str,
+) -> str fails { WgError } {
+    let n: u64 = len.to_u64()
+    if n == 0u64 || n > buf.len() {
+        fail WgError { kind: WgErrorKind.Other, msg: err_msg.clone() }
+    }
+    match (try std.text.from_utf8_slice(buf[0u64..n])) {
+        .Ok(s) => s,
+        .Err(_) => fail WgError { kind: WgErrorKind.Other, msg: err_msg.clone() },
+    }
+}
+
+priv fn join_csv(items: Vec<str>) -> str {
+    let n: u64 = items.len()
+    if n == 0u64 {
+        return ""
+    }
+    let cap: u64 = 0u64
+    for i in 0u64..n {
+        cap += items[i].len() + 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    for i in 0u64..n {
+        if i > 0u64 {
+            out.push_byte(0x2cu8)
+        }
+        out.push_str(items[i])
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// WireGuard Key Utilities
+// ---------------------------------------------------------------------------
+
+/// Reports whether `key` is a valid standard base64-encoded 32-byte WireGuard key.
+pub fn validate_key_b64(key: str) -> bool needs { WgNative } {
+    WgNative.validate_key_b64(key) == 0i32
+}
+
+/// Derives the base64-encoded X25519 public key corresponding to `priv_b64`.
+/// Never echoes key material in error messages.
+pub fn derive_pubkey_b64(priv_b64: str) -> str needs { WgNative } fails { WgError } {
+    let out_buf: [u8; 64] = [0u8; 64]
+    let out_len: std.ffi.CSize = std.ffi.CSize.from_u64(0u64)
+    let rc: i32 = WgNative.derive_pubkey_b64(priv_b64, mut out_buf, mut out_len)
+    if rc != 0i32 {
+        fail WgError {
+            kind: WgErrorKind.Config,
+            msg: "wgtunnel: invalid private key",
+        }
+    }
+    decode_utf8_csize(out_buf, out_len, "wgtunnel: failed to encode derived public key")?
+}
+
+/// Generates a fresh X25519 `(private_key_b64, public_key_b64)` pair via OpenSSL `RAND_bytes`.
+pub fn generate_keypair_b64() -> (str, str) needs { WgNative } fails { WgError } {
+    let priv_buf: [u8; 64] = [0u8; 64]
+    let priv_len: std.ffi.CSize = std.ffi.CSize.from_u64(0u64)
+    let pub_buf: [u8; 64] = [0u8; 64]
+    let pub_len: std.ffi.CSize = std.ffi.CSize.from_u64(0u64)
+    let rc: i32 = WgNative.generate_keypair_b64(
+        mut priv_buf,
+        mut priv_len,
+        mut pub_buf,
+        mut pub_len,
+    )
+    if rc != 0i32 {
+        fail WgError {
+            kind: WgErrorKind.Other,
+            msg: "wgtunnel: keypair generation failed",
+        }
+    }
+    let priv_str: str = decode_utf8_csize(priv_buf, priv_len, "wgtunnel: invalid generated private key")?
+    let pub_str: str = decode_utf8_csize(pub_buf, pub_len, "wgtunnel: invalid generated public key")?
+    (priv_str, pub_str)
+}
+
+// ---------------------------------------------------------------------------
+// TunnelHandle Lifecycle & Operations
+// ---------------------------------------------------------------------------
+
+/// Opens a userspace WireGuard tunnel and starts its dedicated epoll reactor thread.
+pub fn TunnelHandle.open(cfg: TunnelConfig) -> TunnelHandle needs { WgNative } fails { WgError } {
+    let addrs_csv: str = join_csv(cfg.addresses)
+    let dns_csv: str = join_csv(cfg.dns)
+    let eff_mtu: u16 = if cfg.mtu == 0u16 { DEFAULT_MTU } else { cfg.mtu }
+    let err_buf: [u8; 512] = [0u8; 512]
+    let err_len: std.ffi.CSize = std.ffi.CSize.from_u64(0u64)
+
+    let raw_opt = WgNative.tunnel_open(
+        cfg.private_key,
+        cfg.peer_public_key,
+        cfg.preshared_key,
+        cfg.endpoint,
+        addrs_csv,
+        dns_csv,
+        eff_mtu,
+        cfg.keepalive_secs,
+        cfg.local_port,
+        mut err_buf,
+        mut err_len,
+    )
+    match raw_opt {
+        .Some(ptr) => TunnelHandle { raw: ptr, open: true },
+        .None => {
+            let msg: str = err_from_buf(err_buf, err_len, "wgtunnel: open failed")
+            fail WgError { kind: WgErrorKind.Config, msg }
+        },
+    }
+}
+
+/// Creates a closed sentinel `TunnelHandle`.
+pub fn TunnelHandle.empty() -> TunnelHandle {
+    TunnelHandle { raw: std.ffi.MutPtr.null<u8>(), open: false }
+}
+
+/// Increments the underlying tunnel refcount and returns a shared handle clone.
+/// Caller must eventually drop it via `TunnelHandle.release`.
+pub fn TunnelHandle.retain(h: TunnelHandle) -> TunnelHandle needs { WgNative } {
+    if !h.open || h.raw.is_null() {
+        return TunnelHandle.empty()
+    }
+    WgNative.tunnel_retain(h.raw)
+    TunnelHandle { raw: h.raw, open: true }
+}
+
+/// Decrements the underlying tunnel refcount without forcefully shutting down other holders.
+pub fn TunnelHandle.release(mut h: TunnelHandle) needs { WgNative } {
+    if h.open && !h.raw.is_null() {
+        WgNative.tunnel_release(h.raw)
+    }
+    h.raw = std.ffi.MutPtr.null<u8>()
+    h.open = false
+}
+
+/// Returns the raw C handle pointer for async dial helpers (null when closed).
+pub fn TunnelHandle.raw_ptr(h: TunnelHandle) -> std.ffi.MutPtr<u8> {
+    h.raw
+}
+
+/// Gracefully shuts down the tunnel reactor thread and frees all resources.
+/// Safe to call multiple times (idempotent).
+pub fn TunnelHandle.close(mut h: TunnelHandle) needs { WgNative } {
+    if h.open && !h.raw.is_null() {
+        WgNative.tunnel_close(h.raw)
+    }
+    h.raw = std.ffi.MutPtr.null<u8>()
+    h.open = false
+}
+
+/// Returns the local UDP port bound by this tunnel (or `0` if closed).
+pub fn TunnelHandle.local_port(h: TunnelHandle) -> u16 needs { WgNative } {
+    if !h.open || h.raw.is_null() {
+        return 0u16
+    }
+    let port: i32 = WgNative.tunnel_local_port(h.raw)
+    if port <= 0i32 || port > 65535i32 {
+        0u16
+    } else {
+        port.to_u16()
+    }
+}
+
+/// Updates the WireGuard peer UDP endpoint at runtime and initiates handshake if needed.
+pub fn TunnelHandle.set_peer_endpoint(
+    h: TunnelHandle,
+    endpoint: str,
+) needs { WgNative } fails { WgError } {
+    if !h.open || h.raw.is_null() {
+        fail WgError {
+            kind: WgErrorKind.Other,
+            msg: "wgtunnel: tunnel is closed",
+        }
+    }
+    let rc: i32 = WgNative.tunnel_set_peer_endpoint(h.raw, endpoint)
+    if rc != 0i32 {
+        fail WgError {
+            kind: WgErrorKind.Config,
+            msg: "wgtunnel: failed to set peer endpoint",
+        }
+    }
+}
+
+/// Opens a TCP connection to `host:port` through the tunnel using the default 5-minute DNS cache TTL,
+/// returning a non-blocking connected UNIX socketpair file descriptor owned by the caller.
+pub fn TunnelHandle.dial_tcp(
+    h: TunnelHandle,
+    host: str,
+    port: u16,
+    timeout_ms: i64,
+) -> i32 needs { WgNative } fails { WgError } {
+    let (fd, _rtt_ns) = h.dial_tcp_measured(host, port, timeout_ms, DEFAULT_DNS_CACHE_TTL_MS)?
+    fd
+}
+
+/// Opens a TCP connection to `host:port` through the tunnel with custom `dns_ttl_ms`, returning
+/// `(fd, tcp_rtt_ns)` where `tcp_rtt_ns` measures pure TCP SYN -> ESTABLISHED latency excluding DNS.
+/// Cached DNS entries are automatically evicted if the TCP connect fails.
+pub fn TunnelHandle.dial_tcp_measured(
+    h: TunnelHandle,
+    host: str,
+    port: u16,
+    timeout_ms: i64,
+    dns_ttl_ms: i64,
+) -> (i32, u64) needs { WgNative } fails { WgError } {
+    if !h.open || h.raw.is_null() {
+        fail WgError {
+            kind: WgErrorKind.Other,
+            msg: "wgtunnel: tunnel is closed",
+        }
+    }
+    let tcp_rtt_ns: u64 = 0u64
+    let err_buf: [u8; 512] = [0u8; 512]
+    let err_len: std.ffi.CSize = std.ffi.CSize.from_u64(0u64)
+    let rc: i32 = WgNative.dial_tcp_measured(
+        h.raw,
+        host,
+        port,
+        timeout_ms,
+        dns_ttl_ms,
+        mut tcp_rtt_ns,
+        mut err_buf,
+        mut err_len,
+    )
+    if rc < 0i32 {
+        let kind: WgErrorKind = classify_dial_code(rc)
+        let msg: str = err_from_buf(err_buf, err_len, "wgtunnel: TCP dial failed")
+        fail WgError { kind, msg }
+    }
+    (rc, tcp_rtt_ns)
+}
+
+/// Listens once for an inbound TCP connection on `port` inside the tunnel (primarily for loopback tests),
+/// returning a non-blocking connected UNIX socketpair file descriptor owned by the caller.
+pub fn TunnelHandle.listen_tcp_once(
+    h: TunnelHandle,
+    port: u16,
+    timeout_ms: i64,
+) -> i32 needs { WgNative } fails { WgError } {
+    if !h.open || h.raw.is_null() {
+        fail WgError {
+            kind: WgErrorKind.Other,
+            msg: "wgtunnel: tunnel is closed",
+        }
+    }
+    let err_buf: [u8; 512] = [0u8; 512]
+    let err_len: std.ffi.CSize = std.ffi.CSize.from_u64(0u64)
+    let rc: i32 = WgNative.listen_tcp_once(
+        h.raw,
+        port,
+        timeout_ms,
+        mut err_buf,
+        mut err_len,
+    )
+    if rc < 0i32 {
+        let kind: WgErrorKind = classify_dial_code(rc)
+        let msg: str = err_from_buf(err_buf, err_len, "wgtunnel: TCP accept failed")
+        fail WgError { kind, msg }
+    }
+    rc
+}
+
+/// Returns `(bytes_sent, bytes_received, active_conns)` for this tunnel.
+pub fn TunnelHandle.stats(h: TunnelHandle) -> (u64, u64, u64) needs { WgNative } {
+    if !h.open || h.raw.is_null() {
+        return (0u64, 0u64, 0u64)
+    }
+    let sent: u64 = 0u64
+    let recv: u64 = 0u64
+    let conns: u64 = 0u64
+    WgNative.tunnel_stats(h.raw, mut sent, mut recv, mut conns)
+    (sent, recv, conns)
+}
+
+/// Returns `true` once at least one WireGuard Noise_IKpsk2 handshake has succeeded.
+pub fn TunnelHandle.handshake_ready(h: TunnelHandle) -> bool needs { WgNative } {
+    if !h.open || h.raw.is_null() {
+        return false
+    }
+    WgNative.tunnel_handshake_ready(h.raw) != 0i32
+}

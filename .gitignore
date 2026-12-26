@@ -15,6 +15,7 @@ deploy/docker/control-token
 /bin/
 /dist/
 /target/
+blood/.blood/
 
 # Tegami / Node release tooling
 /node_modules/

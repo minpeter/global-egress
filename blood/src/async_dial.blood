@@ -1,0 +1,152 @@
+/// Non-blocking epoll-friendly async dial bridge for WireGuard and Tor transports (`egress.async_dial`).
+///
+/// Backed by `blood/csrc/ge_async.{h,c}` so `proxy_socks5` and `proxy_http` epoll reactors
+/// never block while establishing WireGuard TCP connections or 3-hop Tor onion circuits,
+/// and can cancel in-flight dials immediately upon client disconnect (commit `2bdd329`).
+namespace egress.async_dial
+
+pub const PENDING: i32 = -99i32
+
+/// Raw C FFI bindings to `blood/csrc/ge_async.c`.
+pub shareable extern service AsyncNative {
+    priv fn dial_wg(
+        wg_handle: std.ffi.MutPtr<u8>,
+        host: [u8],
+        port: u16,
+        timeout_ms: i64,
+        dns_ttl_ms: i64,
+        mut notify_fd_out: i32,
+    ) -> Option<std.ffi.MutPtr<u8>> = "ge_async_dial_wg"
+
+    priv fn dial_tor(
+        tor_handle: std.ffi.MutPtr<u8>,
+        host: [u8],
+        port: u16,
+        session_key: [u8],
+        exit_country: [u8],
+        timeout_ms: i64,
+        mut notify_fd_out: i32,
+    ) -> Option<std.ffi.MutPtr<u8>> = "ge_async_dial_tor"
+
+    priv fn is_ready(job: std.ffi.MutPtr<u8>) -> i32 = "ge_async_dial_is_ready"
+
+    priv fn take(
+        job: std.ffi.MutPtr<u8>,
+        mut rtt_ns_out: u64,
+        mut err_buf: [u8],
+        mut err_len_out: std.ffi.CSize,
+    ) -> i32 = "ge_async_dial_take"
+
+    priv fn cancel(job: std.ffi.MutPtr<u8>) = "ge_async_dial_cancel"
+}
+
+/// Active asynchronous dial handle paired with its non-blocking `eventfd` descriptor.
+pub struct AsyncDialJob {
+    priv raw: std.ffi.MutPtr<u8>,
+    pub notify_fd: i32,
+}
+
+/// Completed result of an `AsyncDialJob`.
+pub struct AsyncDialOutcome {
+    pub fd: i32,
+    pub rtt_ns: u64,
+    pub err_msg: str,
+}
+
+/// Starts a non-blocking asynchronous WireGuard TCP dial.
+pub fn start_wg(
+    tunnel: egress.wgtunnel.TunnelHandle,
+    host: str,
+    port: u16,
+    timeout_ms: i64,
+    dns_ttl_ms: i64,
+) -> Option<AsyncDialJob> needs { AsyncNative } {
+    if !tunnel.open {
+        return .None
+    }
+    let ptr: std.ffi.MutPtr<u8> = tunnel.raw_ptr()
+    if ptr.is_null() {
+        return .None
+    }
+    let nfd: i32 = -1i32
+    let job_opt = AsyncNative.dial_wg(ptr, host, port, timeout_ms, dns_ttl_ms, mut nfd)
+    match job_opt {
+        .Some(raw) => if nfd >= 0i32 {
+            .Some(AsyncDialJob { raw, notify_fd: nfd })
+        } else {
+            AsyncNative.cancel(raw)
+            .None
+        },
+        .None => .None,
+    }
+}
+
+/// Starts a non-blocking asynchronous Tor 3-hop circuit + stream dial.
+pub fn start_tor(
+    backend: egress.tor.TorBackend,
+    host: str,
+    port: u16,
+    session_key: str,
+    exit_country: str,
+    timeout_ms: i64,
+) -> Option<AsyncDialJob> needs { AsyncNative } {
+    if !backend.open {
+        return .None
+    }
+    let ptr: std.ffi.MutPtr<u8> = backend.raw_ptr()
+    if ptr.is_null() {
+        return .None
+    }
+    let nfd: i32 = -1i32
+    let job_opt = AsyncNative.dial_tor(ptr, host, port, session_key, exit_country, timeout_ms, mut nfd)
+    match job_opt {
+        .Some(raw) => if nfd >= 0i32 {
+            .Some(AsyncDialJob { raw, notify_fd: nfd })
+        } else {
+            AsyncNative.cancel(raw)
+            .None
+        },
+        .None => .None,
+    }
+}
+
+/// Reports whether the background dial worker has finished.
+pub fn AsyncDialJob.is_ready(j: AsyncDialJob) -> bool needs { AsyncNative } {
+    if j.raw.is_null() {
+        return true
+    }
+    AsyncNative.is_ready(j.raw) != 0i32
+}
+
+/// Consumes a ready `AsyncDialJob` (closing `notify_fd` and freeing the job).
+/// Caller MUST deregister `j.notify_fd` from epoll BEFORE calling `take`.
+pub fn AsyncDialJob.take(mut j: AsyncDialJob) -> AsyncDialOutcome needs { AsyncNative } {
+    if j.raw.is_null() {
+        return AsyncDialOutcome { fd: -1i32, rtt_ns: 0u64, err_msg: "async dial already consumed" }
+    }
+    let rtt_ns: u64 = 0u64
+    let err_buf: [u8; 512] = [0u8; 512]
+    let err_len: std.ffi.CSize = std.ffi.CSize.from_u64(0u64)
+    let rc: i32 = AsyncNative.take(j.raw, mut rtt_ns, mut err_buf, mut err_len)
+    if rc != PENDING {
+        j.raw = std.ffi.MutPtr.null<u8>()
+        j.notify_fd = -1i32
+    }
+    let n: u64 = err_len.to_u64()
+    let err_msg: str = if n > 0u64 && n <= 512u64 {
+        std.text.from_utf8_slice(err_buf[0u64..n]) ?? ""
+    } else {
+        ""
+    }
+    AsyncDialOutcome { fd: rc, rtt_ns, err_msg: move err_msg }
+}
+
+/// Cancels an `AsyncDialJob` without blocking.
+/// Caller MUST deregister `j.notify_fd` from epoll BEFORE calling `cancel`.
+pub fn AsyncDialJob.cancel(mut j: AsyncDialJob) needs { AsyncNative } {
+    if !j.raw.is_null() {
+        AsyncNative.cancel(j.raw)
+        j.raw = std.ffi.MutPtr.null<u8>()
+        j.notify_fd = -1i32
+    }
+}

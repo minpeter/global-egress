@@ -1,0 +1,39 @@
+/// Blood-language port of `global-egress`: unified SOCKS5 + HTTP proxy, HTTP Control API,
+/// userspace WireGuard netstack, Mullvad/NordVPN/catalog loaders, and embedded Tor client.
+/// All cryptographic primitives and TLS verification use system OpenSSL 3.x (`libssl`/`libcrypto`)
+/// via audited C11 FFI shims — zero unaudited Blood `std.crypto`, `pkg/tls`, or `pkg/jwt`.
+Package {
+    name: "global-egress"
+    version: "0.3.0"
+    src: "src"
+    entry: "egress.main"
+    ffi: Ffi {
+        symbols: ["ge_*"]
+        linux: Link {
+            c_sources: [
+                "csrc/ge_core.c",
+                "csrc/ge_wgtunnel.c",
+                "csrc/ge_tor_geoip.c",
+                "csrc/ge_tor.c",
+                "csrc/ge_async.c",
+            ]
+            include_dirs: ["csrc"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-D_POSIX_C_SOURCE=200809L", "-D_GNU_SOURCE"]
+            libs: ["ssl", "crypto", "z"]
+            ld_flags: ["-pthread"]
+        }
+        macos: Link {
+            c_sources: [
+                "csrc/ge_core.c",
+                "csrc/ge_wgtunnel.c",
+                "csrc/ge_tor_geoip.c",
+                "csrc/ge_tor.c",
+                "csrc/ge_async.c",
+            ]
+            include_dirs: ["csrc"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/opt/homebrew/include", "-I/usr/local/include"]
+            libs: ["ssl", "crypto", "z"]
+            ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib", "-pthread"]
+        }
+    }
+}

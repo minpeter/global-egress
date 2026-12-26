@@ -1,0 +1,1294 @@
+/// Parses WireGuard `.conf` files, directories, and `.zip` bundles into selectable `Slot`s,
+/// with private `0700`/`0600` `.zip` extraction and WireGuard `.conf` rendering.
+///
+/// Exact port of Rust `src/catalog.rs` (`egress.catalog`).
+namespace egress.catalog
+
+/// Default MTU matching Mullvad and `wg-quick` for IPv4+IPv6 tunnels.
+pub const DEFAULT_MTU: u16 = 1420u16
+
+/// Maximum uncompressed size permitted for a single `.conf` ZIP member (256 KiB).
+pub const MAX_ZIP_ENTRY_BYTES: u64 = 262_144u64
+
+/// Maximum cumulative uncompressed bytes extracted from a single `.zip` archive (64 MiB).
+pub const MAX_ZIP_TOTAL_BYTES: u64 = 67_108_864u64
+
+/// Maximum End-of-Central-Directory backward scan window (22-byte EOCD + 65535-byte comment).
+priv const MAX_EOCD_SEARCH_BYTES: u64 = 65_557u64
+
+/// ZIP format little-endian signatures.
+priv const ZIP_SIG_EOCD: u32 = 0x0605_4b50u32
+priv const ZIP_SIG_CDFH: u32 = 0x0201_4b50u32
+priv const ZIP_SIG_LFH: u32 = 0x0403_4b50u32
+
+/// Error returned while reading, parsing, or extracting a WireGuard catalog.
+@derive(Eq, Show)
+pub struct CatalogError {
+    pub msg: str,
+}
+
+priv fn cat_err(msg: str) -> CatalogError {
+    CatalogError { msg: msg.clone() }
+}
+
+/// Single selectable WireGuard peer configuration.
+///
+/// Intentionally omits `Show` so `private_key` and `preshared_key` are never printed in logs.
+@derive(Eq)
+pub struct Slot {
+    /// Bundle-unique identifier derived from filename (e.g. `us-lax-wg-001`).
+    pub id: str,
+    /// Lowercase ISO-3166-1 alpha-2 country code (e.g. `us`).
+    pub country: str,
+    /// Lowercase `<country>-<city>` label (e.g. `us-lax`).
+    pub city: str,
+    /// Provider device label from `# Device: <name>` if present.
+    pub device: str = "",
+    /// Base64 local private key (32 bytes decoded).
+    pub private_key: str,
+    /// Tunnel-side local IP addresses.
+    pub addresses: Vec<str>,
+    /// DNS resolvers reachable inside the tunnel.
+    pub dns: Vec<str> = [],
+    /// Base64 peer public key (32 bytes decoded).
+    pub public_key: str,
+    /// Optional base64 preshared key (empty string if absent).
+    pub preshared_key: str = "",
+    /// Remote `host:port` WireGuard UDP endpoint.
+    pub endpoint: str,
+    /// Prefixes routed into the tunnel (defaults to `["0.0.0.0/0", "::/0"]`).
+    pub allowed_ips: Vec<str> = [],
+    /// Tunnel MTU.
+    pub mtu: u16 = DEFAULT_MTU,
+    /// Optional `PersistentKeepalive` interval in seconds (`0` if unset).
+    pub keepalive: u16 = 0u16,
+    /// Source file path or zip member name.
+    pub file: str = "",
+}
+
+/// Returns the host portion of `slot.endpoint`.
+pub fn Slot.endpoint_host(s: Slot) -> str {
+    match (try egress.util.split_host_port(s.endpoint)) {
+        .Ok(hp) => hp.host,
+        .Err(_) => s.endpoint.clone(),
+    }
+}
+
+/// Parsed collection of WireGuard slots.
+@derive(Eq)
+pub struct Catalog {
+    pub slots: Vec<Slot>,
+    pub devices: Vec<str> = [],
+    pub distinct_keys: u64 = 0u64,
+}
+
+/// Number of slots in the catalog.
+@inline
+pub fn Catalog.len(c: Catalog) -> u64 {
+    c.slots.len()
+}
+
+/// Reports whether the catalog has no slots.
+@inline
+pub fn Catalog.is_empty(c: Catalog) -> bool {
+    c.slots.is_empty()
+}
+
+/// Looks up a slot by exact `id`.
+pub fn Catalog.by_id(c: Catalog, id: str) -> Option<Slot> {
+    for s in c.slots {
+        if s.id == id {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+/// Returns the sorted distinct non-empty country codes in the catalog.
+pub fn Catalog.countries(c: Catalog) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    for s in c.slots {
+        if !s.country.is_empty() {
+            let _ = seen.insert(s.country.clone())
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(seen.len())
+    for item in seen.items_view() {
+        out.push(item.clone())
+    }
+    out.sort()
+    out
+}
+
+/// Returns the sorted distinct non-empty city labels in the catalog.
+pub fn Catalog.cities(c: Catalog) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    for s in c.slots {
+        if !s.city.is_empty() {
+            let _ = seen.insert(s.city.clone())
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(seen.len())
+    for item in seen.items_view() {
+        out.push(item.clone())
+    }
+    out.sort()
+    out
+}
+
+// ---------------------------------------------------------------------------
+// WireGuard Key, Location, Endpoint & Address Parsing
+// ---------------------------------------------------------------------------
+
+/// Validates that `key` is standard Base64 decoding to exactly 32 bytes.
+/// Never echoes key material in error messages.
+pub fn validate_wg_key_b64(key: str, field_name: str) fails { CatalogError } {
+    if key.is_empty() {
+        fail cat_err("invalid $field_name: key is empty")
+    }
+    let decoded: Vec<u8> = try {
+        egress.util.base64_decode(key)?
+    } catch {
+        egress.util.UtilError { .. } => fail cat_err("invalid $field_name: invalid base64"),
+    }
+    if decoded.len() != 32u64 {
+        fail cat_err("invalid $field_name: expected 32-byte key, got ${decoded.len()} bytes")
+    }
+}
+
+/// Splits and validates a `"host:port"` or `"[ipv6]:port"` endpoint.
+pub fn split_host_port(value: str) -> egress.util.HostPort fails { CatalogError } {
+    try {
+        egress.util.split_host_port(value)?
+    } catch {
+        egress.util.UtilError { msg } => fail CatalogError { msg },
+    }
+}
+
+/// Reports whether `name` ends with `.conf` (ASCII case-insensitive).
+pub fn is_conf_name(name: str) -> bool {
+    egress.util.ends_with_ignore_ascii_case(name, ".conf") && name.len() > 5u64
+}
+
+/// Extracts the leaf filename from a `/` or `\` separated path without allocating.
+priv fn leaf_name_view(path: str) -> view str {
+    let bs: [u8] = path
+    let n: u64 = bs.len()
+    let i: u64 = n
+    while i > 0u64 {
+        let b: u8 = bs[i - 1u64]
+        if b == '/' || b == '\\' {
+            break
+        }
+        i -= 1u64
+    }
+    path[i..n]
+}
+
+/// Strips a trailing `.conf` (case-insensitive) from `name`.
+priv fn strip_conf_ext(name: str) -> str {
+    let leaf: view str = leaf_name_view(name)
+    if egress.util.ends_with_ignore_ascii_case(leaf, ".conf") && leaf.len() > 5u64 {
+        return leaf[0u64..leaf.len() - 5u64].clone()
+    }
+    leaf.to_owned()
+}
+
+/// Infers `(country, city)` from a WireGuard slot identifier:
+/// - `<cc>-<city>-<rest>` (e.g. `jp-tyo-wg-101` -> `("jp", "jp-tyo")`,
+///   `us-los_angeles-wg-001` -> `("us", "us-los-angeles")`), matching Rust `src/catalog.rs`.
+/// - `<cc><digits>` (e.g. `de1001` -> `("de", "")`), matching NordVPN server IDs.
+pub fn parse_location_from_id(id: str) -> (str, str) {
+    let bs: [u8] = id
+    let n: u64 = bs.len()
+    let d1: u64 = std.bytes.find_byte(bs, 0u64, n, '-')
+    if d1 < n {
+        let d2: u64 = std.bytes.find_byte(bs, d1 + 1u64, n, '-')
+        if d2 >= n {
+            return ("", "")
+        }
+        let cc: view str = id[0u64..d1]
+        let city: view str = id[d1 + 1u64..d2]
+        let cc_bs: [u8] = cc
+        let city_bs: [u8] = city
+        if cc_bs.len() != 2u64 {
+            return ("", "")
+        }
+        for i in 0u64..2u64 {
+            if cc_bs[i] < 'a' || cc_bs[i] > 'z' {
+                return ("", "")
+            }
+        }
+        if city_bs.is_empty() {
+            return ("", "")
+        }
+        for i in 0u64..city_bs.len() {
+            let b: u8 = city_bs[i]
+            let ok: bool = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+            if !ok {
+                return ("", "")
+            }
+        }
+        let city_owned: str = city.to_owned()
+        let city_norm: str = city_owned.replace("_", "-")
+        let label: str = "${cc.to_owned()}-$city_norm"
+        return (cc.to_owned(), move label)
+    }
+
+    // Fallback for compact `<cc><digits>` IDs (e.g. `de1001`, `us100`).
+    if n >= 3u64
+        && bs[0u64] >= 'a'
+        && bs[0u64] <= 'z'
+        && bs[1u64] >= 'a'
+        && bs[1u64] <= 'z'
+    {
+        let all_digits: bool = for i in 2u64..n {
+            if bs[i] < '0' || bs[i] > '9' {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_digits {
+            return (id[0u64..2u64].clone(), "")
+        }
+    }
+    ("", "")
+}
+
+priv fn parse_device_comment(line: str) -> Option<str> {
+    let bs: [u8] = line
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    while i < n && (bs[i] == '#' || bs[i] == ';') {
+        i += 1u64
+    }
+    let rest: view str = egress.util.trim_ascii_view(line[i..n])
+    let rbs: [u8] = rest
+    let colon: u64 = std.bytes.find_byte(rbs, 0u64, rbs.len(), ':')
+    if colon >= rbs.len() {
+        return .None
+    }
+    let k: view str = egress.util.trim_ascii_view(rest[0u64..colon])
+    if !egress.util.eq_ignore_ascii_case(k, "device") {
+        return .None
+    }
+    let v: view str = egress.util.trim_ascii_view(rest[colon + 1u64..rbs.len()])
+    if v.is_empty() {
+        return .None
+    }
+    .Some(v.to_owned())
+}
+
+priv fn split_list(value: str) -> Vec<str> {
+    let bs: [u8] = value
+    let n: u64 = bs.len()
+    let out: Vec<str> = []
+    let pos: u64 = 0u64
+    while pos < n {
+        while pos < n && (bs[pos] == ',' || bs[pos] == ' ' || bs[pos] == '\t') {
+            pos += 1u64
+        }
+        if pos >= n { break }
+        let start: u64 = pos
+        while pos < n && bs[pos] != ',' && bs[pos] != ' ' && bs[pos] != '\t' {
+            pos += 1u64
+        }
+        if pos > start {
+            out.push(value[start..pos].clone())
+        }
+    }
+    out
+}
+
+priv fn parse_u16_strict(value: str) -> Option<u16> {
+    let bs: [u8] = value
+    let n: u64 = bs.len()
+    if n == 0u64 || n > 5u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..n {
+        let b: u8 = bs[i]
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        if acc > 65535u64 { return .None }
+    }
+    .Some(acc.to_u16())
+}
+
+/// Validates a single IP or IP/prefix token and returns the host IP string (matching Rust `IpNet::addr()`).
+priv fn parse_addr_token(field: str) -> str fails { CatalogError } {
+    let bs: [u8] = field
+    let n: u64 = bs.len()
+    let slash: u64 = std.bytes.find_byte(bs, 0u64, n, '/')
+    if slash < n {
+        let ip_part: view str = field[0u64..slash]
+        let ip: std.sys.IpAddr = try {
+            std.sys.IpAddr.parse(ip_part)?
+        } catch {
+            std.Malformed { .. } => fail cat_err("invalid address \"$field\""),
+        }
+        let pfx_part: view str = field[slash + 1u64..n]
+        let .Some(pfx) = parse_u16_strict(pfx_part.to_owned()) else {
+            fail cat_err("invalid address \"$field\"")
+        }
+        let max_bits: u16 = match ip {
+            .V4(_) => 32u16,
+            .V6(_) => 128u16,
+        }
+        if pfx > max_bits {
+            fail cat_err("invalid address \"$field\"")
+        }
+        return ip.text()
+    }
+    let ip: std.sys.IpAddr = try {
+        std.sys.IpAddr.parse(field)?
+    } catch {
+        std.Malformed { .. } => fail cat_err("invalid address \"$field\""),
+    }
+    ip.text()
+}
+
+priv fn parse_addr_list(value: str) -> Vec<str> fails { CatalogError } {
+    let fields: Vec<str> = split_list(value)
+    let out: Vec<str> = Vec.with_capacity<str>(fields.len())
+    for field in fields {
+        out.push(parse_addr_token(field)?)
+    }
+    if out.is_empty() {
+        fail cat_err("no addresses in \"$value\"")
+    }
+    out
+}
+
+priv fn parse_allowed_ip_token(field: str) -> str fails { CatalogError } {
+    let bs: [u8] = field
+    let slash: u64 = std.bytes.find_byte(bs, 0u64, bs.len(), '/')
+    if slash < bs.len() {
+        let net: egress.netguard.IpNet = try {
+            egress.netguard.IpNet.parse(field)?
+        } catch {
+            egress.netguard.GuardError { .. } => {
+                fail cat_err("allowedips: invalid AllowedIPs entry \"$field\"")
+            }
+        }
+        return net.text()
+    }
+    let ip: std.sys.IpAddr = try {
+        std.sys.IpAddr.parse(field)?
+    } catch {
+        std.Malformed { .. } => fail cat_err("allowedips: invalid AllowedIPs entry \"$field\""),
+    }
+    egress.netguard.IpNet.from_ip(ip).text()
+}
+
+priv fn strip_inline_comment(v: str) -> view str {
+    let bs: [u8] = v
+    let n: u64 = bs.len()
+    let cut: u64 = n
+    for i in 0u64..n {
+        if bs[i] == '#' || bs[i] == ';' {
+            cut = i
+            break
+        }
+    }
+    egress.util.trim_ascii_view(v[0u64..cut])
+}
+
+priv fn set_interface_field(mut slot: Slot, key: str, value: str) fails { CatalogError } {
+    if key == "privatekey" {
+        slot.private_key = value.clone()
+    } else if key == "address" {
+        let addrs: Vec<str> = parse_addr_list(value)?
+        for a in move addrs {
+            slot.addresses.push(move a)
+        }
+    } else if key == "dns" {
+        let dns_list: Vec<str> = parse_addr_list(value)?
+        for d in move dns_list {
+            slot.dns.push(move d)
+        }
+    } else if key == "mtu" {
+        let .Some(mtu) = parse_u16_strict(value) else {
+            fail cat_err("mtu: invalid MTU \"$value\"")
+        }
+        if mtu < 576u16 {
+            fail cat_err("mtu: MTU $mtu out of range")
+        }
+        slot.mtu = mtu
+    }
+}
+
+priv fn set_peer_field(mut slot: Slot, key: str, value: str) fails { CatalogError } {
+    if key == "publickey" {
+        slot.public_key = value.clone()
+    } else if key == "presharedkey" {
+        if !value.is_empty() {
+            slot.preshared_key = value.clone()
+        }
+    } else if key == "endpoint" {
+        let _ = split_host_port(value)?
+        slot.endpoint = value.clone()
+    } else if key == "allowedips" {
+        let fields: Vec<str> = split_list(value)
+        for field in fields {
+            slot.allowed_ips.push(parse_allowed_ip_token(field)?)
+        }
+    } else if key == "persistentkeepalive" {
+        let .Some(ka) = parse_u16_strict(value) else {
+            fail cat_err("persistentkeepalive: invalid value \"$value\"")
+        }
+        slot.keepalive = ka
+    }
+}
+
+priv fn validate_slot(slot: Slot) fails { CatalogError } {
+    let problems: Vec<str> = []
+    if slot.id.is_empty() {
+        problems.push("empty slot id")
+    }
+    if slot.private_key.is_empty() {
+        problems.push("missing [Interface] PrivateKey")
+    }
+    if slot.addresses.is_empty() {
+        problems.push("missing [Interface] Address")
+    }
+    if slot.public_key.is_empty() {
+        problems.push("missing [Peer] PublicKey")
+    }
+    if slot.endpoint.is_empty() {
+        problems.push("missing [Peer] Endpoint")
+    }
+    if !problems.is_empty() {
+        fail cat_err(std.text.join(problems, "; "))
+    }
+    validate_wg_key_b64(slot.private_key, "[Interface] PrivateKey")?
+    validate_wg_key_b64(slot.public_key, "[Peer] PublicKey")?
+    if !slot.preshared_key.is_empty() {
+        validate_wg_key_b64(slot.preshared_key, "[Peer] PresharedKey")?
+    }
+}
+
+/// Parses a single `wg-quick`-style configuration file into a validated `Slot`.
+pub fn parse_conf(filename: str, content: str) -> Slot fails { CatalogError } {
+    let id: str = strip_conf_ext(filename)
+    let (country, city): (str, str) = parse_location_from_id(id)
+    let slot: Slot = Slot {
+        id: move id,
+        country: move country,
+        city: move city,
+        device: "",
+        private_key: "",
+        addresses: [],
+        dns: [],
+        public_key: "",
+        preshared_key: "",
+        endpoint: "",
+        allowed_ips: [],
+        mtu: DEFAULT_MTU,
+        keepalive: 0u16,
+        file: filename.clone(),
+    }
+
+    let section: str = ""
+    let lines: Vec<str> = content.lines()
+    for raw_line in lines {
+        let line_v: view str = egress.util.trim_ascii_view(raw_line)
+        if line_v.is_empty() {
+            continue
+        }
+        let lbs: [u8] = line_v
+        if lbs[0u64] == '#' || lbs[0u64] == ';' {
+            if slot.device.is_empty() {
+                if parse_device_comment(line_v.to_owned()) is .Some(dev) {
+                    slot.device = move dev
+                }
+            }
+            continue
+        }
+        if lbs[0u64] == '[' && lbs[lbs.len() - 1u64] == ']' {
+            let inner: view str = egress.util.trim_ascii_view(line_v[1u64..lbs.len() - 1u64])
+            section = egress.util.to_ascii_lower(inner.to_owned())
+            continue
+        }
+        let eq: u64 = std.bytes.find_byte(lbs, 0u64, lbs.len(), '=')
+        if eq >= lbs.len() {
+            fail cat_err("malformed line \"$line_v\"")
+        }
+        let k_v: view str = egress.util.trim_ascii_view(line_v[0u64..eq])
+        let key: str = egress.util.to_ascii_lower(k_v.to_owned())
+        let val_v: view str = strip_inline_comment(line_v[eq + 1u64..lbs.len()])
+        let value: str = val_v.to_owned()
+
+        if section == "interface" {
+            set_interface_field(mut slot, key, value)?
+        } else if section == "peer" {
+            set_peer_field(mut slot, key, value)?
+        }
+    }
+
+    validate_slot(slot)?
+    if slot.allowed_ips.is_empty() {
+        slot.allowed_ips.push("0.0.0.0/0")
+        slot.allowed_ips.push("::/0")
+    }
+    slot
+}
+
+/// Parses raw UTF-8 `.conf` bytes into a `Slot`.
+pub fn parse_conf_bytes(filename: str, raw: [u8]) -> Slot fails { CatalogError } {
+    let text: str = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => fail cat_err("invalid utf-8 in $filename"),
+    }
+    parse_conf(filename, text)?
+}
+
+/// Formats a `Slot` as valid `wg-quick`-compatible WireGuard `.conf` text.
+pub fn render_conf(slot: Slot) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(384u64)
+    if !slot.device.is_empty() {
+        out.push_str("# Device: ")
+        out.push_str(slot.device)
+        out.push_byte('\n')
+    }
+    out.push_str("[Interface]\nPrivateKey = ")
+    out.push_str(slot.private_key)
+    out.push_str("\nAddress = ")
+    for i in 0u64..slot.addresses.len() {
+        if i > 0u64 { out.push_str(", ") }
+        let a: view str = slot.addresses[i]
+        if a.contains("/") {
+            out.push_str(a)
+        } else if a.contains(":") {
+            out.push_str(a)
+            out.push_str("/128")
+        } else {
+            out.push_str(a)
+            out.push_str("/32")
+        }
+    }
+    out.push_byte('\n')
+    if !slot.dns.is_empty() {
+        out.push_str("DNS = ")
+        for i in 0u64..slot.dns.len() {
+            if i > 0u64 { out.push_str(", ") }
+            out.push_str(slot.dns[i])
+        }
+        out.push_byte('\n')
+    }
+    if slot.mtu > 0u16 {
+        out.push_str("MTU = ")
+        out.push_u64(slot.mtu.to_u64())
+        out.push_byte('\n')
+    }
+    out.push_str("\n[Peer]\nPublicKey = ")
+    out.push_str(slot.public_key)
+    out.push_byte('\n')
+    if !slot.preshared_key.is_empty() {
+        out.push_str("PresharedKey = ")
+        out.push_str(slot.preshared_key)
+        out.push_byte('\n')
+    }
+    out.push_str("AllowedIPs = ")
+    if slot.allowed_ips.is_empty() {
+        out.push_str("0.0.0.0/0, ::/0")
+    } else {
+        for i in 0u64..slot.allowed_ips.len() {
+            if i > 0u64 { out.push_str(", ") }
+            out.push_str(slot.allowed_ips[i])
+        }
+    }
+    out.push_str("\nEndpoint = ")
+    out.push_str(slot.endpoint)
+    out.push_byte('\n')
+    if slot.keepalive > 0u16 {
+        out.push_str("PersistentKeepalive = ")
+        out.push_u64(slot.keepalive.to_u64())
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Catalog Construction & Directory Loader
+// ---------------------------------------------------------------------------
+
+priv fn new_catalog(move slots: Vec<Slot>, source: str) -> Catalog fails { CatalogError } {
+    if slots.is_empty() {
+        fail cat_err("catalog: no .conf files found in $source")
+    }
+    slots.sort_by { a, b => std.Ord.cmp(a.id, b.id) }
+
+    let seen: Map<str, str> = Map.new()
+    let keys: Set<str> = Set.new()
+    let dev_set: Set<str> = Set.new()
+    for s in slots {
+        if seen.get_view_str(s.id) is .Some(prev) {
+            fail cat_err("catalog: duplicate slot id \"${s.id}\" ($prev and ${s.file})")
+        }
+        seen.insert(s.id.clone(), s.file.clone())
+        let _ = keys.insert(s.private_key.clone())
+        if !s.device.is_empty() {
+            let _ = dev_set.insert(s.device.clone())
+        }
+    }
+    let devices: Vec<str> = Vec.with_capacity<str>(dev_set.len())
+    for d in dev_set.items_view() {
+        devices.push(d.clone())
+    }
+    devices.sort()
+
+    Catalog {
+        distinct_keys: keys.len(),
+        devices: move devices,
+        slots: move slots,
+    }
+}
+
+/// Parses every `*.conf` directly inside `dir` in deterministic sorted order.
+pub fn load_dir(dir: str) -> Catalog needs { std.sys.Fs } fails { CatalogError } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail cat_err("catalog: read dir $dir: $kind"),
+    }
+    entries.sort_by { a, b => std.Ord.cmp(a.name, b.name) }
+
+    let slots: Vec<Slot> = []
+    for ent in entries {
+        if ent.kind is .Dir {
+            continue
+        }
+        if !is_conf_name(ent.name) {
+            continue
+        }
+        let full_path: str = std.path.join(dir, ent.name)
+        let raw: Vec<u8> = try {
+            std.sys.Fs.read(full_path)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail cat_err("catalog: read $full_path: $kind"),
+        }
+        let slot: Slot = try {
+            parse_conf_bytes(ent.name, raw.view_of())?
+        } catch {
+            CatalogError { msg } => fail cat_err("catalog: parse $full_path: $msg"),
+        }
+        slot.file = move full_path
+        slots.push(move slot)
+    }
+    new_catalog(move slots, dir)?
+}
+
+// ---------------------------------------------------------------------------
+// Pure Blood ZIP Central Directory Reader (`load_zip` / `extract_zip`)
+// ---------------------------------------------------------------------------
+
+/// Decompressed `.conf` member extracted from a `.zip` archive.
+pub struct ZipConfMember {
+    pub member_name: str,
+    pub base_name: str,
+    pub data: Vec<u8>,
+}
+
+@inline
+priv fn read_u16_le(buf: [u8], off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1u64].to_u16() << 8u16)
+}
+
+@inline
+priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+/// Validates a ZIP member name against path traversal, absolute paths, and NUL bytes,
+/// returning the safe leaf `.conf` filename.
+priv fn validate_zip_member_name(member_name: str) -> str fails { CatalogError } {
+    let bs: [u8] = member_name
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        fail cat_err("catalog: refusing empty zip member name")
+    }
+    if bs[0u64] == '/' || bs[0u64] == '\\' {
+        fail cat_err("catalog: refusing suspicious member name \"$member_name\"")
+    }
+    // Reject Windows drive prefix like `C:...` and any NUL byte.
+    if n >= 2u64 && bs[1u64] == ':' {
+        fail cat_err("catalog: refusing suspicious member name \"$member_name\"")
+    }
+    for i in 0u64..n {
+        if bs[i] == 0u8 {
+            fail cat_err("catalog: refusing suspicious member name \"$member_name\"")
+        }
+    }
+    // Reject any `..` path segment separated by `/` or `\`.
+    let seg_start: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos <= n {
+        if pos == n || bs[pos] == '/' || bs[pos] == '\\' {
+            let seg_len: u64 = pos - seg_start
+            if seg_len == 2u64 && bs[seg_start] == '.' && bs[seg_start + 1u64] == '.' {
+                fail cat_err("catalog: refusing suspicious member name \"$member_name\"")
+            }
+            seg_start = pos + 1u64
+        }
+        pos += 1u64
+    }
+
+    let base_v: view str = leaf_name_view(member_name)
+    if base_v.is_empty() || base_v == "." || base_v == ".." {
+        fail cat_err("catalog: refusing suspicious member name \"$member_name\"")
+    }
+    base_v.to_owned()
+}
+
+/// Scans backwards from EOF (up to 65557 bytes) for a valid End of Central Directory record.
+priv fn find_eocd(raw: [u8]) -> u64 fails { CatalogError } {
+    let n: u64 = raw.len()
+    if n < 22u64 {
+        fail cat_err("catalog: zip archive is too short")
+    }
+    let min_pos: u64 = if n > MAX_EOCD_SEARCH_BYTES { n - MAX_EOCD_SEARCH_BYTES } else { 0u64 }
+    let pos: u64 = n - 22u64
+    loop {
+        if read_u32_le(raw, pos) == ZIP_SIG_EOCD {
+            let comment_len: u64 = read_u16_le(raw, pos + 20u64).to_u64()
+            if pos + 22u64 + comment_len == n {
+                return pos
+            }
+        }
+        if pos == min_pos {
+            break
+        }
+        pos -= 1u64
+    }
+    fail cat_err("catalog: invalid zip archive (missing end of central directory)")
+}
+
+/// Parses all `*.conf` members from an in-memory `.zip` archive using Central Directory metadata,
+/// enforcing per-file (`256 KiB`) and total (`64 MiB`) caps, CRC-32 verification, and path-traversal guards.
+pub fn parse_zip_bytes(raw: [u8], source_label: str) -> Vec<ZipConfMember> needs { egress.native.CoreNative } fails { CatalogError } {
+    let eocd_pos: u64 = find_eocd(raw)?
+    let disk_num: u16 = read_u16_le(raw, eocd_pos + 4u64)
+    let cd_disk: u16 = read_u16_le(raw, eocd_pos + 6u64)
+    let total_entries: u64 = read_u16_le(raw, eocd_pos + 10u64).to_u64()
+    let cd_size: u64 = read_u32_le(raw, eocd_pos + 12u64).to_u64()
+    let cd_offset: u64 = read_u32_le(raw, eocd_pos + 16u64).to_u64()
+
+    if disk_num != 0u16 || cd_disk != 0u16 {
+        fail cat_err("catalog: multi-disk zip archives are not supported ($source_label)")
+    }
+    if total_entries == 0xffffu64 || cd_size == 0xffff_ffffu64 || cd_offset == 0xffff_ffffu64 {
+        fail cat_err("catalog: zip64 archives are not supported ($source_label)")
+    }
+    if cd_offset > eocd_pos || cd_size > eocd_pos - cd_offset {
+        fail cat_err("catalog: corrupt zip central directory bounds ($source_label)")
+    }
+
+    let cd_end: u64 = cd_offset + cd_size
+    let off: u64 = cd_offset
+    let total_extracted: u64 = 0u64
+    let members: Vec<ZipConfMember> = []
+
+    for i in 0u64..total_entries {
+        if off + 46u64 > cd_end {
+            fail cat_err("catalog: zip central directory truncated at entry #$i")
+        }
+        if read_u32_le(raw, off) != ZIP_SIG_CDFH {
+            fail cat_err("catalog: invalid zip central directory signature at entry #$i")
+        }
+        let flags: u16 = read_u16_le(raw, off + 8u64)
+        let method: u16 = read_u16_le(raw, off + 10u64)
+        let expected_crc: u32 = read_u32_le(raw, off + 16u64)
+        let comp_size: u64 = read_u32_le(raw, off + 20u64).to_u64()
+        let uncomp_size: u64 = read_u32_le(raw, off + 24u64).to_u64()
+        let name_len: u64 = read_u16_le(raw, off + 28u64).to_u64()
+        let extra_len: u64 = read_u16_le(raw, off + 30u64).to_u64()
+        let comment_len: u64 = read_u16_le(raw, off + 32u64).to_u64()
+        let local_off: u64 = read_u32_le(raw, off + 42u64).to_u64()
+
+        let header_end: u64 = off + 46u64
+        if name_len > cd_end - header_end
+            || extra_len > cd_end - header_end - name_len
+            || comment_len > cd_end - header_end - name_len - extra_len
+        {
+            fail cat_err("catalog: zip central directory entry #$i overflows bounds")
+        }
+
+        let member_name: str = try {
+            std.text.from_utf8_slice(raw[header_end..header_end + name_len])?
+        } catch {
+            std.Malformed { .. } => fail cat_err("catalog: zip member #$i has invalid UTF-8 name"),
+        }
+        off = header_end + name_len + extra_len + comment_len
+
+        // Skip directory entries and non-.conf entries.
+        if member_name.ends_with("/") || !is_conf_name(member_name) {
+            continue
+        }
+
+        if (flags & 1u16) != 0u16 {
+            fail cat_err("catalog: encrypted zip member \"$member_name\" is not supported")
+        }
+
+        let base_name: str = validate_zip_member_name(member_name)?
+
+        if uncomp_size > MAX_ZIP_ENTRY_BYTES {
+            fail cat_err("catalog: zip member \"$member_name\" exceeds per-file size cap")
+        }
+        if uncomp_size > MAX_ZIP_TOTAL_BYTES || total_extracted > MAX_ZIP_TOTAL_BYTES - uncomp_size {
+            fail cat_err("catalog: zip archive exceeds total extracted size cap")
+        }
+
+        // Read Local File Header.
+        if local_off > cd_offset || cd_offset - local_off < 30u64 {
+            fail cat_err("catalog: zip local header out of bounds for \"$member_name\"")
+        }
+        if read_u32_le(raw, local_off) != ZIP_SIG_LFH {
+            fail cat_err("catalog: invalid zip local header signature for \"$member_name\"")
+        }
+        let lfh_name_len: u64 = read_u16_le(raw, local_off + 26u64).to_u64()
+        let lfh_extra_len: u64 = read_u16_le(raw, local_off + 28u64).to_u64()
+        let lfh_body_avail: u64 = cd_offset - (local_off + 30u64)
+        if lfh_name_len > lfh_body_avail || lfh_extra_len > lfh_body_avail - lfh_name_len {
+            fail cat_err("catalog: zip local header overflows bounds for \"$member_name\"")
+        }
+        let data_start: u64 = local_off + 30u64 + lfh_name_len + lfh_extra_len
+        if comp_size > cd_offset - data_start {
+            fail cat_err("catalog: zip compressed payload out of bounds for \"$member_name\"")
+        }
+        let comp_slice: [u8] = raw[data_start..data_start + comp_size]
+
+        let payload: Vec<u8> = if method == 0u16 {
+            if comp_size != uncomp_size {
+                fail cat_err("catalog: stored zip size mismatch for \"$member_name\"")
+            }
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(comp_size)
+            buf.push_bytes(comp_slice)
+            std.bytes.Bytes.into_vec(move buf)
+        } else if method == 8u16 {
+            let inflated: Vec<u8> = try {
+                egress.native.zlib_inflate_raw(comp_slice, MAX_ZIP_ENTRY_BYTES)?
+            } catch {
+                egress.native.NativeError { msg } => {
+                    fail cat_err("catalog: deflate inflate failed for \"$member_name\": $msg")
+                }
+            }
+            if inflated.len() != uncomp_size {
+                fail cat_err("catalog: inflated size mismatch for \"$member_name\"")
+            }
+            move inflated
+        } else {
+            fail cat_err("catalog: unsupported zip compression method $method for \"$member_name\"")
+        }
+
+        let actual_crc: u32 = egress.native.crc32(payload.view_of())
+        if actual_crc != expected_crc {
+            fail cat_err("catalog: crc32 mismatch for \"$member_name\"")
+        }
+
+        total_extracted += uncomp_size
+        members.push(ZipConfMember {
+            member_name: move member_name,
+            base_name: move base_name,
+            data: move payload,
+        })
+    }
+
+    members
+}
+
+/// Parses every `*.conf` member of a `.zip` archive at any depth.
+pub fn load_zip(zip_path: str) -> Catalog needs { std.sys.Fs, egress.native.CoreNative } fails { CatalogError } {
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(zip_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail cat_err("catalog: open zip $zip_path: $kind"),
+    }
+    let members: Vec<ZipConfMember> = parse_zip_bytes(raw.view_of(), zip_path)?
+    let slots: Vec<Slot> = Vec.with_capacity<Slot>(members.len())
+    for m in move members {
+        let ZipConfMember { member_name, base_name, data } = move m
+        let slot: Slot = try {
+            parse_conf_bytes(base_name, data.view_of())?
+        } catch {
+            CatalogError { msg } => fail cat_err("catalog: parse $member_name: $msg"),
+        }
+        slot.file = move member_name
+        slots.push(move slot)
+    }
+    new_catalog(move slots, zip_path)?
+}
+
+/// Extracts every `*.conf` member from `zip_path` into `dest_dir` with `0700`/`0600` permissions,
+/// rejecting symlinks, path traversal, CRC mismatches, and malformed `.conf` files.
+pub fn extract_zip(zip_path: str, dest_dir: str) -> u64 needs { std.sys.Fs, egress.native.CoreNative } fails { CatalogError } {
+    if dest_dir.is_empty() {
+        fail cat_err("catalog: destination directory is empty")
+    }
+    if egress.native.is_symlink(dest_dir) == 1i32 {
+        fail cat_err("catalog: refusing symlink destination directory $dest_dir")
+    }
+
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(zip_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail cat_err("catalog: open zip $zip_path: $kind"),
+    }
+    let members: Vec<ZipConfMember> = parse_zip_bytes(raw.view_of(), zip_path)?
+
+    if !egress.native.mkdir_private_all(dest_dir, 0o700u32) {
+        fail cat_err("catalog: create $dest_dir failed")
+    }
+    if egress.native.is_symlink(dest_dir) == 1i32 {
+        fail cat_err("catalog: refusing symlink destination directory $dest_dir")
+    }
+    let _ = egress.native.chmod(dest_dir, 0o700u32)
+
+    let written: u64 = 0u64
+    for m in move members {
+        let ZipConfMember { member_name, base_name, data } = move m
+        let _ = try {
+            parse_conf_bytes(base_name, data.view_of())?
+        } catch {
+            CatalogError { msg } => fail cat_err("catalog: parse $member_name: $msg"),
+        }
+        let dest: str = std.path.join(dest_dir, base_name)
+        if egress.native.is_symlink(dest) == 1i32 {
+            fail cat_err("catalog: refusing to overwrite symlink $dest")
+        }
+        if !egress.native.write_file_mode(dest, data.view_of(), 0o600u32) {
+            fail cat_err("catalog: write $base_name failed")
+        }
+        written += 1u64
+    }
+
+    if written == 0u64 {
+        fail cat_err("catalog: $zip_path contains no .conf members")
+    }
+    written
+}
+
+/// Loads a catalog from either a directory of `.conf` files or a `.zip` archive.
+pub fn load(path: str) -> Catalog needs { std.sys.Fs, egress.native.CoreNative } fails { CatalogError } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail cat_err("catalog: stat $path: $kind"),
+    }
+    let eff_kind: std.sys.FileKind = if st.kind is .Symlink {
+        let resolved: str = try {
+            std.sys.Fs.resolve(path)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail cat_err("catalog: stat $path: $kind"),
+        }
+        let rst: std.sys.Stat = try {
+            std.sys.Fs.stat(resolved)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail cat_err("catalog: stat $path: $kind"),
+        }
+        rst.kind
+    } else {
+        st.kind
+    }
+
+    if eff_kind is .Dir {
+        return load_dir(path)?
+    }
+    if egress.util.ends_with_ignore_ascii_case(path, ".zip") {
+        return load_zip(path)?
+    }
+    fail cat_err("catalog: $path is neither a directory nor a .zip archive")
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv struct TestZipEntry {
+    name: str,
+    method: u16,
+    crc: u32,
+    uncomp_len: u64,
+    comp_data: Vec<u8>,
+}
+
+priv fn build_test_zip(entries: [TestZipEntry]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cd: std.bytes.Bytes = std.bytes.Bytes.new()
+    let count: u16 = entries.len().to_u16()
+
+    for ent in entries {
+        let local_off: u32 = out.len().to_u32()
+        let name_bs: [u8] = ent.name
+        let comp_len: u32 = ent.comp_data.len().to_u32()
+
+        // Local File Header
+        out.push_u32_le(ZIP_SIG_LFH)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(ent.method)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(ent.crc)
+        out.push_u32_le(comp_len)
+        out.push_u32_le(ent.uncomp_len.to_u32())
+        out.push_u16_le(name_bs.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_bytes(name_bs)
+        out.push_bytes(ent.comp_data.view_of())
+
+        // Central Directory File Header
+        cd.push_u32_le(ZIP_SIG_CDFH)
+        cd.push_u16_le(20u16)
+        cd.push_u16_le(20u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(ent.method)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u32_le(ent.crc)
+        cd.push_u32_le(comp_len)
+        cd.push_u32_le(ent.uncomp_len.to_u32())
+        cd.push_u16_le(name_bs.len().to_u16())
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u32_le(0u32)
+        cd.push_u32_le(local_off)
+        cd.push_bytes(name_bs)
+    }
+
+    let cd_offset: u32 = out.len().to_u32()
+    let cd_size: u32 = cd.len().to_u32()
+    out.push_bytes(cd.view_of())
+
+    // End of Central Directory
+    out.push_u32_le(ZIP_SIG_EOCD)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(count)
+    out.push_u16_le(count)
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_offset)
+    out.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "parses standard mullvad conf (Rust parity)" {
+    let raw: str = """
+# Device: Test Device
+[Interface]
+PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+Address = 10.64.0.2/32, fc00:bbbb::2/128
+DNS = 10.64.0.1
+
+[Peer]
+PublicKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=
+AllowedIPs = 0.0.0.0/0, ::/0
+Endpoint = 198.51.100.1:51820
+PersistentKeepalive = 25
+"""
+    let slot: Slot = parse_conf("us-los_angeles-wg-001.conf", raw)?
+    assert slot.id == "us-los_angeles-wg-001"
+    assert slot.country == "us"
+    assert slot.city == "us-los-angeles"
+    assert slot.device == "Test Device"
+    assert slot.addresses.len() == 2u64
+    assert slot.addresses[0] == "10.64.0.2"
+    assert slot.addresses[1] == "fc00:bbbb::2"
+    assert slot.dns.len() == 1u64 && slot.dns[0] == "10.64.0.1"
+    assert slot.mtu == DEFAULT_MTU
+    assert slot.keepalive == 25u16
+    assert slot.endpoint_host() == "198.51.100.1"
+    assert slot.allowed_ips.len() == 2u64
+
+    // Round-trip render_conf -> parse_conf preserves every field.
+    let rendered: str = render_conf(slot)
+    let reparsed: Slot = parse_conf("us-los_angeles-wg-001.conf", rendered)?
+    assert reparsed.id == slot.id
+    assert reparsed.private_key == slot.private_key
+    assert reparsed.public_key == slot.public_key
+    assert reparsed.endpoint == slot.endpoint
+    assert reparsed.mtu == slot.mtu
+    assert reparsed.keepalive == slot.keepalive
+    assert reparsed.addresses == slot.addresses
+}
+
+test "parse_location_from_id handles mullvad, nordvpn, and custom names" {
+    let (c1, ct1) = parse_location_from_id("jp-tyo-wg-101")
+    assert c1 == "jp" && ct1 == "jp-tyo"
+    let (c2, ct2) = parse_location_from_id("us-los_angeles-wg-001")
+    assert c2 == "us" && ct2 == "us-los-angeles"
+    let (c3, ct3) = parse_location_from_id("de1001")
+    assert c3 == "de" && ct3 == ""
+    let (c4, ct4) = parse_location_from_id("custom-node")
+    assert c4 == "" && ct4 == ""
+}
+
+test "parse_conf rejects bad keys without leaking secret material" {
+    let bad_secret: str = "SUPER_SECRET_INVALID_KEY_VALUE"
+    let raw: str = """
+[Interface]
+PrivateKey = SUPER_SECRET_INVALID_KEY_VALUE
+Address = 10.64.0.2/32
+[Peer]
+PublicKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=
+Endpoint = 198.51.100.1:51820
+"""
+    match (try parse_conf("jp-tyo-wg-101.conf", raw)) {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert !e.msg.contains(bad_secret)
+        }
+    }
+}
+
+test "load_dir sorts slots, deduplicates countries/cities, and detects duplicate IDs on MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/wg")?
+        let conf_a: str = """
+# Device: Alpha
+[Interface]
+PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+Address = 10.64.0.2/32
+[Peer]
+PublicKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=
+Endpoint = 198.51.100.1:51820
+"""
+        let conf_b: str = """
+# Device: Beta
+[Interface]
+PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+Address = 10.64.0.3/32
+[Peer]
+PublicKey = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=
+Endpoint = 198.51.100.2:51820
+"""
+        std.sys.write_text("/wg/us-lax-wg-002.conf", conf_a)?
+        std.sys.write_text("/wg/jp-tyo-wg-101.conf", conf_b)?
+        std.sys.write_text("/wg/README.txt", "ignored")?
+
+        let cat: Catalog = load_dir("/wg")?
+        assert cat.len() == 2u64
+        assert !cat.is_empty()
+        assert cat.slots[0].id == "jp-tyo-wg-101"
+        assert cat.slots[1].id == "us-lax-wg-002"
+        assert cat.distinct_keys == 1u64
+        let want_countries: Vec<str> = ["jp", "us"]
+        let want_cities: Vec<str> = ["jp-tyo", "us-lax"]
+        assert cat.countries() == want_countries
+        assert cat.cities() == want_cities
+        assert cat.by_id("jp-tyo-wg-101") is .Some(found) && found.country == "jp"
+        assert cat.by_id("missing") is .None
+    }
+}
+
+test "load_zip and extract_zip handle Stored and Deflate entries, CRC32, traversal, and 0700/0600 modes" {
+    provide { std.sys.Host } {
+        provide { egress.native.CoreNative } {
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("ge-cat-zip-")?
+            defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+            let stored_conf: str = """
+# Device: Stored Device
+[Interface]
+PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+Address = 10.64.0.2/32
+[Peer]
+PublicKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=
+Endpoint = 198.51.100.1:51820
+"""
+            let stored_bytes: Vec<u8> = std.bytes.of_str(stored_conf)
+            let stored_len: u64 = stored_bytes.len()
+            let stored_crc: u32 = egress.native.crc32(stored_bytes.view_of())
+
+            // Precomputed raw-deflate stream (wbits=-15) for valid 254-byte `.conf`, crc=0x42b0f0cc.
+            let deflate_bytes: Vec<u8> = [
+                0x53u8, 0x56u8, 0x70u8, 0x49u8, 0x2du8, 0xcbu8, 0x4cu8, 0x4eu8,
+                0xb5u8, 0x52u8, 0x88u8, 0xcau8, 0x2cu8, 0x80u8, 0xb2u8, 0xb9u8,
+                0xa2u8, 0x3du8, 0xf3u8, 0x4au8, 0x52u8, 0x8bu8, 0xd2u8, 0x12u8,
+                0x93u8, 0x53u8, 0x63u8, 0xb9u8, 0x02u8, 0x8au8, 0x32u8, 0xcbu8,
+                0x12u8, 0x4bu8, 0x52u8, 0xbdu8, 0x53u8, 0x2bu8, 0x15u8, 0x6cu8,
+                0x15u8, 0x1cu8, 0x89u8, 0x07u8, 0xb6u8, 0x5cu8, 0x8eu8, 0x29u8,
+                0x29u8, 0x45u8, 0xa9u8, 0xc5u8, 0xc5u8, 0x40u8, 0x6du8, 0x86u8,
+                0x06u8, 0x7au8, 0x66u8, 0x26u8, 0x7au8, 0x06u8, 0x7au8, 0x46u8,
+                0xfau8, 0xc6u8, 0x46u8, 0x5cu8, 0x2eu8, 0x7eu8, 0xc1u8, 0x48u8,
+                0x42u8, 0x86u8, 0x5cu8, 0x5cu8, 0xd1u8, 0x01u8, 0xa9u8, 0xa9u8,
+                0x45u8, 0x40u8, 0x8bu8, 0x4au8, 0x93u8, 0x72u8, 0x32u8, 0x93u8,
+                0xa1u8, 0xf6u8, 0x04u8, 0xbau8, 0x3au8, 0x11u8, 0x89u8, 0x81u8,
+                0xf6u8, 0xe4u8, 0xe4u8, 0xe4u8, 0x97u8, 0xa7u8, 0xa6u8, 0x78u8,
+                0x06u8, 0x80u8, 0xacu8, 0x32u8, 0xd0u8, 0x03u8, 0x43u8, 0x7du8,
+                0x03u8, 0x1du8, 0x05u8, 0x2bu8, 0x2bu8, 0x7du8, 0x03u8, 0x2eu8,
+                0xd7u8, 0xbcu8, 0x94u8, 0x82u8, 0xfcu8, 0xccu8, 0xbcu8, 0x12u8,
+                0x90u8, 0x95u8, 0x96u8, 0x16u8, 0x7au8, 0xa6u8, 0x86u8, 0x7au8,
+                0x86u8, 0x06u8, 0x06u8, 0x7au8, 0x96u8, 0x56u8, 0xa6u8, 0x86u8,
+                0x16u8, 0x46u8, 0x06u8, 0x5cu8, 0x00u8,
+            ]
+
+            let zip_entries: Vec<TestZipEntry> = []
+            zip_entries.push(TestZipEntry {
+                name: "nested/us-lax-wg-001.conf",
+                method: 0u16,
+                crc: stored_crc,
+                uncomp_len: stored_len,
+                comp_data: move stored_bytes,
+            })
+            zip_entries.push(TestZipEntry {
+                name: "nested/jp-tyo-wg-101.conf",
+                method: 8u16,
+                crc: 0x42b0_f0ccu32,
+                uncomp_len: 254u64,
+                comp_data: move deflate_bytes,
+            })
+            let zip_bytes: Vec<u8> = build_test_zip(zip_entries.view_of())
+
+            let zip_path: str = tmp.join("bundle.zip")?
+            std.sys.Fs.write(zip_path, zip_bytes)?
+
+            let cat: Catalog = load(zip_path)?
+            assert cat.len() == 2u64
+            assert cat.slots[0].id == "jp-tyo-wg-101" && cat.slots[0].device == "Zip Device"
+            assert cat.slots[1].id == "us-lax-wg-001" && cat.slots[1].device == "Stored Device"
+
+            let dest_dir: str = tmp.join("extracted")?
+            let count: u64 = extract_zip(zip_path, dest_dir)?
+            assert count == 2u64
+            assert egress.native.stat_mode(dest_dir) is .Some(dm) && (dm & 0o777u32) == 0o700u32
+            let f1: str = std.path.join(dest_dir, "jp-tyo-wg-101.conf")
+            assert egress.native.stat_mode(f1) is .Some(fm) && (fm & 0o777u32) == 0o600u32
+
+            // Path traversal archive is rejected.
+            let bad_bytes: Vec<u8> = std.bytes.of_str(stored_conf)
+            let bad_len: u64 = bad_bytes.len()
+            let bad_crc: u32 = egress.native.crc32(bad_bytes.view_of())
+            let trav_entries: Vec<TestZipEntry> = []
+            trav_entries.push(TestZipEntry {
+                name: "../evil-wg-001.conf",
+                method: 0u16,
+                crc: bad_crc,
+                uncomp_len: bad_len,
+                comp_data: move bad_bytes,
+            })
+            let trav_zip: Vec<u8> = build_test_zip(trav_entries.view_of())
+            assert (try parse_zip_bytes(trav_zip.view_of(), "trav.zip")).is_err()
+
+            // CRC32 mismatch is rejected.
+            let crc_bytes: Vec<u8> = std.bytes.of_str(stored_conf)
+            let crc_len: u64 = crc_bytes.len()
+            let crc_entries: Vec<TestZipEntry> = []
+            crc_entries.push(TestZipEntry {
+                name: "us-lax-wg-001.conf",
+                method: 0u16,
+                crc: bad_crc ^ 1u32,
+                uncomp_len: crc_len,
+                comp_data: move crc_bytes,
+            })
+            let bad_crc_zip: Vec<u8> = build_test_zip(crc_entries.view_of())
+            assert (try parse_zip_bytes(bad_crc_zip.view_of(), "crc.zip")).is_err()
+        }
+    }
+}

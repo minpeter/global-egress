@@ -1,0 +1,618 @@
+/// Destination CIDR denylist, port allowlist, IP CIDR matching, and client ACL helper.
+/// Exact port of Rust `src/netguard.rs` plus `IpNet` and `IpAllowlist` (`egress.netguard`).
+///
+/// Exports:
+/// - `DEFAULT_DENIED_CIDRS: [str; 17]` (12 IPv4 + 5 IPv6)
+/// - `GuardError { pub msg: str }`
+/// - `IpNet` (`V4`, `V6`) with `IpNet.parse`, `IpNet.from_ip`, `IpNet.contains`, `IpNet.text`, `std.Show`
+/// - `unmap_ip(addr: std.sys.IpAddr) -> std.sys.IpAddr` (`::ffff:0:0/96` -> IPv4)
+/// - `is_loopback(addr: std.sys.IpAddr) -> bool` (unmaps IPv4-mapped IPv6 first)
+/// - `Guard` with `Guard.default_guard`, `Guard.new`, `Guard.check_port`, `Guard.check_addr`,
+///   `Guard.check_host`, `Guard.check_resolved`
+/// - `IpAllowlist` with `IpAllowlist.new`, `IpAllowlist.from_nets`, `IpAllowlist.is_empty`,
+///   `IpAllowlist.len`, `IpAllowlist.allows_proxy_client`, `IpAllowlist.allows_control_client`
+namespace egress.netguard
+
+/// Default destination ranges refused unless overridden by config (12 IPv4 + 5 IPv6).
+pub const DEFAULT_DENIED_CIDRS: [str; 17] = [
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.0.0.0/24",
+    "192.168.0.0/16",
+    "198.18.0.0/15",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+    "255.255.255.255/32",
+    "::/128",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+    "ff00::/8",
+]
+
+/// Error returned when a destination fails netguard checks or CIDR/port config is invalid.
+@derive(Eq, Show)
+pub struct GuardError {
+    pub msg: str,
+}
+
+/// Normalized (host-bits truncated) IPv4 or IPv6 CIDR prefix with precomputed bitmask.
+@derive(Copy, Eq, Ord, Hash)
+pub enum IpNet {
+    V4 { addr: u32, mask: u32, prefix_len: u8 },
+    V6 { hi: u64, lo: u64, mask_hi: u64, mask_lo: u64, prefix_len: u8 },
+}
+
+@inline
+priv fn v4_mask(prefix_len: u8) -> u32 {
+    if prefix_len == 0u8 {
+        0u32
+    } else if prefix_len >= 32u8 {
+        0xffff_ffffu32
+    } else {
+        0xffff_ffffu32 << (32u8 - prefix_len).to_u32()
+    }
+}
+
+@inline
+priv fn v6_mask(prefix_len: u8) -> (u64, u64) {
+    if prefix_len == 0u8 {
+        (0u64, 0u64)
+    } else if prefix_len < 64u8 {
+        (0xffff_ffff_ffff_ffffu64 << (64u8 - prefix_len).to_u64(), 0u64)
+    } else if prefix_len == 64u8 {
+        (0xffff_ffff_ffff_ffffu64, 0u64)
+    } else if prefix_len < 128u8 {
+        (0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_ffffu64 << (128u8 - prefix_len).to_u64())
+    } else {
+        (0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_ffffu64)
+    }
+}
+
+/// Parses a CIDR prefix length (`0..=max_bits`), rejecting empty, signs, non-digits, and overflow.
+priv fn parse_prefix_len(bs: [u8], max_bits: u8) -> u8 fails { GuardError } {
+    let n: u64 = bs.len()
+    if n == 0 || n > 3 {
+        fail GuardError { msg: "invalid CIDR prefix length" }
+    }
+    let acc: u64 = 0
+    for i in 0..n {
+        let b: u8 = bs[i]
+        if b < '0' || b > '9' {
+            fail GuardError { msg: "invalid CIDR prefix length" }
+        }
+        acc = acc * 10 + (b - '0').to_u64()
+    }
+    if acc > max_bits.to_u64() {
+        fail GuardError { msg: "CIDR prefix length out of range" }
+    }
+    acc.to_u8()
+}
+
+/// Constructs a host `/32` or `/128` `IpNet` from a bare `IpAddr`.
+pub fn IpNet.from_ip(ip: std.sys.IpAddr) -> IpNet {
+    match ip {
+        .V4(v4) => .V4 { addr: v4.bits(), mask: 0xffff_ffffu32, prefix_len: 32u8 },
+        .V6(v6) => .V6 {
+            hi: v6.hi,
+            lo: v6.lo,
+            mask_hi: 0xffff_ffff_ffff_ffffu64,
+            mask_lo: 0xffff_ffff_ffff_ffffu64,
+            prefix_len: 128u8,
+        },
+    }
+}
+
+/// Parses an IPv4 or IPv6 CIDR literal (`"10.0.0.0/8"`, `"fc00::/7"`) and truncates host bits.
+pub fn IpNet.parse(raw: str) -> IpNet fails { GuardError } {
+    let bs: [u8] = raw
+    let n: u64 = bs.len()
+    let slash: u64 = std.bytes.find_byte(bs, 0, n, '/')
+    if slash == 0 || slash >= n {
+        fail GuardError { msg: "netguard: invalid CIDR \"$raw\"" }
+    }
+    let ip: std.sys.IpAddr = try {
+        std.sys.IpAddr.parse_bytes(bs[0..slash])?
+    } catch {
+        std.Malformed { .. } => fail GuardError { msg: "netguard: invalid CIDR \"$raw\"" },
+    }
+    let pfx_bs: [u8] = bs[slash + 1..n]
+    match ip {
+        .V4(v4) => {
+            let pfx: u8 = try {
+                parse_prefix_len(pfx_bs, 32u8)?
+            } catch {
+                GuardError { .. } => fail GuardError { msg: "netguard: invalid CIDR \"$raw\"" },
+            }
+            let mask: u32 = v4_mask(pfx)
+            .V4 { addr: v4.bits() & mask, mask, prefix_len: pfx }
+        }
+        .V6(v6) => {
+            let pfx: u8 = try {
+                parse_prefix_len(pfx_bs, 128u8)?
+            } catch {
+                GuardError { .. } => fail GuardError { msg: "netguard: invalid CIDR \"$raw\"" },
+            }
+            let (mhi, mlo): (u64, u64) = v6_mask(pfx)
+            .V6 { hi: v6.hi & mhi, lo: v6.lo & mlo, mask_hi: mhi, mask_lo: mlo, prefix_len: pfx }
+        }
+    }
+}
+
+/// Reports whether `net` contains `ip` (matching address families strictly).
+@inline
+pub fn IpNet.contains(net: IpNet, ip: std.sys.IpAddr) -> bool {
+    match net {
+        .V4 { addr, mask, .. } => {
+            if ip is .V4(v4) { (v4.bits() & mask) == addr } else { false }
+        }
+        .V6 { hi, lo, mask_hi, mask_lo, .. } => {
+            if ip is .V6(v6) {
+                (v6.hi & mask_hi) == hi && (v6.lo & mask_lo) == lo
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Formats `net` as canonical `"<ip>/<prefix_len>"`.
+pub fn IpNet.text(net: IpNet) -> str {
+    match net {
+        .V4 { addr, prefix_len, .. } => {
+            let ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_bits(addr)
+            "$ip/$prefix_len"
+        }
+        .V6 { hi, lo, prefix_len, .. } => {
+            let ip: std.sys.Ipv6Addr = std.sys.Ipv6Addr { hi, lo }
+            "$ip/$prefix_len"
+        }
+    }
+}
+
+impl std.Show for IpNet {
+    fn show(x: Self, mut s: str) {
+        s.push(x.text())
+    }
+}
+
+/// Converts IPv4-mapped IPv6 addresses (`::ffff:127.0.0.1`) to plain IPv4.
+@inline
+pub fn unmap_ip(addr: std.sys.IpAddr) -> std.sys.IpAddr {
+    match addr {
+        .V4(_) => addr,
+        .V6(v6) => {
+            if v6.hi == 0u64 && (v6.lo >> 32u64) == 0xffffu64 {
+                .V4(std.sys.Ipv4Addr.from_bits((v6.lo & 0xffff_ffffu64).to_u32()))
+            } else {
+                addr
+            }
+        }
+    }
+}
+
+/// Reports whether `addr` is a loopback address (`127.0.0.0/8` or `::1`, after unmapping IPv4-mapped IPv6).
+@inline
+pub fn is_loopback(addr: std.sys.IpAddr) -> bool {
+    match unmap_ip(addr) {
+        .V4(v4) => (v4.bits() >> 24u32) == 127u32,
+        .V6(v6) => v6.hi == 0u64 && v6.lo == 1u64,
+    }
+}
+
+/// Evaluates destination hosts, resolved IP addresses, and ports.
+pub struct Guard {
+    priv denied_v4: Vec<IpNet>,
+    priv denied_v6: Vec<IpNet>,
+    priv has_port_allowlist: bool,
+    priv allowed_ports: Set<u16>,
+}
+
+priv fn push_net(mut v4s: Vec<IpNet>, mut v6s: Vec<IpNet>, net: IpNet) {
+    match net {
+        .V4 { .. } => v4s.push(net),
+        .V6 { .. } => v6s.push(net),
+    }
+}
+
+/// Builds a `Guard` with the default 17 denied CIDRs and all ports `1..=65535` allowed.
+pub fn Guard.default_guard() -> Guard {
+    let v4s: Vec<IpNet> = Vec.with_capacity<IpNet>(12)
+    let v6s: Vec<IpNet> = Vec.with_capacity<IpNet>(5)
+    for raw in DEFAULT_DENIED_CIDRS {
+        let net_res = try IpNet.parse(raw)
+        if net_res is .Ok(net) {
+            push_net(mut v4s, mut v6s, net)
+        }
+    }
+    Guard {
+        denied_v4: move v4s,
+        denied_v6: move v6s,
+        has_port_allowlist: false,
+        allowed_ports: Set.new<u16>(),
+    }
+}
+
+/// Builds a `Guard`.
+///
+/// Passing `.None` for `denied_cidrs` installs `DEFAULT_DENIED_CIDRS`; passing `.Some([])`
+/// disables CIDR filtering. An empty `allowed_ports` slice allows all ports `1..=65535`.
+pub fn Guard.new(denied_cidrs: Option<Vec<str>>, allowed_ports: [u16]) -> Guard fails { GuardError } {
+    let v4s: Vec<IpNet> = []
+    let v6s: Vec<IpNet> = []
+    match denied_cidrs {
+        .None => {
+            for raw in DEFAULT_DENIED_CIDRS {
+                let net: IpNet = IpNet.parse(raw)?
+                push_net(mut v4s, mut v6s, net)
+            }
+        }
+        .Some(list) => {
+            for raw in list {
+                let trimmed: view str = raw.trim_view()
+                let net: IpNet = IpNet.parse(trimmed)?
+                push_net(mut v4s, mut v6s, net)
+            }
+        }
+    }
+
+    let has_ports: bool = allowed_ports.len() > 0
+    let port_set: Set<u16> = Set.new<u16>()
+    for port in allowed_ports {
+        if port == 0u16 {
+            fail GuardError { msg: "netguard: invalid port 0" }
+        }
+        let _ = port_set.insert(port)
+    }
+
+    Guard {
+        denied_v4: move v4s,
+        denied_v6: move v6s,
+        has_port_allowlist: has_ports,
+        allowed_ports: move port_set,
+    }
+}
+
+/// Reports whether `port` is permitted.
+pub fn Guard.check_port(g: Guard, port: u16) fails { GuardError } {
+    if port == 0u16 {
+        fail GuardError { msg: "netguard: invalid port 0" }
+    }
+    if g.has_port_allowlist && !g.allowed_ports.contains(port) {
+        fail GuardError { msg: "netguard: port $port is not allowed" }
+    }
+}
+
+/// Reports whether an IP address is permitted (unmapping IPv4-mapped IPv6).
+pub fn Guard.check_addr(g: Guard, addr: std.sys.IpAddr) fails { GuardError } {
+    let candidate: std.sys.IpAddr = unmap_ip(addr)
+    match candidate {
+        .V4(v4) => {
+            let bits: u32 = v4.bits()
+            for prefix in g.denied_v4 {
+                if prefix is .V4 { addr: net_addr, mask, .. } && (bits & mask) == net_addr {
+                    fail GuardError { msg: "netguard: destination $candidate is in denied range $prefix" }
+                }
+            }
+        }
+        .V6(v6) => {
+            for prefix in g.denied_v6 {
+                if prefix is .V6 { hi, lo, mask_hi, mask_lo, .. }
+                    && (v6.hi & mask_hi) == hi
+                    && (v6.lo & mask_lo) == lo
+                {
+                    fail GuardError { msg: "netguard: destination $candidate is in denied range $prefix" }
+                }
+            }
+        }
+    }
+}
+
+/// Reports whether a non-canonical host looks like a legacy numeric/octal/hex IPv4 literal
+/// (e.g. `2130706433`, `0x7f000001`, `0177.0.0.1`, `127.1`). Zero-allocation.
+priv fn is_legacy_numeric_ipv4(bs: [u8]) -> bool {
+    let n: u64 = bs.len()
+    if n == 0 { return false }
+    let has_label: bool = false
+    let pos: u64 = 0
+    while true {
+        let dot: u64 = std.bytes.find_byte(bs, pos, n, '.')
+        has_label = true
+        let len: u64 = dot - pos
+        if len == 0 { return false }
+
+        let is_hex: bool = false
+        if len > 2 && bs[pos] == '0' && (bs[pos + 1] == 'x' || bs[pos + 1] == 'X') {
+            is_hex = true
+            let j: u64 = pos + 2
+            while j < dot {
+                if !std.text.is_ascii_hexdigit(bs[j]) {
+                    is_hex = false
+                    break
+                }
+                j += 1
+            }
+        }
+        if !is_hex {
+            let j: u64 = pos
+            while j < dot {
+                if !std.text.is_ascii_digit(bs[j]) {
+                    return false
+                }
+                j += 1
+            }
+        }
+
+        if dot == n { break }
+        pos = dot + 1
+    }
+    has_label
+}
+
+/// Validates a destination given as a literal IP or hostname. Zero-allocation on valid hosts.
+pub fn Guard.check_host(g: Guard, host: str) fails { GuardError } {
+    let t: view str = host.trim_view()
+    let bs: [u8] = t
+    let start: u64 = 0
+    let end: u64 = bs.len()
+    while start < end && bs[start] == '[' {
+        start += 1
+    }
+    while end > start && bs[end - 1] == ']' {
+        end -= 1
+    }
+    if start == end {
+        fail GuardError { msg: "netguard: empty destination host" }
+    }
+    let trimmed: view str = t[start..end]
+    let tbs: [u8] = trimmed
+    let tn: u64 = tbs.len()
+
+    if std.bytes.find_byte(tbs, 0, tn, '%') < tn {
+        fail GuardError { msg: "netguard: destination \"$trimmed\" with zone ID is not allowed" }
+    }
+
+    let ip_opt: Option<std.sys.IpAddr> = try {
+        .Some(std.sys.IpAddr.parse_bytes(tbs)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if ip_opt is .Some(ip) {
+        return g.check_addr(ip)?
+    }
+
+    if std.bytes.find_byte(tbs, 0, tn, ':') < tn {
+        fail GuardError { msg: "netguard: destination \"$trimmed\" is not a valid IPv6 literal" }
+    }
+
+    let norm_end: u64 = tn
+    while norm_end > 0 && tbs[norm_end - 1] == '.' {
+        norm_end -= 1
+    }
+    if norm_end == 0 {
+        fail GuardError { msg: "netguard: empty destination host" }
+    }
+    let norm: view str = trimmed[0..norm_end]
+    if egress.util.eq_ignore_ascii_case(norm, "localhost")
+        || egress.util.ends_with_ignore_ascii_case(norm, ".localhost")
+    {
+        fail GuardError { msg: "netguard: destination \"$trimmed\" is not allowed" }
+    }
+    if is_legacy_numeric_ipv4(tbs[0..norm_end]) {
+        fail GuardError { msg: "netguard: non-canonical IPv4 destination \"$trimmed\" is not allowed" }
+    }
+}
+
+/// Validates the resolved peer socket address after a direct tunnel dial.
+pub fn Guard.check_resolved(g: Guard, addr: Option<std.sys.SocketAddr>) fails { GuardError } {
+    if addr is .Some(sa) {
+        g.check_addr(sa.ip())?
+    }
+}
+
+/// Client CIDR allowlist for proxy (`allowed_clients`) and control API (`allowed_clients` + loopback bypass).
+pub struct IpAllowlist {
+    priv nets: Vec<IpNet>,
+}
+
+/// Builds an `IpAllowlist` from CIDR strings.
+pub fn IpAllowlist.new(cidrs: [str]) -> IpAllowlist fails { GuardError } {
+    let nets: Vec<IpNet> = Vec.with_capacity<IpNet>(cidrs.len())
+    for raw in cidrs {
+        let trimmed: view str = raw.trim_view()
+        nets.push(IpNet.parse(trimmed)?)
+    }
+    IpAllowlist { nets: move nets }
+}
+
+/// Wraps an already-parsed `Vec<IpNet>`.
+pub fn IpAllowlist.from_nets(move nets: Vec<IpNet>) -> IpAllowlist {
+    IpAllowlist { nets }
+}
+
+/// Reports whether the allowlist has no prefixes (permitting any client).
+@inline
+pub fn IpAllowlist.is_empty(a: IpAllowlist) -> bool {
+    a.nets.is_empty()
+}
+
+/// Number of configured CIDR prefixes.
+@inline
+pub fn IpAllowlist.len(a: IpAllowlist) -> u64 {
+    a.nets.len()
+}
+
+/// Borrowed view of configured prefixes.
+@inline
+pub fn IpAllowlist.nets_view(a: IpAllowlist) -> [IpNet] {
+    a.nets.view_of()
+}
+
+/// Proxy client ACL check (`src/proxy/mod.rs::ProxyDeps::check_client`):
+/// empty list allows all; otherwise unmaps IPv4-mapped IPv6 and checks CIDR membership.
+pub fn IpAllowlist.allows_proxy_client(a: IpAllowlist, peer: std.sys.IpAddr) -> bool {
+    if a.nets.is_empty() { return true }
+    let ip: std.sys.IpAddr = unmap_ip(peer)
+    for net in a.nets {
+        if net.contains(ip) { return true }
+    }
+    false
+}
+
+/// Control API client ACL check (`src/control.rs::check_client`):
+/// empty list OR loopback bypasses CIDR check; otherwise checks unmapped IP against CIDRs.
+pub fn IpAllowlist.allows_control_client(a: IpAllowlist, peer: std.sys.IpAddr) -> bool {
+    let ip: std.sys.IpAddr = unmap_ip(peer)
+    if a.nets.is_empty() || is_loopback(ip) { return true }
+    for net in a.nets {
+        if net.contains(ip) { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "denies private and loopback allows public (Rust unit tests)" {
+    let g: Guard = Guard.new(.None, [])?
+    assert (try g.check_host("127.0.0.1")).is_err()
+    assert (try g.check_host("10.0.0.1")).is_err()
+    assert (try g.check_host("100.64.0.1")).is_err()
+    assert (try g.check_host("169.254.169.254")).is_err()
+    assert (try g.check_host("::ffff:127.0.0.1")).is_err()
+    assert (try g.check_host("::")).is_err()
+    assert (try g.check_host("[::]")).is_err()
+    assert (try g.check_host("localhost")).is_err()
+    assert (try g.check_host("localhost.")).is_err()
+    assert (try g.check_host("foo.localhost")).is_err()
+    assert (try g.check_host("foo.localhost.")).is_err()
+    assert (try g.check_host("fe80::1%eth0")).is_err()
+    assert (try g.check_host("[fe80::1%eth0]")).is_err()
+    assert (try g.check_host("2130706433")).is_err()
+    assert (try g.check_host("0x7f000001")).is_err()
+    assert (try g.check_host("0X7F000001")).is_err()
+    assert (try g.check_host("0177.0.0.1")).is_err()
+    assert (try g.check_host("0x7f.0.0.1")).is_err()
+    assert (try g.check_host("127.1")).is_err()
+    assert (try g.check_host("1.1.1.1")).is_ok()
+    assert (try g.check_host("2606:4700:4700::1111")).is_ok()
+    assert (try g.check_host("example.com")).is_ok()
+    assert (try g.check_host("0x0.st")).is_ok()
+    assert (try g.check_host("123.example.com")).is_ok()
+}
+
+test "enforces port allowlist and forbids port 0" {
+    let g: Guard = Guard.new(.Some([]), [80u16, 443u16])?
+    assert (try g.check_host("127.0.0.1")).is_ok()
+    assert (try g.check_port(443u16)).is_ok()
+    assert (try g.check_port(80u16)).is_ok()
+    assert (try g.check_port(22u16)).is_err()
+    assert (try g.check_port(0u16)).is_err()
+    assert (try Guard.new(.None, [0u16])).is_err()
+}
+
+test "M2_netguard_hosts_and_ports full vector suite" {
+    let g: Guard = Guard.default_guard()
+    let allowed: [str; 10] = [
+        "1.1.1.1",
+        "8.8.8.8",
+        "93.184.216.34",
+        "2606:4700:4700::1111",
+        "2001:4860:4860::8888",
+        "example.com",
+        "api.openai.com",
+        "sub.domain.example.co.uk",
+        "0x0.st",
+        "123.example.com",
+    ]
+    for h in allowed {
+        assert (try g.check_host(h)).is_ok()
+    }
+
+    let denied: [str; 25] = [
+        "127.0.0.1",
+        "127.255.255.254",
+        "10.0.0.1",
+        "10.255.255.254",
+        "100.64.0.1",
+        "169.254.169.254",
+        "172.16.0.1",
+        "192.168.1.1",
+        "198.18.0.1",
+        "224.0.0.1",
+        "255.255.255.255",
+        "::1",
+        "::",
+        "[::]",
+        "::ffff:127.0.0.1",
+        "fc00::1",
+        "fe80::1",
+        "fe80::1%eth0",
+        "ff02::1",
+        "localhost",
+        "foo.localhost.",
+        "0x7f000001",
+        "2130706433",
+        "0177.0.0.1",
+        "127.1",
+    ]
+    for h in denied {
+        assert (try g.check_host(h)).is_err()
+    }
+
+    let ports: [u16; 8] = [80u16, 443u16, 8080u16, 8443u16, 22u16, 0u16, 53u16, 1080u16]
+    for p in ports {
+        if p == 0u16 {
+            assert (try g.check_port(p)).is_err()
+        } else {
+            assert (try g.check_port(p)).is_ok()
+        }
+    }
+}
+
+test "IpAllowlist, loopback bypass, check_resolved, and CIDR boundary prefixes" {
+    let acl: IpAllowlist = IpAllowlist.new(["10.0.0.0/24"])?
+    let lo4: std.sys.IpAddr = std.sys.IpAddr.parse("127.0.0.1")?
+    let lo6: std.sys.IpAddr = std.sys.IpAddr.parse("::1")?
+    let lo_mapped: std.sys.IpAddr = std.sys.IpAddr.parse("::ffff:127.0.0.2")?
+    let lan: std.sys.IpAddr = std.sys.IpAddr.parse("10.0.0.42")?
+    let pub_ip: std.sys.IpAddr = std.sys.IpAddr.parse("1.1.1.1")?
+
+    assert is_loopback(lo4) && is_loopback(lo6) && is_loopback(lo_mapped)
+    assert !is_loopback(lan) && !is_loopback(pub_ip)
+
+    // Proxy ACL does NOT auto-bypass loopback.
+    assert !acl.allows_proxy_client(lo4)
+    assert acl.allows_proxy_client(lan)
+    assert !acl.allows_proxy_client(pub_ip)
+
+    // Control ACL DOES auto-bypass loopback.
+    assert acl.allows_control_client(lo4)
+    assert acl.allows_control_client(lo6)
+    assert acl.allows_control_client(lo_mapped)
+    assert acl.allows_control_client(lan)
+    assert !acl.allows_control_client(pub_ip)
+
+    // Boundary CIDR prefixes /0, /32, /64, /128 must never trap.
+    let all4: IpNet = IpNet.parse("0.0.0.0/0")?
+    let all6: IpNet = IpNet.parse("::/0")?
+    let host4: IpNet = IpNet.parse("1.1.1.1/32")?
+    let half6: IpNet = IpNet.parse("2001:db8::1/64")?
+    let host6: IpNet = IpNet.parse("::1/128")?
+    assert all4.contains(pub_ip) && !all4.contains(lo6)
+    assert all6.contains(lo6) && !all6.contains(pub_ip)
+    assert host4.contains(pub_ip)
+    assert half6.text() == "2001:db8::/64"
+    assert host6.contains(lo6)
+
+    // check_resolved
+    let g: Guard = Guard.default_guard()
+    assert (try g.check_resolved(.None)).is_ok()
+    assert (try g.check_resolved(.Some(std.sys.SocketAddr.from_ip(pub_ip, 443u16)))).is_ok()
+    assert (try g.check_resolved(.Some(std.sys.SocketAddr.from_ip(lo_mapped, 443u16)))).is_err()
+}

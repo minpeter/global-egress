@@ -1,0 +1,720 @@
+/// Entry tunnel selection for `relay-socks` mode: explicit slot resolution with
+/// live-relay replacement and deterministic region-spread auto-selection.
+///
+/// Exact port of Rust `src/cli/entries.rs` (`egress.entries`).
+namespace egress.entries
+
+/// Error returned when configured or automatic entry selection cannot produce usable slots.
+@derive(Eq, Show)
+pub struct EntriesError {
+    pub msg: str,
+}
+
+priv fn ent_err(msg: str) -> EntriesError {
+    EntriesError { msg: msg.clone() }
+}
+
+/// Result of resolving entry tunnel slots against catalog and optional live Mullvad relays.
+@derive(Eq)
+pub struct ResolvedEntries {
+    pub slots: Vec<egress.catalog.Slot>,
+    pub replaced: Vec<(str, str)>,
+    pub auto_selected: bool,
+}
+
+priv fn build_active_relay_index(relays: [egress.mullvad.Relay]) -> Map<str, u64> {
+    let active: Map<str, u64> = Map.new()
+    for i in 0u64..relays.len() {
+        if relays[i].active && !relays[i].hostname.is_empty() && !(relays[i].weight is .Some(0u64)) {
+            active.insert(relays[i].hostname.clone(), i)
+        }
+    }
+    active
+}
+
+priv fn infer_missing_slot_location(
+    name: str,
+    relays: [egress.mullvad.Relay],
+) -> (str, str) {
+    for r in relays {
+        if r.hostname == name {
+            return (r.country_code.clone(), r.city())
+        }
+    }
+    egress.catalog.parse_location_from_id(name)
+}
+
+/// Reports whether `slot` is active in `active` relays and matches live endpoint IP and pubkey metadata.
+priv fn slot_active_in_relays(
+    slot: egress.catalog.Slot,
+    relays: [egress.mullvad.Relay],
+    active: Map<str, u64>,
+) -> bool {
+    if active.is_empty() {
+        return true
+    }
+    let .Some(idx_v) = active.get_view_str(slot.id) else {
+        return false
+    }
+    let idx: u64 = idx_v.to_owned()
+    if !relays[idx].ipv4_addr_in.is_empty() && !slot.endpoint.is_empty() {
+        let host: str = slot.endpoint_host()
+        if host != relays[idx].ipv4_addr_in {
+            return false
+        }
+    }
+    if !relays[idx].pubkey.is_empty() && !slot.public_key.is_empty() {
+        if slot.public_key != relays[idx].pubkey {
+            return false
+        }
+    }
+    true
+}
+
+/// Ranks two candidate entry slots by:
+/// 1. `owned` (`true` before `false`)
+/// 2. `network_port_speed` (higher before lower)
+/// 3. `weight` (higher before lower; `.None` treated as `0`)
+/// 4. deterministic `slot.id` ascending tie-break.
+priv fn cmp_slot_rank(
+    a: egress.catalog.Slot,
+    b: egress.catalog.Slot,
+    relays: [egress.mullvad.Relay],
+    active: Map<str, u64>,
+) -> Ordering {
+    let (a_owned, a_speed, a_weight): (bool, u64, u64) = match active.get_view_str(a.id) {
+        .Some(idx_v) => {
+            let idx: u64 = idx_v.to_owned()
+            (relays[idx].owned, relays[idx].network_port_speed, relays[idx].weight ?? 0u64)
+        }
+        .None => (false, 0u64, 0u64),
+    }
+    let (b_owned, b_speed, b_weight): (bool, u64, u64) = match active.get_view_str(b.id) {
+        .Some(idx_v) => {
+            let idx: u64 = idx_v.to_owned()
+            (relays[idx].owned, relays[idx].network_port_speed, relays[idx].weight ?? 0u64)
+        }
+        .None => (false, 0u64, 0u64),
+    }
+
+    if a_owned && !b_owned {
+        return .Less
+    }
+    if !a_owned && b_owned {
+        return .Greater
+    }
+    if a_speed > b_speed {
+        return .Less
+    }
+    if a_speed < b_speed {
+        return .Greater
+    }
+    if a_weight > b_weight {
+        return .Less
+    }
+    if a_weight < b_weight {
+        return .Greater
+    }
+    std.Ord.cmp(a.id, b.id)
+}
+
+priv fn pick_entry_replacement(
+    slots: [egress.catalog.Slot],
+    country: str,
+    city: str,
+    relays: [egress.mullvad.Relay],
+    active: Map<str, u64>,
+    chosen: Set<str>,
+) -> Option<egress.catalog.Slot> {
+    let retired_reg: egress.georoute.Region = egress.georoute.region_of(country)
+    let tier0: Vec<egress.catalog.Slot> = []
+    let tier1: Vec<egress.catalog.Slot> = []
+    let tier2: Vec<egress.catalog.Slot> = []
+    let tier3: Vec<egress.catalog.Slot> = []
+
+    for cand in slots {
+        if chosen.contains_str(cand.id) || !slot_active_in_relays(cand, relays, active) {
+            continue
+        }
+        if !city.is_empty() && cand.city == city {
+            tier0.push(cand.clone())
+        } else if !country.is_empty() && cand.country == country {
+            tier1.push(cand.clone())
+        } else if retired_reg != egress.georoute.Region.Unknown
+            && egress.georoute.region_of(cand.country) == retired_reg
+        {
+            tier2.push(cand.clone())
+        } else {
+            tier3.push(cand.clone())
+        }
+    }
+
+    if !tier0.is_empty() {
+        tier0.sort_by { a, b => cmp_slot_rank(a, b, relays, active) }
+        return .Some(tier0[0].clone())
+    }
+    if !tier1.is_empty() {
+        tier1.sort_by { a, b => cmp_slot_rank(a, b, relays, active) }
+        return .Some(tier1[0].clone())
+    }
+    if !tier2.is_empty() {
+        tier2.sort_by { a, b => cmp_slot_rank(a, b, relays, active) }
+        return .Some(tier2[0].clone())
+    }
+    if !tier3.is_empty() {
+        tier3.sort_by { a, b => cmp_slot_rank(a, b, relays, active) }
+        return .Some(tier3[0].clone())
+    }
+    .None
+}
+
+priv struct RegionBucket {
+    reg: egress.georoute.Region,
+    slug: str,
+    slots: Vec<egress.catalog.Slot>,
+}
+
+priv fn auto_entries_ranked(
+    slots: [egress.catalog.Slot],
+    count: u64,
+    relays: [egress.mullvad.Relay],
+    active: Map<str, u64>,
+) -> Vec<egress.catalog.Slot> {
+    if count == 0u64 || slots.is_empty() {
+        return []
+    }
+    let buckets: Vec<RegionBucket> = []
+    for slot in slots {
+        let reg: egress.georoute.Region = egress.georoute.region_of(slot.country)
+        let found: Option<u64> = for i in 0u64..buckets.len() {
+            if buckets[i].reg == reg {
+                break .Some(i)
+            }
+        } else {
+            .None
+        }
+        match found {
+            .Some(idx) => {
+                buckets[idx].slots.push(slot.clone())
+            }
+            .None => {
+                let list: Vec<egress.catalog.Slot> = [slot.clone()]
+                buckets.push(RegionBucket {
+                    reg,
+                    slug: reg.as_str(),
+                    slots: move list,
+                })
+            }
+        }
+    }
+
+    for i in 0u64..buckets.len() {
+        buckets[i].slots.sort_by { a, b => cmp_slot_rank(a, b, relays, active) }
+    }
+
+    // Largest regions first; break ties alphabetically by region slug.
+    buckets.sort_by { a, b =>
+        let alen: u64 = a.slots.len()
+        let blen: u64 = b.slots.len()
+        if alen > blen {
+            .Less
+        } else if alen < blen {
+            .Greater
+        } else {
+            std.Ord.cmp(a.slug, b.slug)
+        }
+    }
+
+    let out: Vec<egress.catalog.Slot> = Vec.with_capacity<egress.catalog.Slot>(count)
+    let round: u64 = 0u64
+    while out.len() < count {
+        let progressed: bool = false
+        for i in 0u64..buckets.len() {
+            if round < buckets[i].slots.len() {
+                out.push(buckets[i].slots[round].clone())
+                progressed = true
+                if out.len() == count {
+                    return out
+                }
+            }
+        }
+        if !progressed {
+            break
+        }
+        round += 1u64
+    }
+    out
+}
+
+/// Deterministically selects `count` entries spread across geographic regions
+/// (largest regions first, lowest slot ID within each region).
+pub fn auto_entries(slots: [egress.catalog.Slot], count: u64) -> Vec<egress.catalog.Slot> {
+    let empty_relays: Vec<egress.mullvad.Relay> = []
+    let empty_active: Map<str, u64> = Map.new()
+    auto_entries_ranked(slots, count, empty_relays.view_of(), empty_active)
+}
+
+/// Resolves configured entry tunnel names (or selects `auto` region-spread entries)
+/// and replaces any missing, retired, endpoint-mismatched, or pubkey-mismatched entry
+/// with an active catalog slot from the same city, country, or region.
+pub fn resolve_active_entries(
+    cat: egress.catalog.Catalog,
+    relays: [egress.mullvad.Relay],
+    cfg: egress.config.EntryConfig,
+) -> ResolvedEntries fails { EntriesError } {
+    let by_id: Map<str, u64> = Map.new()
+    for i in 0u64..cat.slots.len() {
+        by_id.insert(cat.slots[i].id.clone(), i)
+    }
+    let active: Map<str, u64> = build_active_relay_index(relays)
+
+    if !cfg.slots.is_empty() {
+        let requested: Vec<str> = Vec.with_capacity<str>(cfg.slots.len())
+        let seen_req: Set<str> = Set.new()
+        for raw in cfg.slots {
+            let trimmed: view str = egress.util.trim_ascii_view(raw)
+            if trimmed.is_empty() {
+                continue
+            }
+            let name: str = trimmed.to_owned()
+            if seen_req.insert(name.clone()) {
+                requested.push(move name)
+            }
+        }
+        if requested.is_empty() {
+            fail ent_err("entries.slots contained no usable names")
+        }
+        if cat.slots.is_empty() {
+            fail ent_err("entries.slots: catalog is empty")
+        }
+
+        // Pre-reserve explicitly configured slots that are present and active so
+        // replacements for missing/retired entries never steal them.
+        let chosen: Set<str> = Set.new()
+        for name in requested {
+            if by_id.get_view_str(name) is .Some(idx_v) {
+                let idx: u64 = idx_v.to_owned()
+                if active.is_empty() || slot_active_in_relays(cat.slots[idx], relays, active) {
+                    let _ = chosen.insert(cat.slots[idx].id.clone())
+                }
+            }
+        }
+
+        let out: Vec<egress.catalog.Slot> = Vec.with_capacity<egress.catalog.Slot>(requested.len())
+        let replaced: Vec<(str, str)> = []
+        let empty_active: Map<str, u64> = Map.new()
+
+        for name in requested {
+            if by_id.get_view_str(name) is .Some(idx_v) {
+                let idx: u64 = idx_v.to_owned()
+                if active.is_empty() || slot_active_in_relays(cat.slots[idx], relays, active) {
+                    let _ = chosen.insert(cat.slots[idx].id.clone())
+                    out.push(cat.slots[idx].clone())
+                    continue
+                }
+                match pick_entry_replacement(
+                    cat.slots.view_of(),
+                    cat.slots[idx].country,
+                    cat.slots[idx].city,
+                    relays,
+                    active,
+                    chosen,
+                ) {
+                    .Some(rep) => {
+                        let _ = chosen.insert(rep.id.clone())
+                        replaced.push((cat.slots[idx].id.clone(), rep.id.clone()))
+                        out.push(move rep)
+                    }
+                    .None => {
+                        let _ = chosen.insert(cat.slots[idx].id.clone())
+                        out.push(cat.slots[idx].clone())
+                    }
+                }
+            } else {
+                let (country, city): (str, str) = infer_missing_slot_location(name, relays)
+                let rep_opt: Option<egress.catalog.Slot> = match pick_entry_replacement(
+                    cat.slots.view_of(),
+                    country,
+                    city,
+                    relays,
+                    active,
+                    chosen,
+                ) {
+                    .Some(r) => .Some(move r),
+                    .None => if active.is_empty() {
+                        .None
+                    } else {
+                        pick_entry_replacement(
+                            cat.slots.view_of(),
+                            country,
+                            city,
+                            relays,
+                            empty_active,
+                            chosen,
+                        )
+                    },
+                }
+                if rep_opt is .Some(rep) {
+                    let _ = chosen.insert(rep.id.clone())
+                    replaced.push((name.clone(), rep.id.clone()))
+                    out.push(move rep)
+                }
+            }
+        }
+
+        if out.is_empty() {
+            fail ent_err("entries.slots: no usable catalog slots matched")
+        }
+        return ResolvedEntries {
+            slots: move out,
+            replaced: move replaced,
+            auto_selected: false,
+        }
+    }
+
+    if cfg.auto == 0u64 {
+        fail ent_err("no entries configured")
+    }
+    if !active.is_empty() {
+        let filtered: Vec<egress.catalog.Slot> = []
+        for s in cat.slots {
+            if slot_active_in_relays(s, relays, active) {
+                filtered.push(s.clone())
+            }
+        }
+        if !filtered.is_empty() {
+            let picked: Vec<egress.catalog.Slot> = auto_entries_ranked(
+                filtered.view_of(),
+                cfg.auto,
+                relays,
+                active,
+            )
+            return ResolvedEntries {
+                slots: move picked,
+                replaced: [],
+                auto_selected: true,
+            }
+        }
+    }
+    let fallback: Vec<egress.catalog.Slot> = auto_entries(cat.slots.view_of(), cfg.auto)
+    ResolvedEntries {
+        slots: move fallback,
+        replaced: [],
+        auto_selected: true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests (exact port of all 6 unit tests in Rust `src/cli/entries.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn make_slot(id: str, country: str, city: str, endpoint_ip: str) -> egress.catalog.Slot {
+    egress.catalog.Slot {
+        id: id.clone(),
+        country: country.clone(),
+        city: city.clone(),
+        device: "",
+        private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        addresses: ["10.64.0.1"],
+        dns: ["10.64.0.1"],
+        public_key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+        preshared_key: "",
+        endpoint: "$endpoint_ip:51820",
+        allowed_ips: ["0.0.0.0/0"],
+        mtu: 1420u16,
+        keepalive: 0u16,
+        file: "$id.conf",
+    }
+}
+
+priv fn make_relay(
+    hostname: str,
+    country: str,
+    city_code: str,
+    ip: str,
+    active: bool,
+) -> egress.mullvad.Relay {
+    egress.mullvad.Relay {
+        hostname: hostname.clone(),
+        country_code: country.clone(),
+        city_code: city_code.clone(),
+        city_name: city_code.clone(),
+        socks_name: "$hostname-socks5.relays.mullvad.net",
+        socks_port: 1080u16,
+        active,
+        owned: true,
+        network_port_speed: 0u64,
+        weight: .None,
+        ipv4_addr_in: ip.clone(),
+    }
+}
+
+priv fn make_relay_meta(
+    hostname: str,
+    country: str,
+    city_code: str,
+    ip: str,
+    owned: bool,
+    speed: u64,
+    weight: Option<u64>,
+) -> egress.mullvad.Relay {
+    egress.mullvad.Relay {
+        hostname: hostname.clone(),
+        country_code: country.clone(),
+        city_code: city_code.clone(),
+        city_name: city_code.clone(),
+        socks_name: "$hostname-socks5.relays.mullvad.net",
+        socks_port: 1080u16,
+        active: true,
+        owned,
+        network_port_speed: speed,
+        weight,
+        ipv4_addr_in: ip.clone(),
+    }
+}
+
+priv fn catalog_of(move slots: Vec<egress.catalog.Slot>) -> egress.catalog.Catalog {
+    egress.catalog.Catalog {
+        slots: move slots,
+        devices: [],
+        distinct_keys: 1u64,
+    }
+}
+
+priv fn ids_of(slots: [egress.catalog.Slot]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(slots.len())
+    for s in slots {
+        out.push(s.id.clone())
+    }
+    out
+}
+
+test "replacement prefers city then country then region then any (Rust parity)" {
+    let cat: egress.catalog.Catalog = catalog_of([
+        make_slot("jp-tyo-wg-001", "jp", "jp-tyo", "198.51.100.1"),
+        make_slot("jp-tyo-wg-003", "jp", "jp-tyo", "198.51.100.3"),
+        make_slot("jp-tyo-wg-002", "jp", "jp-tyo", "198.51.100.2"),
+        make_slot("jp-osa-wg-002", "jp", "jp-osa", "198.51.100.12"),
+        make_slot("jp-osa-wg-001", "jp", "jp-osa", "198.51.100.11"),
+        make_slot("kr-sel-wg-001", "kr", "kr-sel", "198.51.100.21"),
+        make_slot("hk-hkg-wg-001", "hk", "hk-hkg", "198.51.100.20"),
+        make_slot("us-lax-wg-001", "us", "us-lax", "198.51.100.31"),
+        make_slot("de-fra-wg-001", "de", "de-fra", "198.51.100.30"),
+    ])
+
+    let cfg1: egress.config.EntryConfig = egress.config.EntryConfig {
+        slots: ["jp-tyo-wg-001"],
+        auto: 0u64,
+    }
+
+    // Tier 0: same city (picks lowest sorted ID jp-tyo-wg-002).
+    let list_city: Vec<egress.mullvad.Relay> = [
+        make_relay("jp-tyo-wg-003", "jp", "tyo", "198.51.100.3", true),
+        make_relay("jp-tyo-wg-002", "jp", "tyo", "198.51.100.2", true),
+        make_relay("jp-osa-wg-001", "jp", "osa", "198.51.100.11", true),
+        make_relay("hk-hkg-wg-001", "hk", "hkg", "198.51.100.20", true),
+        make_relay("de-fra-wg-001", "de", "fra", "198.51.100.30", true),
+    ]
+    let r0: ResolvedEntries = resolve_active_entries(cat, list_city.view_of(), cfg1)?
+    assert r0.slots.len() == 1u64 && r0.slots[0].id == "jp-tyo-wg-002"
+    assert r0.replaced.len() == 1u64 && !r0.auto_selected
+
+    // Tier 1: same country when no active same-city slot exists.
+    let list_country: Vec<egress.mullvad.Relay> = [
+        make_relay("jp-osa-wg-002", "jp", "osa", "198.51.100.12", true),
+        make_relay("jp-osa-wg-001", "jp", "osa", "198.51.100.11", true),
+        make_relay("hk-hkg-wg-001", "hk", "hkg", "198.51.100.20", true),
+        make_relay("de-fra-wg-001", "de", "fra", "198.51.100.30", true),
+    ]
+    let r1: ResolvedEntries = resolve_active_entries(cat, list_country.view_of(), cfg1)?
+    assert r1.slots[0].id == "jp-osa-wg-001"
+
+    // Tier 2: same region (EastAsia) when no active same-country slot exists.
+    let list_region: Vec<egress.mullvad.Relay> = [
+        make_relay("kr-sel-wg-001", "kr", "sel", "198.51.100.21", true),
+        make_relay("hk-hkg-wg-001", "hk", "hkg", "198.51.100.20", true),
+        make_relay("de-fra-wg-001", "de", "fra", "198.51.100.30", true),
+    ]
+    let r2: ResolvedEntries = resolve_active_entries(cat, list_region.view_of(), cfg1)?
+    assert r2.slots[0].id == "hk-hkg-wg-001"
+
+    // Tier 3: any active slot when no same-region slot exists.
+    let list_any: Vec<egress.mullvad.Relay> = [
+        make_relay("us-lax-wg-001", "us", "lax", "198.51.100.31", true),
+        make_relay("de-fra-wg-001", "de", "fra", "198.51.100.30", true),
+    ]
+    let r3: ResolvedEntries = resolve_active_entries(cat, list_any.view_of(), cfg1)?
+    assert r3.slots[0].id == "de-fra-wg-001"
+
+    // Already-chosen active slot is not reused to replace a retired peer.
+    let cfg_pair: egress.config.EntryConfig = egress.config.EntryConfig {
+        slots: ["jp-tyo-wg-001", "jp-tyo-wg-002"],
+        auto: 0u64,
+    }
+    let r_pair: ResolvedEntries = resolve_active_entries(cat, list_city.view_of(), cfg_pair)?
+    let want_pair: Vec<str> = ["jp-tyo-wg-003", "jp-tyo-wg-002"]
+    assert ids_of(r_pair.slots.view_of()) == want_pair
+}
+
+test "detects endpoint and pubkey mismatch and replaces slot (Rust parity)" {
+    let cat: egress.catalog.Catalog = catalog_of([
+        make_slot("jp-tyo-wg-001", "jp", "jp-tyo", "198.51.100.1"),
+        make_slot("jp-tyo-wg-002", "jp", "jp-tyo", "198.51.100.2"),
+    ])
+    let cfg: egress.config.EntryConfig = egress.config.EntryConfig {
+        slots: ["jp-tyo-wg-001"],
+        auto: 0u64,
+    }
+
+    // Endpoint IP mismatch -> replaced with jp-tyo-wg-002.
+    let list_ip: Vec<egress.mullvad.Relay> = [
+        make_relay("jp-tyo-wg-001", "jp", "tyo", "203.0.113.99", true),
+        make_relay("jp-tyo-wg-002", "jp", "tyo", "198.51.100.2", true),
+    ]
+    let r_ip: ResolvedEntries = resolve_active_entries(cat, list_ip.view_of(), cfg)?
+    assert r_ip.slots.len() == 1u64 && r_ip.slots[0].id == "jp-tyo-wg-002"
+
+    // Pubkey mismatch -> replaced with jp-tyo-wg-002.
+    let rel1: egress.mullvad.Relay = make_relay("jp-tyo-wg-001", "jp", "tyo", "198.51.100.1", true)
+    rel1.pubkey = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+    let rel2: egress.mullvad.Relay = make_relay("jp-tyo-wg-002", "jp", "tyo", "198.51.100.2", true)
+    rel2.pubkey = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+    let list_pk: Vec<egress.mullvad.Relay> = [move rel1, move rel2]
+    let r_pk: ResolvedEntries = resolve_active_entries(cat, list_pk.view_of(), cfg)?
+    assert r_pk.slots.len() == 1u64 && r_pk.slots[0].id == "jp-tyo-wg-002"
+}
+
+test "falls back when no active replacement or match exists (Rust parity)" {
+    let cat: egress.catalog.Catalog = catalog_of([
+        make_slot("jp-tyo-wg-001", "jp", "jp-tyo", "198.51.100.1"),
+        make_slot("us-lax-wg-001", "us", "us-lax", "198.51.100.2"),
+    ])
+    let list: Vec<egress.mullvad.Relay> = [
+        make_relay("se-sto-wg-999", "se", "sto", "203.0.113.50", true),
+    ]
+
+    let picked: ResolvedEntries = resolve_active_entries(
+        cat,
+        list.view_of(),
+        egress.config.EntryConfig { slots: ["jp-tyo-wg-001"], auto: 0u64 },
+    )?
+    assert picked.slots.len() == 1u64 && picked.slots[0].id == "jp-tyo-wg-001"
+
+    let auto_res: ResolvedEntries = resolve_active_entries(
+        cat,
+        list.view_of(),
+        egress.config.EntryConfig { slots: [], auto: 2u64 },
+    )?
+    assert auto_res.auto_selected
+    let want_auto: Vec<str> = ["jp-tyo-wg-001", "us-lax-wg-001"]
+    assert ids_of(auto_res.slots.view_of()) == want_auto
+}
+
+test "auto_entries round-robins regions deterministically (Rust parity)" {
+    let slots: Vec<egress.catalog.Slot> = [
+        make_slot("us-nyc-wg-001", "us", "us-nyc", "198.51.100.10"),
+        make_slot("de-fra-wg-002", "de", "de-fra", "198.51.100.2"),
+        make_slot("au-syd-wg-001", "au", "au-syd", "198.51.100.30"),
+        make_slot("kr-sel-wg-001", "kr", "kr-sel", "198.51.100.21"),
+        make_slot("nl-ams-wg-001", "nl", "nl-ams", "198.51.100.3"),
+        make_slot("us-lax-wg-001", "us", "us-lax", "198.51.100.11"),
+        make_slot("jp-tyo-wg-001", "jp", "jp-tyo", "198.51.100.20"),
+        make_slot("de-fra-wg-001", "de", "de-fra", "198.51.100.1"),
+    ]
+
+    let picked: Vec<egress.catalog.Slot> = auto_entries(slots.view_of(), 10u64)
+    let want_all: Vec<str> = [
+        "de-fra-wg-001",
+        "jp-tyo-wg-001",
+        "us-lax-wg-001",
+        "au-syd-wg-001",
+        "de-fra-wg-002",
+        "kr-sel-wg-001",
+        "us-nyc-wg-001",
+        "nl-ams-wg-001",
+    ]
+    assert ids_of(picked.view_of()) == want_all
+
+    let reversed: Vec<egress.catalog.Slot> = []
+    let i: u64 = slots.len()
+    while i > 0u64 {
+        i -= 1u64
+        reversed.push(slots[i].clone())
+    }
+    let top4: Vec<egress.catalog.Slot> = auto_entries(reversed.view_of(), 4u64)
+    let want_top4: Vec<str> = [
+        "de-fra-wg-001",
+        "jp-tyo-wg-001",
+        "us-lax-wg-001",
+        "au-syd-wg-001",
+    ]
+    assert ids_of(top4.view_of()) == want_top4
+}
+
+test "missing configured slot falls back gracefully by city and country (Rust parity)" {
+    let cat: egress.catalog.Catalog = catalog_of([
+        make_slot("jp-tyo-wg-101", "jp", "jp-tyo", "198.51.100.101"),
+        make_slot("us-sjc-wg-003", "us", "us-sjc", "198.51.100.203"),
+        make_slot("nl-ams-wg-004", "nl", "nl-ams", "198.51.100.4"),
+    ])
+    let list: Vec<egress.mullvad.Relay> = [
+        make_relay("jp-tyo-wg-101", "jp", "tyo", "198.51.100.101", true),
+        make_relay("us-sjc-wg-003", "us", "sjc", "198.51.100.203", true),
+        make_relay("nl-ams-wg-004", "nl", "ams", "198.51.100.4", true),
+    ]
+
+    let picked: ResolvedEntries = resolve_active_entries(
+        cat,
+        list.view_of(),
+        egress.config.EntryConfig {
+            slots: ["jp-tyo-wg-001", "us-lax-wg-001", "nl-ams-wg-004"],
+            auto: 0u64,
+        },
+    )?
+    let want_online: Vec<str> = ["jp-tyo-wg-101", "us-sjc-wg-003", "nl-ams-wg-004"]
+    assert ids_of(picked.slots.view_of()) == want_online
+    assert picked.replaced.len() == 2u64
+
+    let empty_relays: Vec<egress.mullvad.Relay> = []
+    let offline: ResolvedEntries = resolve_active_entries(
+        cat,
+        empty_relays.view_of(),
+        egress.config.EntryConfig {
+            slots: ["jp-tyo-wg-001", "nl-ams-wg-004"],
+            auto: 0u64,
+        },
+    )?
+    let want_offline: Vec<str> = ["jp-tyo-wg-101", "nl-ams-wg-004"]
+    assert ids_of(offline.slots.view_of()) == want_offline
+}
+
+test "replacement and auto prefer owned higher speed and skip zero weight (Rust parity)" {
+    let cat: egress.catalog.Catalog = catalog_of([
+        make_slot("jp-tyo-wg-001", "jp", "jp-tyo", "198.51.100.1"),
+        make_slot("jp-tyo-wg-101", "jp", "jp-tyo", "198.51.100.101"),
+        make_slot("jp-tyo-wg-102", "jp", "jp-tyo", "198.51.100.102"),
+        make_slot("jp-tyo-wg-103", "jp", "jp-tyo", "198.51.100.103"),
+        make_slot("jp-tyo-wg-104", "jp", "jp-tyo", "198.51.100.104"),
+    ])
+    let list: Vec<egress.mullvad.Relay> = [
+        make_relay_meta("jp-tyo-wg-101", "jp", "tyo", "198.51.100.101", false, 10u64, .Some(100u64)),
+        make_relay_meta("jp-tyo-wg-102", "jp", "tyo", "198.51.100.102", true, 1u64, .Some(100u64)),
+        make_relay_meta("jp-tyo-wg-103", "jp", "tyo", "198.51.100.103", true, 10u64, .Some(100u64)),
+        make_relay_meta("jp-tyo-wg-104", "jp", "tyo", "198.51.100.104", true, 40u64, .Some(0u64)),
+    ]
+
+    let rep: ResolvedEntries = resolve_active_entries(
+        cat,
+        list.view_of(),
+        egress.config.EntryConfig { slots: ["jp-tyo-wg-001"], auto: 0u64 },
+    )?
+    assert rep.slots.len() == 1u64 && rep.slots[0].id == "jp-tyo-wg-103"
+
+    let auto_res: ResolvedEntries = resolve_active_entries(
+        cat,
+        list.view_of(),
+        egress.config.EntryConfig { slots: [], auto: 4u64 },
+    )?
+    let want_ranked: Vec<str> = ["jp-tyo-wg-103", "jp-tyo-wg-102", "jp-tyo-wg-101"]
+    assert ids_of(auto_res.slots.view_of()) == want_ranked
+}
