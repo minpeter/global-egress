@@ -14,7 +14,7 @@ use crate::policy::Policy;
 use crate::pool::entry::{ENTRY_FAILURE_THRESHOLD, EntryInfo, EntryState};
 use crate::pool::inventory::{
     CountryAcquisition, InventoryFile, InventoryHealth, InventoryIp, InventoryPreferred,
-    ProbeResult, ProviderInfo, SlotFilter, SlotInfo, Stats, fetch_public_ip,
+    ProbeResult, ProviderInfo, SlotFilter, SlotInfo, SlotInfoRef, Stats, fetch_public_ip,
 };
 use crate::pool::metrics::{
     CountryFallbackMetric, CountryMetric, EntryFailureMetric, EntryFailureReason, EntryHealth,
@@ -316,7 +316,7 @@ impl Lease {
             return;
         }
         let mut st = self.pool.inner.state.lock().unwrap();
-        if let Some(slot) = st.slots.get_mut(&self.slot.id) {
+        if let Some(slot) = st.slot_by_id_mut(&self.slot.id) {
             slot.leases = slot.leases.saturating_sub(1);
             slot.last_used = Instant::now();
         }
@@ -527,8 +527,9 @@ struct AcquisitionReservation {
 }
 
 struct PoolState {
-    slots: HashMap<String, SlotState>,
-    order: Vec<String>,
+    slots: Vec<SlotState>,
+    order: Vec<usize>,
+    by_id: HashMap<String, usize>,
     entries: Vec<EntryState>,
     sessions: HashMap<String, SessionBinding>,
     pending_sessions: HashMap<String, String>,
@@ -551,6 +552,23 @@ struct PoolState {
     metrics: MetricsState,
     rng: StdRng,
     closing: bool,
+}
+
+impl PoolState {
+    #[inline]
+    fn slot_index(&self, id: &str) -> Option<usize> {
+        self.by_id.get(id).copied()
+    }
+
+    #[inline]
+    fn slot_by_id(&self, id: &str) -> Option<&SlotState> {
+        self.by_id.get(id).map(|&idx| &self.slots[idx])
+    }
+
+    #[inline]
+    fn slot_by_id_mut(&mut self, id: &str) -> Option<&mut SlotState> {
+        self.by_id.get(id).copied().map(|idx| &mut self.slots[idx])
+    }
 }
 
 struct PoolInner {
@@ -583,14 +601,14 @@ impl Pool {
                 "pool requires at least one slot".into(),
             ));
         }
-        let mut slots = HashMap::with_capacity(specs.len());
-        let mut order = Vec::with_capacity(specs.len());
+        let mut slots = Vec::with_capacity(specs.len());
+        let mut seen = HashSet::with_capacity(specs.len());
         let mut has_relay = false;
         for spec in specs {
             if spec.id.is_empty() {
                 return Err(PoolError::InvalidInput("slot id cannot be empty".into()));
             }
-            if slots.contains_key(&spec.id) {
+            if !seen.insert(spec.id.clone()) {
                 return Err(PoolError::InvalidInput(format!(
                     "duplicate slot id {:?}",
                     spec.id
@@ -599,15 +617,20 @@ impl Pool {
             if spec.kind == Kind::RelaySocks {
                 has_relay = true;
             }
-            order.push(spec.id.clone());
-            slots.insert(spec.id.clone(), SlotState::new(spec));
+            slots.push(SlotState::new(spec));
         }
         if has_relay && entries.is_empty() {
             return Err(PoolError::InvalidInput(
                 "relay-socks slots require at least one entry tunnel".into(),
             ));
         }
-        order.sort();
+        slots.sort_by(|a, b| a.spec.id.cmp(&b.spec.id));
+        let mut by_id = HashMap::with_capacity(slots.len());
+        let mut order = Vec::with_capacity(slots.len());
+        for (idx, slot) in slots.iter().enumerate() {
+            by_id.insert(slot.spec.id.clone(), idx);
+            order.push(idx);
+        }
 
         let rng = match opts.rng_seed {
             Some(seed) => StdRng::seed_from_u64(seed),
@@ -620,6 +643,7 @@ impl Pool {
             state: Mutex::new(PoolState {
                 slots,
                 order,
+                by_id,
                 entries: entry_states,
                 sessions: HashMap::new(),
                 pending_sessions: HashMap::new(),
@@ -738,7 +762,7 @@ impl Pool {
         };
         let now = Instant::now();
         let st = self.inner.state.lock().unwrap();
-        let slot_healthy = st.slots.get(slot_id).is_some_and(|slot| {
+        let slot_healthy = st.slot_by_id(slot_id).is_some_and(|slot| {
             slot.spec.kind == Kind::RelaySocks
                 && self.slot_healthy_locked(&st, slot, pol, &health_target, now)
         });
@@ -779,7 +803,7 @@ impl Pool {
         if now >= binding.expires_at || binding.slot_id != slot_id {
             return false;
         }
-        st.slots.get(slot_id).is_some_and(|slot| {
+        st.slot_by_id(slot_id).is_some_and(|slot| {
             self.slot_matches_filters(slot, pol, wall_now)
                 && self.slot_healthy_locked(&st, slot, pol, &health_target, now)
         })
@@ -833,47 +857,46 @@ impl Pool {
             && let Some(sess) = st.sessions.get(&pol.session)
             && now < sess.expires_at
         {
-            let sid = sess.slot_id.clone();
+            let sid_idx = st.slot_index(&sess.slot_id);
             let tor_key = sess.tor_session_key.clone();
-            let matches_policy = st
-                .slots
-                .get(&sid)
-                .is_some_and(|slot| self.slot_matches_filters(slot, pol, wall_now));
-            let healthy = st.slots.get(&sid).is_some_and(|slot| {
-                slot.disabled_until.is_none_or(|u| now >= u)
+            let valid_and_healthy = sid_idx.is_some_and(|idx| {
+                let slot = &st.slots[idx];
+                self.slot_matches_filters(slot, pol, wall_now)
+                    && slot.disabled_until.is_none_or(|u| now >= u)
                     && !slot.cooling_down(target, now)
                     && !slot
                         .public_ip
                         .filter(|_| !slot.spec.rotating)
                         .is_some_and(|ip| ip_cooling_down_locked(&st, target, ip, now))
             });
-            if matches_policy && healthy {
+            if let Some(idx) = sid_idx.filter(|_| valid_and_healthy) {
                 // Verify per-exit & global capacity before reserving.
-                self.check_capacity_locked(&mut st, &sid)?;
-                let (spec, public_ip, selected_cc) = {
-                    let slot = st.slots.get(&sid).unwrap();
+                self.check_capacity_locked(&mut st, idx)?;
+                let (spec, public_ip, selected_cc, needs_wg) = {
+                    let slot = &st.slots[idx];
                     let cc = effective_country(&slot.spec, pol, None);
                     let ip = (!slot.spec.rotating).then_some(slot.public_ip).flatten();
-                    (slot.spec.clone(), ip, cc)
+                    let needs_wg = slot.spec.kind == Kind::WireGuard && !slot.is_open();
+                    (slot.spec.clone(), ip, cc, needs_wg)
                 };
-                if spec.kind == Kind::WireGuard && !st.slots[&sid].is_open() {
+                if needs_wg {
                     self.ensure_open_slot_capacity_locked(&mut st, now)?;
                 }
-                let reservation = self.reserve_acquisition_locked(&mut st, &sid, pol, None, now)?;
+                let reservation = self.reserve_acquisition_locked(&mut st, idx, pol, None, now)?;
                 return Ok((spec, reservation, public_ip, selected_cc, tor_key));
             }
             // Session expired or slot unhealthy/no longer matches policy -> drop and pick fresh.
             if let Some(removed) = st.sessions.remove(&pol.session) {
-                evict_dynamic_tor_session(&st.slots, &removed);
+                evict_dynamic_tor_session(&st.slots, &st.by_id, &removed);
             }
         }
 
         // 2. Explicit slot override (`slot=...`)
         if !pol.slot.is_empty() {
-            let sid = pol.slot.clone();
-            let Some(slot) = st.slots.get(&sid) else {
+            let Some(idx) = st.slot_index(&pol.slot) else {
                 return Err(PoolError::NoCandidate);
             };
+            let slot = &st.slots[idx];
             if !self.slot_matches_filters(slot, pol, wall_now) {
                 return Err(PoolError::NoCandidate);
             }
@@ -883,13 +906,13 @@ impl Pool {
             let needs_wg = slot.spec.kind == Kind::WireGuard && !slot.is_open();
             let spec = slot.spec.clone();
             let public_ip = (!slot.spec.rotating).then_some(slot.public_ip).flatten();
-            self.check_capacity_locked(&mut st, &sid)?;
+            self.check_capacity_locked(&mut st, idx)?;
             if needs_wg {
                 self.ensure_open_slot_capacity_locked(&mut st, now)?;
             }
             let selected_cc = effective_country(&spec, pol, None);
             let tor_key = compute_tor_session_key(&spec, pol);
-            let reservation = self.reserve_acquisition_locked(&mut st, &sid, pol, None, now)?;
+            let reservation = self.reserve_acquisition_locked(&mut st, idx, pol, None, now)?;
             return Ok((spec, reservation, public_ip, selected_cc, tor_key));
         }
 
@@ -897,40 +920,48 @@ impl Pool {
         if !target.is_empty()
             && pol.unique_batch.is_empty()
             && pol.session.is_empty()
-            && let Some(pref_sid) = self.pick_preferred_locked(&mut st, pol, target, now, wall_now)
-            && self.is_under_capacity_locked(&st, &pref_sid)
+            && let Some(pref_idx) = self.pick_preferred_locked(&mut st, pol, target, now, wall_now)
+            && self.is_under_capacity_locked(&st, pref_idx)
         {
             let needs_wg =
-                st.slots[&pref_sid].spec.kind == Kind::WireGuard && !st.slots[&pref_sid].is_open();
+                st.slots[pref_idx].spec.kind == Kind::WireGuard && !st.slots[pref_idx].is_open();
             if !needs_wg || self.ensure_open_slot_capacity_locked(&mut st, now).is_ok() {
                 let pick_idx = if pol.countries.len() > 1 {
                     Some(st.rng.random_range(0..pol.countries.len()))
                 } else {
                     None
                 };
-                let slot = &st.slots[&pref_sid];
+                let slot = &st.slots[pref_idx];
                 let spec = slot.spec.clone();
                 let public_ip = (!slot.spec.rotating).then_some(slot.public_ip).flatten();
                 let selected_cc = effective_country(&spec, pol, pick_idx);
                 let tor_key = compute_tor_session_key(&spec, pol);
                 let reservation =
-                    self.reserve_acquisition_locked(&mut st, &pref_sid, pol, None, now)?;
+                    self.reserve_acquisition_locked(&mut st, pref_idx, pol, None, now)?;
                 if let Some(pset) = st.preferred.get_mut(target) {
-                    pset.rotate_to_tail(&pref_sid);
+                    pset.rotate_to_tail(&spec.id);
                 }
                 return Ok((spec, reservation, public_ip, selected_cc, tor_key));
             }
         }
 
-        // 4. General candidate scan
+        // 4. General candidate scan (dense Vec iteration, zero HashMap lookups)
         let mut matched_any = false;
         let mut matched_healthy = false;
-        let mut ready_candidates: Vec<String> = Vec::new();
-        let mut cold_candidates: Vec<String> = Vec::new();
+        let mut ready_candidates: Vec<usize> = Vec::new();
+        let mut cold_candidates: Vec<usize> = Vec::new();
         let mut batch_blocked_any = false;
 
-        for sid in &st.order {
-            let slot = &st.slots[sid];
+        let active_batch = (!pol.unique_batch.is_empty())
+            .then(|| {
+                st.batches
+                    .get(&pol.unique_batch)
+                    .filter(|b| now < b.expires_at)
+            })
+            .flatten();
+
+        for &idx in &st.order {
+            let slot = &st.slots[idx];
             if !self.slot_matches_filters(slot, pol, wall_now) {
                 continue;
             }
@@ -941,20 +972,18 @@ impl Pool {
             }
             matched_healthy = true;
 
-            if !pol.unique_batch.is_empty()
-                && let Some(batch) = st.batches.get(&pol.unique_batch)
-                && now < batch.expires_at
-                && batch.has_used(sid, slot.public_ip)
+            if let Some(batch) = active_batch
+                && batch.has_used(&slot.spec.id, slot.public_ip)
             {
                 batch_blocked_any = true;
                 continue;
             }
 
-            if self.slot_under_cap(&st, sid) {
+            if self.slot_under_cap(slot) {
                 if slot.ready() {
-                    ready_candidates.push(sid.clone());
+                    ready_candidates.push(idx);
                 } else {
-                    cold_candidates.push(sid.clone());
+                    cold_candidates.push(idx);
                 }
             }
         }
@@ -965,21 +994,21 @@ impl Pool {
             && batch_blocked_any
             && pol.recycle_batch
             && !pol.unique_batch.is_empty()
-            && let Some((recycled_sid, prev_used_at)) =
+            && let Some((recycled_idx, prev_used_at)) =
                 self.pick_oldest_batch_recycle_locked(&st, pol, target, now, wall_now)
         {
-            if st.slots[&recycled_sid].spec.kind == Kind::WireGuard
-                && !st.slots[&recycled_sid].is_open()
+            if st.slots[recycled_idx].spec.kind == Kind::WireGuard
+                && !st.slots[recycled_idx].is_open()
             {
                 self.ensure_open_slot_capacity_locked(&mut st, now)?;
             }
-            let slot = &st.slots[&recycled_sid];
+            let slot = &st.slots[recycled_idx];
             let spec = slot.spec.clone();
             let public_ip = (!slot.spec.rotating).then_some(slot.public_ip).flatten();
             let selected_cc = effective_country(&spec, pol, None);
             let tor_key = compute_tor_session_key(&spec, pol);
             let reservation =
-                self.reserve_acquisition_locked(&mut st, &recycled_sid, pol, prev_used_at, now)?;
+                self.reserve_acquisition_locked(&mut st, recycled_idx, pol, prev_used_at, now)?;
             return Ok((spec, reservation, public_ip, selected_cc, tor_key));
         }
 
@@ -1017,10 +1046,10 @@ impl Pool {
         let failure_threshold = self.inner.opts.failure_threshold.max(1);
         let has_healthy_ready = ready_candidates
             .iter()
-            .any(|sid| st.slots[sid].failures < failure_threshold);
+            .any(|&idx| st.slots[idx].failures < failure_threshold);
         let has_healthy_cold = cold_candidates
             .iter()
-            .any(|sid| st.slots[sid].failures < failure_threshold);
+            .any(|&idx| st.slots[idx].failures < failure_threshold);
         let selected_candidates = if has_healthy_ready {
             filter_non_degraded_candidates(&st, ready_candidates, failure_threshold)
         } else if has_healthy_cold {
@@ -1037,20 +1066,20 @@ impl Pool {
         } else {
             selected_candidates
         };
-        let idx = st.rng.random_range(0..pool_candidates.len());
-        let chosen_sid = pool_candidates.swap_remove(idx);
+        let choice = st.rng.random_range(0..pool_candidates.len());
+        let chosen_idx = pool_candidates.swap_remove(choice);
 
         let pick_idx = if pol.countries.len() > 1 {
             Some(st.rng.random_range(0..pol.countries.len()))
         } else {
             None
         };
-        let slot = &st.slots[&chosen_sid];
+        let slot = &st.slots[chosen_idx];
         let spec = slot.spec.clone();
         let public_ip = (!slot.spec.rotating).then_some(slot.public_ip).flatten();
         let selected_cc = effective_country(&spec, pol, pick_idx);
         let tor_key = compute_tor_session_key(&spec, pol);
-        let reservation = self.reserve_acquisition_locked(&mut st, &chosen_sid, pol, None, now)?;
+        let reservation = self.reserve_acquisition_locked(&mut st, chosen_idx, pol, None, now)?;
         Ok((spec, reservation, public_ip, selected_cc, tor_key))
     }
 
@@ -1163,27 +1192,22 @@ impl Pool {
         true
     }
 
-    fn slot_under_cap(&self, st: &PoolState, sid: &str) -> bool {
-        if self.inner.opts.max_conns_per_exit > 0
-            && let Some(slot) = st.slots.get(sid)
-            && slot.leases >= self.inner.opts.max_conns_per_exit
-        {
-            return false;
-        }
-        true
+    #[inline]
+    fn slot_under_cap(&self, slot: &SlotState) -> bool {
+        self.inner.opts.max_conns_per_exit == 0 || slot.leases < self.inner.opts.max_conns_per_exit
     }
 
-    fn is_under_capacity_locked(&self, st: &PoolState, sid: &str) -> bool {
+    fn is_under_capacity_locked(&self, st: &PoolState, idx: usize) -> bool {
         if self.inner.opts.max_concurrent_conns > 0
             && st.active_leases >= self.inner.opts.max_concurrent_conns
         {
             return false;
         }
-        self.slot_under_cap(st, sid)
+        self.slot_under_cap(&st.slots[idx])
     }
 
-    fn check_capacity_locked(&self, st: &mut PoolState, sid: &str) -> Result<(), PoolError> {
-        if !self.is_under_capacity_locked(st, sid) {
+    fn check_capacity_locked(&self, st: &mut PoolState, idx: usize) -> Result<(), PoolError> {
+        if !self.is_under_capacity_locked(st, idx) {
             st.refused_busy += 1;
             return Err(PoolError::Busy);
         }
@@ -1197,19 +1221,21 @@ impl Pool {
         target: &str,
         now: Instant,
         wall_now: DateTime<Utc>,
-    ) -> Option<String> {
+    ) -> Option<usize> {
         let pset = st.preferred.get_mut(target)?;
         pset.prune(now);
-        let candidates: Vec<String> = pset.items.iter().map(|i| i.slot_id.clone()).collect();
-        for sid in candidates {
-            let Some(slot) = st.slots.get(&sid) else {
-                continue;
-            };
+        let candidate_indices: Vec<usize> = pset
+            .items
+            .iter()
+            .filter_map(|i| st.by_id.get(&i.slot_id).copied())
+            .collect();
+        for idx in candidate_indices {
+            let slot = &st.slots[idx];
             if self.slot_matches_filters(slot, pol, wall_now)
                 && self.slot_healthy_locked(st, slot, pol, target, now)
-                && self.slot_under_cap(st, &sid)
+                && self.slot_under_cap(slot)
             {
-                return Some(sid);
+                return Some(idx);
             }
         }
         None
@@ -1222,16 +1248,16 @@ impl Pool {
         target: &str,
         now: Instant,
         wall_now: DateTime<Utc>,
-    ) -> Option<(String, Option<(IpAddr, Instant)>)> {
+    ) -> Option<(usize, Option<(IpAddr, Instant)>)> {
         let batch = st.batches.get(&pol.unique_batch)?;
-        type RecycleCandidate = (String, Instant, Option<(IpAddr, Instant)>);
+        type RecycleCandidate = (usize, Instant, Option<(IpAddr, Instant)>);
         let mut best: Option<RecycleCandidate> = None;
-        for sid in &st.order {
-            let slot = &st.slots[sid];
+        for &idx in &st.order {
+            let slot = &st.slots[idx];
             if slot.spec.rotating
                 || !self.slot_matches_filters(slot, pol, wall_now)
                 || !self.slot_healthy_locked(st, slot, pol, target, now)
-                || !self.slot_under_cap(st, sid)
+                || !self.slot_under_cap(slot)
             {
                 continue;
             }
@@ -1242,14 +1268,14 @@ impl Pool {
                 continue;
             };
             match &best {
-                None => best = Some((sid.clone(), used_at, Some((ip, used_at)))),
+                None => best = Some((idx, used_at, Some((ip, used_at)))),
                 Some((_, best_at, _)) if used_at < *best_at => {
-                    best = Some((sid.clone(), used_at, Some((ip, used_at))));
+                    best = Some((idx, used_at, Some((ip, used_at))));
                 }
                 _ => {}
             }
         }
-        best.map(|(sid, _, prev)| (sid, prev))
+        best.map(|(idx, _, prev)| (idx, prev))
     }
 
     fn ensure_open_slot_capacity_locked(
@@ -1265,19 +1291,20 @@ impl Pool {
             return Err(PoolError::TunnelBudget);
         }
 
-        let open_count = st.slots.values().filter(|s| s.is_open()).count()
+        let open_count = st.slots.iter().filter(|s| s.is_open()).count()
             + st.pending_tunnel_opens
             + st.probe_tunnels;
         if self.inner.opts.max_active > 0 && open_count >= self.inner.opts.max_active {
             // Evict the least-recently-used idle open WireGuard tunnel.
             let victim = st
                 .slots
-                .values()
-                .filter(|s| s.is_open() && s.leases == 0)
-                .min_by_key(|s| s.last_used)
-                .map(|s| s.spec.id.clone());
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.is_open() && s.leases == 0)
+                .min_by_key(|(_, s)| s.last_used)
+                .map(|(idx, _)| idx);
             if let Some(vid) = victim {
-                close_slot_locked(st, &vid);
+                close_slot_idx_locked(st, vid);
             } else {
                 return Err(PoolError::Capacity);
             }
@@ -1288,11 +1315,12 @@ impl Pool {
     fn reserve_acquisition_locked(
         &self,
         st: &mut PoolState,
-        sid: &str,
+        idx: usize,
         pol: &Policy,
         previous_ip_used_at: Option<(IpAddr, Instant)>,
         now: Instant,
     ) -> Result<AcquisitionReservation, PoolError> {
+        let sid = st.slots[idx].spec.id.clone();
         let mut pending_session = None;
         if !pol.session.is_empty() && !st.sessions.contains_key(&pol.session) {
             if self.inner.opts.max_sessions > 0
@@ -1307,7 +1335,7 @@ impl Pool {
             if let std::collections::hash_map::Entry::Vacant(entry) =
                 st.pending_sessions.entry(pol.session.clone())
             {
-                entry.insert(sid.to_string());
+                entry.insert(sid.clone());
                 pending_session = Some(pol.session.clone());
             }
         }
@@ -1339,28 +1367,26 @@ impl Pool {
                     BatchState::new(generation, now + ttl),
                 );
             }
-            let ip = st.slots[sid].public_ip;
+            let ip = st.slots[idx].public_ip;
             let batch = st.batches.get_mut(&pol.unique_batch).unwrap();
             let generation = batch.generation;
             batch.expires_at = now + ttl;
-            batch.reserve(sid, ip, now);
+            batch.reserve(&sid, ip, now);
             batch_res = Some(BatchReservation {
                 name: pol.unique_batch.clone(),
                 generation,
-                slot_id: sid.to_string(),
+                slot_id: sid.clone(),
                 created_batch: !exists,
                 previous_ip_used_at,
             });
         }
 
-        if let Some(slot) = st.slots.get_mut(sid) {
-            slot.leases += 1;
-            slot.last_used = now;
-        }
+        st.slots[idx].leases += 1;
+        st.slots[idx].last_used = now;
         st.active_leases += 1;
 
         Ok(AcquisitionReservation {
-            slot_id: sid.to_string(),
+            slot_id: sid,
             pending_session,
             batch: batch_res,
         })
@@ -1393,22 +1419,20 @@ impl Pool {
             if let Some(old) = prev {
                 let same_backend = old.slot_id == res.slot_id
                     || st
-                        .slots
-                        .get(&old.slot_id)
+                        .slot_by_id(&old.slot_id)
                         .and_then(|s| s.spec.tor_backend.as_ref())
                         .zip(
-                            st.slots
-                                .get(&res.slot_id)
+                            st.slot_by_id(&res.slot_id)
                                 .and_then(|s| s.spec.tor_backend.as_ref()),
                         )
                         .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
                 if old.tor_session_key != tor_session_key || !same_backend {
-                    evict_dynamic_tor_session(&st.slots, &old);
+                    evict_dynamic_tor_session(&st.slots, &st.by_id, &old);
                 }
             }
         }
         st.acquisitions += 1;
-        if let Some(slot) = st.slots.get(&res.slot_id) {
+        if let Some(slot) = st.slot_by_id(&res.slot_id) {
             let cc = effective_country(&slot.spec, pol, None);
             if !cc.is_empty() {
                 *st.country_acquisitions.entry(cc).or_default() += 1;
@@ -1420,7 +1444,7 @@ impl Pool {
         let Ok(mut st) = self.inner.state.lock() else {
             return;
         };
-        if let Some(slot) = st.slots.get_mut(&res.slot_id) {
+        if let Some(slot) = st.slot_by_id_mut(&res.slot_id) {
             slot.leases = slot.leases.saturating_sub(1);
         }
         st.active_leases = st.active_leases.saturating_sub(1);
@@ -1561,7 +1585,7 @@ impl Pool {
     fn record_test_wg_open(&self, sid: &str) -> Result<(), PoolError> {
         let now = Instant::now();
         let mut st = self.inner.state.lock().unwrap();
-        let is_open = st.slots.get(sid).is_some_and(SlotState::is_open);
+        let is_open = st.slot_by_id(sid).is_some_and(SlotState::is_open);
         if is_open {
             return Ok(());
         }
@@ -1737,13 +1761,13 @@ impl Pool {
                 if st.closing {
                     return Err(PoolError::Closed);
                 }
-                let Some(slot) = st.slots.get_mut(&spec.id) else {
+                let Some(idx) = st.slot_index(&spec.id) else {
                     return Err(PoolError::NotFound);
                 };
-                if let Some(ref tun) = slot.tunnel {
+                if let Some(ref tun) = st.slots[idx].tunnel {
                     return Ok(Arc::clone(tun));
                 }
-                if let Some(ref n) = slot.opening {
+                if let Some(ref n) = st.slots[idx].opening {
                     Some(Arc::clone(n))
                 } else {
                     let now = Instant::now();
@@ -1755,7 +1779,7 @@ impl Pool {
                         return Err(PoolError::TunnelBudget);
                     }
                     let notify = Arc::new(Notify::new());
-                    st.slots.get_mut(&spec.id).unwrap().opening = Some(notify);
+                    st.slots[idx].opening = Some(notify);
                     st.pending_tunnel_opens += 1;
                     None
                 }
@@ -1795,7 +1819,7 @@ impl Pool {
                         TunnelResult::Success,
                         elapsed,
                     );
-                    if let Some(slot) = st.slots.get_mut(&spec.id) {
+                    if let Some(slot) = st.slot_by_id_mut(&spec.id) {
                         slot.tunnel = Some(Arc::clone(&tun));
                         slot.failures = 0;
                         slot.last_error.clear();
@@ -1817,7 +1841,7 @@ impl Pool {
                         TunnelResult::Failure,
                         elapsed,
                     );
-                    if let Some(slot) = st.slots.get_mut(&spec.id)
+                    if let Some(slot) = st.slot_by_id_mut(&spec.id)
                         && let Some(n) = slot.opening.take()
                     {
                         n.notify_waiters();
@@ -1833,7 +1857,7 @@ impl Pool {
     fn finish_wg_open_err(&self, sid: &str, msg: &str) {
         let mut st = self.inner.state.lock().unwrap();
         st.pending_tunnel_opens = st.pending_tunnel_opens.saturating_sub(1);
-        if let Some(slot) = st.slots.get_mut(sid)
+        if let Some(slot) = st.slot_by_id_mut(sid)
             && let Some(n) = slot.opening.take()
         {
             n.notify_waiters();
@@ -1979,7 +2003,7 @@ impl Pool {
         let threshold = self.inner.opts.failure_threshold.max(1);
         let base_cd = self.inner.opts.failure_cooldown;
         let mut tripped = false;
-        if let Some(slot) = st.slots.get_mut(sid) {
+        if let Some(slot) = st.slot_by_id_mut(sid) {
             slot.failures += 1;
             slot.last_error = err.to_string();
             if slot.failures >= threshold {
@@ -2006,7 +2030,7 @@ impl Pool {
                 .collect();
             for name in evicted_sessions {
                 if let Some(binding) = st.sessions.remove(&name) {
-                    evict_dynamic_tor_session(&st.slots, &binding);
+                    evict_dynamic_tor_session(&st.slots, &st.by_id, &binding);
                 }
             }
             for pset in st.preferred.values_mut() {
@@ -2018,7 +2042,7 @@ impl Pool {
     /// Clears the consecutive failure streak on a slot after a successful dial.
     pub fn note_dial_success(&self, lease: &Lease) {
         let mut st = self.inner.state.lock().unwrap();
-        if let Some(slot) = st.slots.get_mut(&lease.slot.id)
+        if let Some(slot) = st.slot_by_id_mut(&lease.slot.id)
             && (slot.failures > 0 || !slot.last_error.is_empty())
         {
             slot.failures = 0;
@@ -2053,7 +2077,7 @@ impl Pool {
     /// Records relayed payload byte totals on slot, entry, and Prometheus metrics.
     pub fn record_traffic(&self, lease: &Lease, sent: u64, received: u64) {
         let mut st = self.inner.state.lock().unwrap();
-        if let Some(slot) = st.slots.get_mut(&lease.slot.id) {
+        if let Some(slot) = st.slot_by_id_mut(&lease.slot.id) {
             slot.bytes_sent = slot.bytes_sent.saturating_add(sent);
             slot.bytes_received = slot.bytes_received.saturating_add(received);
         }
@@ -2128,7 +2152,7 @@ impl Pool {
         if let Some(binding) = st.sessions.remove(name) {
             st.rotations += 1;
             if let Some(tor_key) = binding.tor_session_key
-                && let Some(slot) = st.slots.get(&binding.slot_id)
+                && let Some(slot) = st.slot_by_id(&binding.slot_id)
                 && let Some(ref backend) = slot.spec.tor_backend
             {
                 backend.rotate_session(&tor_key);
@@ -2147,7 +2171,7 @@ impl Pool {
         if now >= binding.expires_at {
             return None;
         }
-        let slot = st.slots.get(&binding.slot_id)?;
+        let slot = st.slot_by_id(&binding.slot_id)?;
         Some(SessionInfo {
             name: name.to_string(),
             slot: slot.spec.id.clone(),
@@ -2196,7 +2220,7 @@ impl Pool {
 
         // Validate identity if both slot and public_ip are supplied and slot has known IP.
         if !slot_id.is_empty() {
-            let Some(slot) = st.slots.get(&slot_id) else {
+            let Some(slot) = st.slot_by_id(&slot_id) else {
                 return Err(PoolError::NotFound);
             };
             let known_ip = (!slot.spec.rotating).then_some(slot.public_ip).flatten();
@@ -2214,8 +2238,7 @@ impl Pool {
         let resolved_ip = input.public_ip.or_else(|| {
             (!slot_id.is_empty())
                 .then(|| {
-                    st.slots
-                        .get(&slot_id)
+                    st.slot_by_id(&slot_id)
                         .filter(|s| !s.spec.rotating)
                         .and_then(|s| s.public_ip)
                 })
@@ -2228,7 +2251,7 @@ impl Pool {
 
         if is_healthy {
             if !slot_id.is_empty()
-                && let Some(slot) = st.slots.get_mut(&slot_id)
+                && let Some(slot) = st.slot_by_id_mut(&slot_id)
             {
                 if target.is_empty() {
                     slot.disabled_until = None;
@@ -2260,7 +2283,7 @@ impl Pool {
             cooldown_until = Some(until_wall);
 
             if !slot_id.is_empty()
-                && let Some(slot) = st.slots.get_mut(&slot_id)
+                && let Some(slot) = st.slot_by_id_mut(&slot_id)
             {
                 if target.is_empty() {
                     slot.disabled_until = Some(until);
@@ -2287,8 +2310,9 @@ impl Pool {
                     }
                 }
                 // Also cool down sibling slots sharing the same public IP.
-                for (id, slot) in st.slots.iter_mut() {
-                    if !slot.spec.rotating && slot.public_ip == Some(ip) && id != &slot_id {
+                for slot in &mut st.slots {
+                    if !slot.spec.rotating && slot.public_ip == Some(ip) && slot.spec.id != slot_id
+                    {
                         if target.is_empty() {
                             slot.disabled_until = Some(until);
                             slot.disabled_until_wall = Some(until_wall);
@@ -2313,7 +2337,7 @@ impl Pool {
             && !input.session.is_empty()
             && let Some(binding) = st.sessions.remove(&input.session)
         {
-            evict_dynamic_tor_session(&st.slots, &binding);
+            evict_dynamic_tor_session(&st.slots, &st.by_id, &binding);
             st.rotations += 1;
             session_rotated = true;
         }
@@ -2354,17 +2378,16 @@ impl Pool {
             slot_id = st
                 .order
                 .iter()
-                .find(|id| {
-                    let s = &st.slots[*id];
-                    !s.spec.rotating && s.public_ip == Some(ip)
+                .find_map(|&idx| {
+                    let s = &st.slots[idx];
+                    (!s.spec.rotating && s.public_ip == Some(ip)).then(|| s.spec.id.clone())
                 })
-                .cloned()
                 .unwrap_or_default();
         }
         if slot_id.is_empty() {
             return Err(PoolError::NotFound);
         }
-        let Some(slot) = st.slots.get(&slot_id) else {
+        let Some(slot) = st.slot_by_id(&slot_id) else {
             return Err(PoolError::NotFound);
         };
         let known_ip = (!slot.spec.rotating).then_some(slot.public_ip).flatten();
@@ -2408,22 +2431,9 @@ impl Pool {
         let now = Instant::now();
         let st = self.inner.state.lock().unwrap();
         let mut out = Vec::new();
-        for sid in &st.order {
-            let slot = &st.slots[sid];
-            if !filter.provider.is_empty()
-                && !slot.spec.provider.eq_ignore_ascii_case(&filter.provider)
-            {
-                continue;
-            }
-            if !filter.country.is_empty()
-                && !slot.spec.country.eq_ignore_ascii_case(&filter.country)
-            {
-                continue;
-            }
-            if !filter.city.is_empty() && !slot.spec.city.eq_ignore_ascii_case(&filter.city) {
-                continue;
-            }
-            if filter.open_only && !slot.is_open() {
+        for &idx in &st.order {
+            let slot = &st.slots[idx];
+            if !slot_matches_slot_filter(slot, filter) {
                 continue;
             }
             let (public_ip, ip_checked_at) = if slot.spec.rotating {
@@ -2461,6 +2471,93 @@ impl Pool {
         out
     }
 
+    /// Serializes `GET /v1/slots` in 1 pass directly from borrowed dense slot
+    /// state without cloning per-slot strings or building an intermediate
+    /// `serde_json::Value` DOM.
+    pub(crate) fn slots_json_pretty(&self, filter: &SlotFilter, limit: Option<usize>) -> Vec<u8> {
+        #[derive(Serialize)]
+        struct SlotsEnvelope<'a> {
+            count: usize,
+            slots: &'a [SlotInfoRef<'a>],
+        }
+
+        if limit == Some(0) {
+            let mut body = Vec::with_capacity(32);
+            let _ = serde_json::to_writer_pretty(
+                &mut body,
+                &SlotsEnvelope {
+                    count: 0,
+                    slots: &[],
+                },
+            );
+            body.push(b'\n');
+            return body;
+        }
+
+        let now = Instant::now();
+        let st = self.inner.state.lock().unwrap();
+        let cap = limit.map_or(st.slots.len(), |lim| lim.min(st.slots.len()));
+        let mut items: Vec<SlotInfoRef<'_>> = Vec::with_capacity(cap);
+        for &idx in &st.order {
+            let slot = &st.slots[idx];
+            if !slot_matches_slot_filter(slot, filter) {
+                continue;
+            }
+            let (public_ip, ip_checked_at) = if slot.spec.rotating {
+                (None, None)
+            } else {
+                (slot.public_ip, slot.ip_checked_at)
+            };
+            if filter.with_ip && public_ip.is_none() {
+                continue;
+            }
+            let active_cooldowns = slot.cooldowns.values().filter(|&&u| now < u).count();
+            items.push(SlotInfoRef {
+                id: &slot.spec.id,
+                provider: &slot.spec.provider,
+                country: &slot.spec.country,
+                city: &slot.spec.city,
+                kind: slot.spec.kind.as_str(),
+                target: slot.spec.target_cow(),
+                rotating: slot.spec.rotating,
+                open: slot.is_open(),
+                leases: slot.leases,
+                public_ip,
+                ip_checked_at,
+                failures: slot.failures,
+                bytes_sent: slot.bytes_sent,
+                bytes_received: slot.bytes_received,
+                last_error: &slot.last_error,
+                disabled_until: slot
+                    .disabled_until
+                    .filter(|&u| now < u)
+                    .and(slot.disabled_until_wall),
+                cooldowns: active_cooldowns,
+            });
+            if let Some(lim) = limit
+                && items.len() >= lim
+            {
+                break;
+            }
+        }
+
+        let mut body = Vec::with_capacity(64 + items.len().saturating_mul(384));
+        if serde_json::to_writer_pretty(
+            &mut body,
+            &SlotsEnvelope {
+                count: items.len(),
+                slots: &items,
+            },
+        )
+        .is_err()
+        {
+            body.clear();
+            body.extend_from_slice(b"{}");
+        }
+        body.push(b'\n');
+        body
+    }
+
     /// Returns shared WireGuard entry tunnel snapshots (`GET /v1/entries`).
     pub fn entries(&self) -> Vec<EntryInfo> {
         let st = self.inner.state.lock().unwrap();
@@ -2471,13 +2568,13 @@ impl Pool {
     pub fn providers(&self) -> Vec<ProviderInfo> {
         let st = self.inner.state.lock().unwrap();
         let mut by_provider: BTreeMap<
-            String,
+            &str,
             (Kind, ProviderCapabilities, usize, usize, HashSet<IpAddr>),
         > = BTreeMap::new();
-        for sid in &st.order {
-            let slot = &st.slots[sid];
+        for &idx in &st.order {
+            let slot = &st.slots[idx];
             let entry = by_provider
-                .entry(slot.spec.provider.clone())
+                .entry(slot.spec.provider.as_str())
                 .or_insert_with(|| (slot.spec.kind, slot.spec.capabilities, 0, 0, HashSet::new()));
             entry.2 += 1;
             if !slot.spec.rotating
@@ -2491,7 +2588,7 @@ impl Pool {
             .into_iter()
             .map(
                 |(id, (kind, capabilities, slots, known_ips, uniq))| ProviderInfo {
-                    id,
+                    id: id.to_string(),
                     kind: kind.as_str().to_string(),
                     slots,
                     known_ips,
@@ -2504,16 +2601,25 @@ impl Pool {
 
     /// Returns sorted distinct known public egress IPs (`GET /v1/ips`).
     pub fn unique_public_ips(&self) -> Vec<String> {
+        self.unique_public_ip_addrs()
+            .into_iter()
+            .map(|ip| ip.to_string())
+            .collect()
+    }
+
+    /// Returns sorted distinct known public egress IPs without intermediate
+    /// per-IP `String` allocations (used by `GET /v1/ips`).
+    pub(crate) fn unique_public_ip_addrs(&self) -> Vec<IpAddr> {
         let st = self.inner.state.lock().unwrap();
         let mut set: BTreeSet<IpAddr> = BTreeSet::new();
-        for slot in st.slots.values() {
+        for slot in &st.slots {
             if !slot.spec.rotating
                 && let Some(ip) = slot.public_ip
             {
                 set.insert(ip);
             }
         }
-        set.into_iter().map(|ip| ip.to_string()).collect()
+        set.into_iter().collect()
     }
 
     /// Returns cumulative acquisitions grouped by country (`GET /v1/country-acquisitions`).
@@ -2546,13 +2652,13 @@ impl Pool {
         let mut disabled_slots = 0usize;
         let mut slots_with_known_ip = 0usize;
         let mut unique_ips: HashSet<IpAddr> = HashSet::new();
-        let mut countries: HashSet<String> = HashSet::new();
-        let mut cities: HashSet<String> = HashSet::new();
-        let mut providers: HashSet<String> = HashSet::new();
+        let mut countries: HashSet<&str> = HashSet::new();
+        let mut cities: HashSet<&str> = HashSet::new();
+        let mut providers: HashSet<&str> = HashSet::new();
         let mut bytes_sent_total = 0u64;
         let mut bytes_received_total = 0u64;
 
-        for slot in st.slots.values() {
+        for slot in &st.slots {
             if slot.is_open() {
                 open_tunnels += 1;
             }
@@ -2566,13 +2672,13 @@ impl Pool {
                 unique_ips.insert(ip);
             }
             if !slot.spec.country.is_empty() {
-                countries.insert(slot.spec.country.clone());
+                countries.insert(slot.spec.country.as_str());
             }
             if !slot.spec.city.is_empty() {
-                cities.insert(slot.spec.city.clone());
+                cities.insert(slot.spec.city.as_str());
             }
             if !slot.spec.provider.is_empty() {
-                providers.insert(slot.spec.provider.clone());
+                providers.insert(slot.spec.provider.as_str());
             }
             bytes_sent_total = bytes_sent_total.saturating_add(slot.bytes_sent);
             bytes_received_total = bytes_received_total.saturating_add(slot.bytes_received);
@@ -2641,7 +2747,7 @@ impl Pool {
         ];
 
         let mut known_ips: HashSet<IpAddr> = HashSet::new();
-        for slot in st.slots.values() {
+        for slot in &st.slots {
             if !slot.spec.rotating
                 && let Some(ip) = slot.public_ip
             {
@@ -2778,7 +2884,7 @@ impl Pool {
         let started = Instant::now();
         let spec = {
             let st = self.inner.state.lock().unwrap();
-            match st.slots.get(slot_id) {
+            match st.slot_by_id(slot_id) {
                 Some(s) => s.spec.clone(),
                 None => {
                     return ProbeResult {
@@ -2831,7 +2937,7 @@ impl Pool {
                 let now = Instant::now();
                 let mut st = self.inner.state.lock().unwrap();
                 let mut stored_static = false;
-                if let Some(slot) = st.slots.get_mut(&spec.id) {
+                if let Some(slot) = st.slot_by_id_mut(&spec.id) {
                     if !slot.spec.rotating {
                         slot.public_ip = Some(ip);
                         slot.ip_checked_at = Some(Utc::now());
@@ -2876,7 +2982,7 @@ impl Pool {
     /// Sets a slot's known public IP (used by inventory loader and tests).
     pub fn set_known_ip(&self, slot_id: &str, ip: IpAddr, checked_at: DateTime<Utc>) {
         let mut st = self.inner.state.lock().unwrap();
-        if let Some(slot) = st.slots.get_mut(slot_id)
+        if let Some(slot) = st.slot_by_id_mut(slot_id)
             && !slot.spec.rotating
         {
             slot.public_ip = Some(ip);
@@ -2902,8 +3008,8 @@ impl Pool {
     ) -> Vec<String> {
         let st = self.inner.state.lock().unwrap();
         let mut due: Vec<(Option<DateTime<Utc>>, String)> = Vec::new();
-        for sid in &st.order {
-            let slot = &st.slots[sid];
+        for &idx in &st.order {
+            let slot = &st.slots[idx];
             if !slot_supports_background_ip_refresh(slot, mono_now) {
                 continue;
             }
@@ -2916,7 +3022,7 @@ impl Pool {
                 },
             };
             if is_due {
-                due.push((slot.ip_checked_at, sid.clone()));
+                due.push((slot.ip_checked_at, slot.spec.id.clone()));
             }
         }
         // Probe missing IPs first (`None`), then oldest timestamps first so slots
@@ -3149,8 +3255,8 @@ impl Pool {
             let wg_specs: Vec<Spec> = st
                 .order
                 .iter()
-                .filter_map(|id| {
-                    let s = &st.slots[id];
+                .filter_map(|&idx| {
+                    let s = &st.slots[idx];
                     (s.spec.kind == Kind::WireGuard).then(|| s.spec.clone())
                 })
                 .take(count)
@@ -3178,8 +3284,8 @@ impl Pool {
             let st = self.inner.state.lock().unwrap();
             let mut seen_tor = HashSet::new();
             let mut tors: Vec<Arc<TorBackend>> = Vec::new();
-            for id in &st.order {
-                let s = &st.slots[id];
+            for &idx in &st.order {
+                let s = &st.slots[idx];
                 if let Some(ref b) = s.spec.tor_backend
                     && seen_tor.insert(b.id().to_string())
                 {
@@ -3214,12 +3320,12 @@ impl Pool {
             self.expire_locked(&mut st, now);
 
             let mut slots = BTreeMap::new();
-            for (id, slot) in &st.slots {
+            for slot in &st.slots {
                 if !slot.spec.rotating
                     && let Some(ip) = slot.public_ip
                 {
                     slots.insert(
-                        id.clone(),
+                        slot.spec.id.clone(),
                         InventoryIp {
                             public_ip: ip.to_string(),
                             checked_at: slot.ip_checked_at.unwrap_or(wall_now),
@@ -3304,7 +3410,7 @@ impl Pool {
 
         for (id, item) in inv.slots {
             if let Ok(ip) = item.public_ip.parse::<IpAddr>()
-                && let Some(slot) = st.slots.get_mut(&id)
+                && let Some(slot) = st.slot_by_id_mut(&id)
                 && !slot.spec.rotating
             {
                 slot.public_ip = Some(ip);
@@ -3320,7 +3426,7 @@ impl Pool {
                 continue;
             }
             for pref in h.preferred {
-                if pref.expires_at <= wall_now || !st.slots.contains_key(&pref.slot) {
+                if pref.expires_at <= wall_now || !st.by_id.contains_key(&pref.slot) {
                     continue;
                 }
                 if let Ok(rem) = (pref.expires_at - wall_now).to_std() {
@@ -3391,7 +3497,7 @@ impl Pool {
         }
 
         for id in next_specs.keys() {
-            if let Some(existing) = st.slots.get(id)
+            if let Some(existing) = st.slot_by_id(id)
                 && existing.spec.kind != Kind::RelaySocks
             {
                 return Err(PoolError::InvalidInput(format!(
@@ -3402,47 +3508,57 @@ impl Pool {
 
         let old_relay_count = st
             .slots
-            .values()
+            .iter()
             .filter(|s| s.spec.kind == Kind::RelaySocks)
             .count();
 
         let mut retained = 0usize;
         let mut added = 0usize;
-        let mut next_slots: HashMap<String, SlotState> = HashMap::new();
+        let mut next_slots: Vec<SlotState> = Vec::with_capacity(st.slots.len());
         let mut removed_slots: HashMap<String, SlotState> = HashMap::new();
 
-        for (id, slot) in st.slots.drain() {
+        for slot in st.slots.drain(..) {
             if slot.spec.kind != Kind::RelaySocks {
-                next_slots.insert(id, slot);
-            } else if let Some(updated) = next_specs.remove(&id) {
+                next_slots.push(slot);
+            } else if let Some(updated) = next_specs.remove(&slot.spec.id) {
                 let mut kept = slot;
                 kept.spec = updated;
-                next_slots.insert(id, kept);
+                next_slots.push(kept);
                 retained += 1;
             } else {
-                removed_slots.insert(id, slot);
+                removed_slots.insert(slot.spec.id.clone(), slot);
             }
         }
-        for (id, spec) in next_specs {
-            next_slots.insert(id, SlotState::new(spec));
+        for (_, spec) in next_specs {
+            next_slots.push(SlotState::new(spec));
             added += 1;
         }
 
         let removed = old_relay_count.saturating_sub(retained);
-        let mut order: Vec<String> = next_slots.keys().cloned().collect();
-        order.sort();
+        next_slots.sort_by(|a, b| a.spec.id.cmp(&b.spec.id));
+        let mut by_id = HashMap::with_capacity(next_slots.len());
+        let mut order = Vec::with_capacity(next_slots.len());
+        for (idx, slot) in next_slots.iter().enumerate() {
+            by_id.insert(slot.spec.id.clone(), idx);
+            order.push(idx);
+        }
         st.slots = next_slots;
+        st.by_id = by_id;
         st.order = order;
-        let valid_ids: HashSet<String> = st.slots.keys().cloned().collect();
         let dropped_sessions: Vec<String> = st
             .sessions
             .iter()
-            .filter(|(_, s)| !valid_ids.contains(&s.slot_id))
+            .filter(|(_, s)| !st.by_id.contains_key(&s.slot_id))
             .map(|(k, _)| k.clone())
             .collect();
         for key in dropped_sessions {
             if let Some(binding) = st.sessions.remove(&key) {
-                evict_dynamic_tor_session_from(&st.slots, Some(&removed_slots), &binding);
+                evict_dynamic_tor_session_from(
+                    &st.slots,
+                    &st.by_id,
+                    Some(&removed_slots),
+                    &binding,
+                );
             }
         }
 
@@ -3528,16 +3644,14 @@ impl Pool {
         self.prune_tunnel_opens_locked(&mut st, now);
         if !self.inner.opts.idle_ttl.is_zero() {
             let idle_ttl = self.inner.opts.idle_ttl;
-            let idle_ids: Vec<String> = st
-                .slots
-                .values()
-                .filter(|s| {
-                    s.is_open() && s.leases == 0 && now.duration_since(s.last_used) >= idle_ttl
-                })
-                .map(|s| s.spec.id.clone())
-                .collect();
-            for sid in idle_ids {
-                close_slot_locked(&mut st, &sid);
+            for slot in &mut st.slots {
+                if slot.is_open()
+                    && slot.leases == 0
+                    && now.duration_since(slot.last_used) >= idle_ttl
+                    && let Some(tun) = slot.tunnel.take()
+                {
+                    tokio::spawn(async move { tun.close().await });
+                }
             }
         }
     }
@@ -3548,7 +3662,7 @@ impl Pool {
             let mut st = self.inner.state.lock().unwrap();
             st.closing = true;
             let mut out = Vec::new();
-            for slot in st.slots.values_mut() {
+            for slot in &mut st.slots {
                 if let Some(t) = slot.tunnel.take() {
                     out.push(t);
                 }
@@ -3597,11 +3711,11 @@ impl Pool {
             .collect();
         for key in expired_sessions {
             if let Some(binding) = st.sessions.remove(&key) {
-                evict_dynamic_tor_session(&st.slots, &binding);
+                evict_dynamic_tor_session(&st.slots, &st.by_id, &binding);
             }
         }
         st.batches.retain(|_, b| now < b.expires_at);
-        for slot in st.slots.values_mut() {
+        for slot in &mut st.slots {
             slot.prune_cooldowns(now);
         }
         for pset in st.preferred.values_mut() {
@@ -3663,95 +3777,109 @@ fn socks_dial_error_to_io(err: SocksDialError) -> io::Error {
     io::Error::new(err.io_error_kind(), err)
 }
 
-/// Filters `candidates` down to those with the fewest active live sticky
-/// sessions bound to their `slot_id` and non-rotating measured `public_ip`.
-/// Candidates with 0 active sessions on both slot and IP rank strictly first.
-fn filter_non_degraded_candidates(
-    st: &PoolState,
-    candidates: Vec<String>,
-    failure_threshold: usize,
-) -> Vec<String> {
-    if candidates.len() <= 1 {
-        return candidates;
+fn slot_matches_slot_filter(slot: &SlotState, filter: &SlotFilter) -> bool {
+    if !filter.provider.is_empty() && !slot.spec.provider.eq_ignore_ascii_case(&filter.provider) {
+        return false;
     }
-    let healthy: Vec<String> = candidates
-        .iter()
-        .filter(|sid| {
-            st.slots
-                .get(*sid)
-                .is_some_and(|s| s.failures < failure_threshold)
-        })
-        .cloned()
-        .collect();
-    if healthy.is_empty() {
-        candidates
-    } else {
-        healthy
+    if !filter.country.is_empty() && !slot.spec.country.eq_ignore_ascii_case(&filter.country) {
+        return false;
     }
+    if !filter.city.is_empty() && !slot.spec.city.eq_ignore_ascii_case(&filter.city) {
+        return false;
+    }
+    if filter.open_only && !slot.is_open() {
+        return false;
+    }
+    true
 }
 
+/// Filters `candidates` down to those with `failures < failure_threshold` in
+/// place when at least one healthy candidate exists.
+fn filter_non_degraded_candidates(
+    st: &PoolState,
+    mut candidates: Vec<usize>,
+    failure_threshold: usize,
+) -> Vec<usize> {
+    if candidates.len() <= 1 {
+        return candidates;
+    }
+    if candidates
+        .iter()
+        .any(|&idx| st.slots[idx].failures < failure_threshold)
+    {
+        candidates.retain(|&idx| st.slots[idx].failures < failure_threshold);
+    }
+    candidates
+}
+
+/// Filters `candidates` down to those with the fewest active live sticky
+/// sessions bound to their slot index and non-rotating measured `public_ip`.
+/// Candidates with 0 active sessions on both slot and IP rank strictly first.
 fn filter_least_used_session_candidates(
     st: &PoolState,
-    candidates: Vec<String>,
+    candidates: Vec<usize>,
     session_name: &str,
     now: Instant,
-) -> Vec<String> {
+) -> Vec<usize> {
     if candidates.len() <= 1 {
         return candidates;
     }
 
-    let mut slot_sessions: HashMap<&str, usize> = HashMap::new();
+    let mut slot_sessions: HashMap<usize, usize> = HashMap::new();
     let mut ip_sessions: HashMap<IpAddr, usize> = HashMap::new();
 
     for (name, binding) in &st.sessions {
         if now >= binding.expires_at || name == session_name {
             continue;
         }
-        *slot_sessions.entry(binding.slot_id.as_str()).or_default() += 1;
-        if let Some(slot) = st.slots.get(&binding.slot_id)
-            && !slot.spec.rotating
-            && let Some(ip) = slot.public_ip
-        {
-            *ip_sessions.entry(ip).or_default() += 1;
+        if let Some(&idx) = st.by_id.get(&binding.slot_id) {
+            *slot_sessions.entry(idx).or_default() += 1;
+            let slot = &st.slots[idx];
+            if !slot.spec.rotating
+                && let Some(ip) = slot.public_ip
+            {
+                *ip_sessions.entry(ip).or_default() += 1;
+            }
         }
     }
     for (name, sid) in &st.pending_sessions {
         if name == session_name || st.sessions.contains_key(name) {
             continue;
         }
-        *slot_sessions.entry(sid.as_str()).or_default() += 1;
-        if let Some(slot) = st.slots.get(sid)
-            && !slot.spec.rotating
-            && let Some(ip) = slot.public_ip
-        {
-            *ip_sessions.entry(ip).or_default() += 1;
+        if let Some(&idx) = st.by_id.get(sid) {
+            *slot_sessions.entry(idx).or_default() += 1;
+            let slot = &st.slots[idx];
+            if !slot.spec.rotating
+                && let Some(ip) = slot.public_ip
+            {
+                *ip_sessions.entry(ip).or_default() += 1;
+            }
         }
     }
 
     let mut best_key: Option<(usize, usize)> = None;
-    let mut best: Vec<String> = Vec::new();
-    for sid in candidates {
-        let slot_cnt = slot_sessions.get(sid.as_str()).copied().unwrap_or(0);
-        let ip_cnt = st
-            .slots
-            .get(&sid)
-            .filter(|s| !s.spec.rotating)
-            .and_then(|s| s.public_ip)
+    let mut best: Vec<usize> = Vec::new();
+    for idx in candidates {
+        let slot_cnt = slot_sessions.get(&idx).copied().unwrap_or(0);
+        let slot = &st.slots[idx];
+        let ip_cnt = (!slot.spec.rotating)
+            .then_some(slot.public_ip)
+            .flatten()
             .and_then(|ip| ip_sessions.get(&ip).copied())
             .unwrap_or(0);
         let key = (ip_cnt.max(slot_cnt), slot_cnt);
         match best_key {
             None => {
                 best_key = Some(key);
-                best.push(sid);
+                best.push(idx);
             }
             Some(cur) if key < cur => {
                 best_key = Some(key);
                 best.clear();
-                best.push(sid);
+                best.push(idx);
             }
             Some(cur) if key == cur => {
-                best.push(sid);
+                best.push(idx);
             }
             Some(_) => {}
         }
@@ -3815,7 +3943,7 @@ impl Drop for PendingSlotOpenGuard {
             return;
         };
         st.pending_tunnel_opens = st.pending_tunnel_opens.saturating_sub(1);
-        if let Some(slot) = st.slots.get_mut(&self.slot_id)
+        if let Some(slot) = st.slot_by_id_mut(&self.slot_id)
             && let Some(n) = slot.opening.take()
         {
             n.notify_waiters();
@@ -3862,8 +3990,8 @@ fn ip_cooling_down_locked(st: &PoolState, target: &str, ip: IpAddr, now: Instant
         .is_some_and(|&until| now < until)
 }
 
-fn close_slot_locked(st: &mut PoolState, sid: &str) {
-    if let Some(slot) = st.slots.get_mut(sid)
+fn close_slot_idx_locked(st: &mut PoolState, idx: usize) {
+    if let Some(slot) = st.slots.get_mut(idx)
         && let Some(tun) = slot.tunnel.take()
     {
         tokio::spawn(async move { tun.close().await });
@@ -3894,20 +4022,26 @@ fn compute_tor_session_key(spec: &Spec, pol: &Policy) -> Option<String> {
     None
 }
 
-fn evict_dynamic_tor_session(slots: &HashMap<String, SlotState>, binding: &SessionBinding) {
-    evict_dynamic_tor_session_from(slots, None, binding);
+fn evict_dynamic_tor_session(
+    slots: &[SlotState],
+    by_id: &HashMap<String, usize>,
+    binding: &SessionBinding,
+) {
+    evict_dynamic_tor_session_from(slots, by_id, None, binding);
 }
 
 fn evict_dynamic_tor_session_from(
-    slots: &HashMap<String, SlotState>,
+    slots: &[SlotState],
+    by_id: &HashMap<String, usize>,
     removed_slots: Option<&HashMap<String, SlotState>>,
     binding: &SessionBinding,
 ) {
     let Some(ref tor_key) = binding.tor_session_key else {
         return;
     };
-    let slot = slots
+    let slot = by_id
         .get(&binding.slot_id)
+        .map(|&idx| &slots[idx])
         .or_else(|| removed_slots.and_then(|m| m.get(&binding.slot_id)));
     let Some(slot) = slot else {
         return;
@@ -4825,7 +4959,7 @@ mod tests {
         // slots(), unique_public_ips(), and save_inventory() must hide/skip it.
         {
             let mut st = pool.inner.state.lock().unwrap();
-            let tor_slot = st.slots.get_mut("tor").unwrap();
+            let tor_slot = st.slot_by_id_mut("tor").unwrap();
             assert!(tor_slot.public_ip.is_none());
             assert!(tor_slot.ip_checked_at.is_none());
             tor_slot.public_ip = Some("198.51.100.77".parse().unwrap());
@@ -4876,8 +5010,9 @@ mod tests {
         assert_eq!(pool2.unique_public_ips(), vec!["203.0.113.11".to_string()]);
         {
             let st = pool2.inner.state.lock().unwrap();
-            assert!(st.slots["tor"].public_ip.is_none());
-            assert!(st.slots["tor"].ip_checked_at.is_none());
+            let tor = st.slot_by_id("tor").unwrap();
+            assert!(tor.public_ip.is_none());
+            assert!(tor.ip_checked_at.is_none());
         }
     }
 
@@ -5009,7 +5144,7 @@ mod tests {
         // Disabled slots are skipped until disabled_until passes.
         {
             let mut st = pool.inner.state.lock().unwrap();
-            st.slots.get_mut("us-nyc-001").unwrap().disabled_until =
+            st.slot_by_id_mut("us-nyc-001").unwrap().disabled_until =
                 Some(mono_now + Duration::from_secs(60));
         }
         let due_after_disable = pool.stale_ip_slots_at(due_age, wall_now, mono_now);
@@ -6063,7 +6198,8 @@ mod tests {
         let st = pool.inner.state.lock().unwrap();
         assert_eq!(st.active_leases, 0, "active_leases must roll back on drop");
         assert_eq!(
-            st.slots["jp-tyo-001"].leases, 0,
+            st.slot_by_id("jp-tyo-001").unwrap().leases,
+            0,
             "slot.leases must roll back on drop"
         );
         assert!(
@@ -6078,5 +6214,99 @@ mod tests {
             st.pending_tunnel_opens, 0,
             "pending_tunnel_opens must roll back on drop"
         );
+    }
+
+    #[tokio::test]
+    async fn dense_slot_index_stays_consistent_across_reconcile_and_sessions() {
+        let assert_dense_invariants = |pool: &Pool| {
+            let st = pool.inner.state.lock().unwrap();
+            assert_eq!(st.slots.len(), st.order.len());
+            assert_eq!(st.slots.len(), st.by_id.len());
+            for (idx, slot) in st.slots.iter().enumerate() {
+                assert_eq!(st.order[idx], idx);
+                assert_eq!(st.by_id.get(&slot.spec.id), Some(&idx));
+                if idx > 0 {
+                    assert!(
+                        st.slots[idx - 1].spec.id < slot.spec.id,
+                        "dense slots must remain strictly sorted by spec.id"
+                    );
+                }
+            }
+        };
+
+        // Pass unsorted specs to verify initial sort + dense indexing.
+        let initial_specs = specs_from_exits(vec![
+            ExitSpec {
+                id: "us-nyc-001".into(),
+                country: "us".into(),
+                city: "nyc".into(),
+                provider: "mullvad".into(),
+                socks_addr: "10.124.0.3:1080".into(),
+            },
+            ExitSpec {
+                id: "de-fra-001".into(),
+                country: "de".into(),
+                city: "fra".into(),
+                provider: "mullvad".into(),
+                socks_addr: "10.124.0.1:1080".into(),
+            },
+            ExitSpec {
+                id: "jp-tyo-001".into(),
+                country: "jp".into(),
+                city: "tyo".into(),
+                provider: "mullvad".into(),
+                socks_addr: "10.124.0.2:1080".into(),
+            },
+        ]);
+        let pool = Pool::new_with_specs(
+            initial_specs,
+            vec![dummy_entry("de-entry", "de")],
+            test_opts(),
+        )
+        .unwrap();
+        assert_dense_invariants(&pool);
+
+        // Bind a sticky session on `jp-tyo-001`, then reconcile removing `jp-tyo-001`
+        // and adding `au-syd-001` (shifting indices for every remaining slot).
+        let pol_jp = Policy::parse("slot=jp-tyo-001;sess=s-jp").unwrap();
+        let lease_jp = pool.acquire(&pol_jp, "example.com").await.unwrap();
+        assert_eq!(lease_jp.slot.id, "jp-tyo-001");
+        let pol_us = Policy::parse("slot=us-nyc-001;sess=s-us").unwrap();
+        let lease_us = pool.acquire(&pol_us, "example.com").await.unwrap();
+        assert_eq!(lease_us.slot.id, "us-nyc-001");
+
+        let reconciled = pool
+            .reconcile_relay_slots(specs_from_exits(vec![
+                ExitSpec {
+                    id: "us-nyc-001".into(),
+                    country: "us".into(),
+                    city: "nyc".into(),
+                    provider: "mullvad".into(),
+                    socks_addr: "10.124.0.33:1080".into(),
+                },
+                ExitSpec {
+                    id: "au-syd-001".into(),
+                    country: "au".into(),
+                    city: "syd".into(),
+                    provider: "mullvad".into(),
+                    socks_addr: "10.124.0.4:1080".into(),
+                },
+            ]))
+            .unwrap();
+        assert_eq!(reconciled.added, 1);
+        assert_eq!(reconciled.retained, 1);
+        assert_eq!(reconciled.removed, 2);
+        assert_dense_invariants(&pool);
+
+        // Session bound to removed slot is dropped; retained slot session still resolves cleanly.
+        assert!(pool.session("s-jp").is_none());
+        assert_eq!(pool.session("s-us").unwrap().slot, "us-nyc-001");
+
+        // Releasing both leases (one retired, one shifted to a new Vec index) must not panic
+        // or underflow active_leases.
+        lease_jp.release();
+        lease_us.release();
+        assert_eq!(pool.stats().active_leases, 0);
+        assert_eq!(pool.stats().slots, 2);
     }
 }
