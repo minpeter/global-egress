@@ -148,20 +148,24 @@ impl fmt::Debug for Spec {
 }
 
 impl Spec {
-    /// Non-secret target string displayed in `/v1/slots` and `probe` output.
-    pub fn target(&self) -> String {
+    /// Non-secret target string displayed in `/v1/slots` and `probe` output,
+    /// avoiding allocation for non-session targets.
+    pub(crate) fn target_cow(&self) -> std::borrow::Cow<'_, str> {
         match self.kind {
-            Kind::WireGuard => self
-                .wg
-                .as_ref()
-                .map(|w| w.endpoint.clone())
-                .unwrap_or_default(),
-            Kind::RelaySocks | Kind::DirectSocks => self.socks_addr.clone(),
+            Kind::WireGuard => std::borrow::Cow::Borrowed(
+                self.wg.as_ref().map(|w| w.endpoint.as_str()).unwrap_or(""),
+            ),
+            Kind::RelaySocks | Kind::DirectSocks => std::borrow::Cow::Borrowed(&self.socks_addr),
             Kind::Tor => match &self.tor_session {
-                Some(s) => format!("arti://session/{s}"),
-                None => "arti://rotating".to_string(),
+                Some(s) => std::borrow::Cow::Owned(format!("arti://session/{s}")),
+                None => std::borrow::Cow::Borrowed("arti://rotating"),
             },
         }
+    }
+
+    /// Non-secret target string displayed in `/v1/slots` and `probe` output.
+    pub fn target(&self) -> String {
+        self.target_cow().into_owned()
     }
 }
 
