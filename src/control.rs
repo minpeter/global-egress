@@ -6,7 +6,8 @@
 
 use crate::netguard;
 use crate::policy::parse_go_duration;
-use crate::pool::inventory::SlotFilter;
+use crate::pool::entry::EntryInfo;
+use crate::pool::inventory::{CountryAcquisition, ProviderInfo, SlotFilter};
 use crate::pool::metrics::render_prometheus;
 use crate::pool::{Pool, PoolError, PreferInput, ReportInput};
 use bytes::Bytes;
@@ -18,8 +19,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, header};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use ipnet::IpNet;
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
 use socket2::{SockRef, TcpKeepalive};
 use std::collections::HashMap;
 use std::io;
@@ -173,6 +173,55 @@ async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
     }
 }
 
+#[derive(Serialize)]
+struct ErrorResponse<'a> {
+    error: &'a str,
+}
+
+#[derive(Serialize)]
+struct HealthzResponse {
+    status: &'static str,
+}
+
+#[derive(Serialize)]
+struct InfoResponse<'a> {
+    slots: usize,
+    started_at: DateTime<Utc>,
+    uptime: String,
+    version: &'a str,
+}
+
+#[derive(Serialize)]
+struct ProvidersResponse<'a> {
+    count: usize,
+    providers: &'a [ProviderInfo],
+}
+
+#[derive(Serialize)]
+struct CountryAcquisitionsResponse<'a> {
+    count: usize,
+    countries: &'a [CountryAcquisition],
+}
+
+#[derive(Serialize)]
+struct EntriesResponse<'a> {
+    count: usize,
+    entries: &'a [EntryInfo],
+}
+
+#[derive(Serialize)]
+struct IpsResponse<'a> {
+    count: usize,
+    ips: &'a [IpAddr],
+}
+
+#[derive(Serialize)]
+struct RotateResponse<'a> {
+    note: &'static str,
+    rotated: bool,
+    session: &'a str,
+}
+
 async fn handle_request(
     req: Request<Incoming>,
     peer: SocketAddr,
@@ -194,9 +243,8 @@ async fn handle_request(
             .status(StatusCode::UNAUTHORIZED)
             .header(header::WWW_AUTHENTICATE, "Bearer realm=\"global-egress\"")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(
-                serde_json::to_vec(&json!({"error": "missing or invalid bearer token"}))
-                    .unwrap_or_default(),
+            .body(Full::new(Bytes::from_static(
+                br#"{"error":"missing or invalid bearer token"}"#,
             )))
             .unwrap();
     }
@@ -204,17 +252,20 @@ async fn handle_request(
     let query = parse_query(req.uri().query().unwrap_or(""));
 
     match (method, path.as_str()) {
-        (Method::GET, "/healthz") => json_ok(json!({"status": "ok"})),
+        (Method::GET, "/healthz") => json_ok_with_capacity(&HealthzResponse { status: "ok" }, 32),
         (Method::GET, "/v1/info") => {
             let uptime_secs = (Utc::now() - opts.started_at).num_seconds().max(0);
-            json_ok(json!({
-                "version": opts.version,
-                "started_at": opts.started_at,
-                "uptime": format!("{uptime_secs}s"),
-                "slots": opts.pool.len(),
-            }))
+            json_ok_with_capacity(
+                &InfoResponse {
+                    slots: opts.pool.len(),
+                    started_at: opts.started_at,
+                    uptime: format!("{uptime_secs}s"),
+                    version: &opts.version,
+                },
+                192,
+            )
         }
-        (Method::GET, "/v1/stats") => json_ok(opts.pool.stats()),
+        (Method::GET, "/v1/stats") => json_ok_with_capacity(&opts.pool.stats(), 768),
         (Method::GET, "/v1/metrics") => {
             let body = render_prometheus(&opts.pool.metrics_snapshot());
             Response::builder()
@@ -228,32 +279,44 @@ async fn handle_request(
         }
         (Method::GET, "/v1/providers") => {
             let providers = opts.pool.providers();
-            json_ok(json!({
-                "count": providers.len(),
-                "providers": providers,
-            }))
+            json_ok_with_capacity(
+                &ProvidersResponse {
+                    count: providers.len(),
+                    providers: &providers,
+                },
+                64 + providers.len().saturating_mul(320),
+            )
         }
         (Method::GET, "/v1/country-acquisitions") => {
             let countries = opts.pool.country_acquisitions();
-            json_ok(json!({
-                "count": countries.len(),
-                "countries": countries,
-            }))
+            json_ok_with_capacity(
+                &CountryAcquisitionsResponse {
+                    count: countries.len(),
+                    countries: &countries,
+                },
+                64 + countries.len().saturating_mul(64),
+            )
         }
         (Method::GET, "/v1/slots") => handle_slots(&opts.pool, &query),
         (Method::GET, "/v1/entries") => {
             let entries = opts.pool.entries();
-            json_ok(json!({
-                "count": entries.len(),
-                "entries": entries,
-            }))
+            json_ok_with_capacity(
+                &EntriesResponse {
+                    count: entries.len(),
+                    entries: &entries,
+                },
+                64 + entries.len().saturating_mul(512),
+            )
         }
         (Method::GET, "/v1/ips") => {
-            let ips = opts.pool.unique_public_ips();
-            json_ok(json!({
-                "count": ips.len(),
-                "ips": ips,
-            }))
+            let ips = opts.pool.unique_public_ip_addrs();
+            json_ok_with_capacity(
+                &IpsResponse {
+                    count: ips.len(),
+                    ips: &ips,
+                },
+                64 + ips.len().saturating_mul(24),
+            )
         }
         (Method::GET, "/v1/whoami") => {
             let Some(name) = query.get("sess").filter(|s| !s.is_empty()) else {
@@ -301,26 +364,19 @@ fn handle_slots(pool: &Pool, query: &HashMap<String, String>) -> Response<Full<B
         open_only: matches!(query.get("open").map(String::as_str), Some("1" | "true")),
         with_ip: matches!(query.get("with_ip").map(String::as_str), Some("1" | "true")),
     };
-    let mut slots = pool.slots(&filter);
-    if let Some(limit_str) = query.get("limit").filter(|s| !s.is_empty()) {
-        match limit_str.parse::<usize>() {
-            Ok(limit) => {
-                if limit < slots.len() {
-                    slots.truncate(limit);
-                }
-            }
+    let limit = match query.get("limit").filter(|s| !s.is_empty()) {
+        Some(limit_str) => match limit_str.parse::<usize>() {
+            Ok(v) => Some(v),
             Err(_) => {
                 return json_error(
                     StatusCode::BAD_REQUEST,
                     "limit must be a non-negative integer",
                 );
             }
-        }
-    }
-    json_ok(json!({
-        "count": slots.len(),
-        "slots": slots,
-    }))
+        },
+        None => None,
+    };
+    json_bytes_ok(pool.slots_json_pretty(&filter, limit))
 }
 
 fn render_session(pool: &Pool, name: &str) -> Response<Full<Bytes>> {
@@ -336,11 +392,14 @@ fn render_session(pool: &Pool, name: &str) -> Response<Full<Bytes>> {
 fn handle_rotate(pool: &Pool, name: &str) -> Response<Full<Bytes>> {
     let rotated = pool.rotate(name);
     tracing::info!(session = %name, was_bound = rotated, "session rotated via API");
-    json_ok(json!({
-        "session": name,
-        "rotated": rotated,
-        "note": "the next request for this session selects a new slot",
-    }))
+    json_ok_with_capacity(
+        &RotateResponse {
+            note: "the next request for this session selects a new slot",
+            rotated,
+            session: name,
+        },
+        160,
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -595,9 +654,21 @@ fn parse_query(qs: &str) -> HashMap<String, String> {
         .collect()
 }
 
-fn json_ok<T: serde::Serialize>(val: T) -> Response<Full<Bytes>> {
-    let mut body = serde_json::to_vec_pretty(&val).unwrap_or_else(|_| b"{}".to_vec());
+fn json_ok<T: Serialize>(val: T) -> Response<Full<Bytes>> {
+    json_ok_with_capacity(&val, 256)
+}
+
+fn json_ok_with_capacity<T: Serialize>(val: &T, capacity_hint: usize) -> Response<Full<Bytes>> {
+    let mut body = Vec::with_capacity(capacity_hint.max(32));
+    if serde_json::to_writer_pretty(&mut body, val).is_err() {
+        body.clear();
+        body.extend_from_slice(b"{}");
+    }
     body.push(b'\n');
+    json_bytes_ok(body)
+}
+
+fn json_bytes_ok(body: Vec<u8>) -> Response<Full<Bytes>> {
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json")
@@ -606,7 +677,8 @@ fn json_ok<T: serde::Serialize>(val: T) -> Response<Full<Bytes>> {
 }
 
 fn json_error(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
-    let mut body = serde_json::to_vec_pretty(&json!({"error": msg})).unwrap_or_default();
+    let mut body = Vec::with_capacity(msg.len() + 32);
+    let _ = serde_json::to_writer_pretty(&mut body, &ErrorResponse { error: msg });
     body.push(b'\n');
     Response::builder()
         .status(status)
@@ -843,6 +915,210 @@ mod tests {
             .expect("shutdown did not close idle keep-alive connection")
             .unwrap();
         assert_eq!(n, 0);
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn typed_json_endpoints_match_expected_schema_and_slot_info_parity() {
+        use crate::catalog::Slot;
+        use crate::pool::spec::{ExitSpec, specs_from_exits};
+        use std::net::Ipv4Addr;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let specs = specs_from_exits(vec![
+            ExitSpec {
+                id: "de-fra-001".into(),
+                country: "de".into(),
+                city: "de-fra".into(),
+                provider: "mullvad".into(),
+                socks_addr: "10.124.0.1:1080".into(),
+            },
+            ExitSpec {
+                id: "jp-tyo-001".into(),
+                country: "jp".into(),
+                city: "jp-tyo".into(),
+                provider: "mullvad".into(),
+                socks_addr: "10.124.0.2:1080".into(),
+            },
+            ExitSpec {
+                id: "us-nyc-001".into(),
+                country: "us".into(),
+                city: "us-nyc".into(),
+                provider: "mullvad".into(),
+                socks_addr: "10.124.0.3:1080".into(),
+            },
+        ]);
+        let entry = Slot {
+            id: "de-entry-01".into(),
+            country: "de".into(),
+            city: "de-fra".into(),
+            private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+            addresses: vec![IpAddr::V4(Ipv4Addr::new(10, 64, 0, 2))],
+            dns: vec![IpAddr::V4(Ipv4Addr::new(10, 64, 0, 1))],
+            mtu: 1420,
+            peer_public_key: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=".into(),
+            peer_preshared_key: None,
+            endpoint: "198.51.100.1:51820".into(),
+            allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+            device: String::new(),
+            source: "test.conf".into(),
+        };
+        let pool = Pool::new_with_specs(specs, vec![entry], PoolOptions::default()).unwrap();
+        pool.set_known_ip("de-fra-001", "198.51.100.11".parse().unwrap(), Utc::now());
+        pool.set_known_ip("jp-tyo-001", "203.0.113.22".parse().unwrap(), Utc::now());
+        let _ = pool.report(ReportInput {
+            slot: "de-fra-001".into(),
+            public_ip: Some("198.51.100.11".parse().unwrap()),
+            target: "scope-a".into(),
+            status: "blocked".into(),
+            ..Default::default()
+        });
+
+        let opts = ControlOptions {
+            pool: pool.clone(),
+            allowed_clients: Vec::new(),
+            token: String::new(),
+            version: "0.3.0-test".into(),
+            started_at: Utc::now(),
+        };
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(serve_listener(listener, opts, rx));
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // 1. /v1/slots full output must match Pool::slots(&SlotFilter::default()) 100% identically.
+        let slots_resp: serde_json::Value = client
+            .get(format!("{base}/v1/slots"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let expected_slots = serde_json::to_value(pool.slots(&SlotFilter::default())).unwrap();
+        assert_eq!(slots_resp["count"], 3);
+        assert_eq!(slots_resp["slots"], expected_slots);
+
+        // 2. /v1/slots?limit=1 and ?limit=0 and ?with_ip=1&country=jp
+        let lim1: serde_json::Value = client
+            .get(format!("{base}/v1/slots?limit=1"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(lim1["count"], 1);
+        assert_eq!(lim1["slots"][0]["id"], "de-fra-001");
+
+        let lim0: serde_json::Value = client
+            .get(format!("{base}/v1/slots?limit=0"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(lim0["count"], 0);
+        assert_eq!(lim0["slots"], serde_json::json!([]));
+
+        let filtered: serde_json::Value = client
+            .get(format!("{base}/v1/slots?country=jp&with_ip=1"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(filtered["count"], 1);
+        assert_eq!(filtered["slots"][0]["id"], "jp-tyo-001");
+        assert_eq!(filtered["slots"][0]["public_ip"], "203.0.113.22");
+
+        let bad_lim = client
+            .get(format!("{base}/v1/slots?limit=nope"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_lim.status(), 400);
+
+        // 3. /v1/info, /v1/providers, /v1/entries, /v1/ips, /v1/country-acquisitions, rotate
+        let info: serde_json::Value = client
+            .get(format!("{base}/v1/info"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(info["version"], "0.3.0-test");
+        assert_eq!(info["slots"], 3);
+        assert!(info["uptime"].as_str().unwrap().ends_with('s'));
+
+        let providers: serde_json::Value = client
+            .get(format!("{base}/v1/providers"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(providers["count"], 1);
+        assert_eq!(providers["providers"][0]["id"], "mullvad");
+        assert_eq!(providers["providers"][0]["slots"], 3);
+        assert_eq!(providers["providers"][0]["known_ips"], 2);
+
+        let entries: serde_json::Value = client
+            .get(format!("{base}/v1/entries"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(entries["count"], 1);
+        assert_eq!(entries["entries"][0]["id"], "de-entry-01");
+
+        let ips: serde_json::Value = client
+            .get(format!("{base}/v1/ips"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ips["count"], 2);
+        assert_eq!(
+            ips["ips"],
+            serde_json::json!(["198.51.100.11", "203.0.113.22"])
+        );
+
+        let c_acq: serde_json::Value = client
+            .get(format!("{base}/v1/country-acquisitions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(c_acq["count"], 0);
+        assert_eq!(c_acq["countries"], serde_json::json!([]));
+
+        let rot: serde_json::Value = client
+            .post(format!("{base}/v1/sessions/unknown-sess/rotate"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rot["session"], "unknown-sess");
+        assert_eq!(rot["rotated"], false);
+        assert!(rot["note"].as_str().unwrap().contains("new slot"));
+
+        let _ = tx.send(true);
         handle.await.unwrap().unwrap();
     }
 }

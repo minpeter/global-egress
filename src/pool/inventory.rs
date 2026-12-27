@@ -11,6 +11,7 @@ use hyper_util::rt::TokioIo;
 use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io;
 use std::net::IpAddr;
@@ -46,6 +47,41 @@ pub struct SlotInfo {
     pub bytes_received: u64,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub last_error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled_until: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub cooldowns: usize,
+}
+
+/// Borrowed counterpart to [`SlotInfo`] used for 1-pass typed JSON
+/// serialization in `GET /v1/slots`. Kept field-for-field identical to
+/// [`SlotInfo`].
+#[derive(Serialize)]
+pub(crate) struct SlotInfoRef<'a> {
+    pub id: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub provider: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub country: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub city: &'a str,
+    pub kind: &'static str,
+    pub target: Cow<'a, str>,
+    pub rotating: bool,
+    pub open: bool,
+    pub leases: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_ip: Option<IpAddr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ip_checked_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub failures: usize,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub bytes_sent: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub bytes_received: u64,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub last_error: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disabled_until: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "is_zero_usize")]
