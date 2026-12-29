@@ -9,6 +9,7 @@ pub mod keys;
 pub mod netstack;
 
 use crate::catalog::{DEFAULT_MTU, Slot, split_host_port};
+pub use netstack::InTunnelDnsNotFound;
 use netstack::{NetstackHandle, ReactorConfig, WgTcpStream};
 use std::collections::HashMap;
 use std::io;
@@ -244,7 +245,7 @@ impl Tunnel {
             let ip = select_tunnel_ip(&addrs, &self.slot.addresses).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
-                    "in-tunnel DNS returned no usable address",
+                    InTunnelDnsNotFound::new("in-tunnel DNS returned no usable address"),
                 )
             })?;
             (ip, cached_hit)

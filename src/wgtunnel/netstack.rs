@@ -46,6 +46,34 @@ const WG_TIMER_INTERVAL: Duration = Duration::from_millis(250);
 const DEFAULT_KEEPALIVE_SECS: u16 = 25;
 const EPHEMERAL_PORT_START: u16 = 49152;
 const EPHEMERAL_PORT_END: u16 = 65534;
+// smoltcp's dns::Socket::RETRANSMIT_TIMEOUT is 10s per DNS server.
+// A query that transitions to Failed strictly below this threshold after at
+// least one decrypted WireGuard IP packet arrived is guaranteed to be an
+// authoritative NXDOMAIN / empty-answer reply from the in-tunnel DNS server
+// rather than a blackholed-tunnel timeout or local config failure.
+const SMOLTCP_DNS_AUTHORITATIVE_MAX_ELAPSED: Duration = Duration::from_secs(9);
+
+/// Marker error attached to `io::ErrorKind::NotFound` when the in-tunnel DNS
+/// resolver actively responded that the queried hostname has no usable records
+/// (NXDOMAIN or empty answer), proving the WireGuard tunnel is alive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InTunnelDnsNotFound {
+    detail: &'static str,
+}
+
+impl InTunnelDnsNotFound {
+    pub const fn new(detail: &'static str) -> Self {
+        Self { detail }
+    }
+}
+
+impl std::fmt::Display for InTunnelDnsNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.detail)
+    }
+}
+
+impl std::error::Error for InTunnelDnsNotFound {}
 
 /// Configuration required to spawn a userspace WireGuard + smoltcp reactor.
 pub struct ReactorConfig {
@@ -105,6 +133,7 @@ struct VirtualIpDevice {
     mtu: usize,
     rx_queue: VecDeque<Packet>,
     tx_queue: VecDeque<BytesMut>,
+    rx_packets: u64,
 }
 
 impl VirtualIpDevice {
@@ -113,6 +142,7 @@ impl VirtualIpDevice {
             mtu,
             rx_queue: VecDeque::with_capacity(64),
             tx_queue: VecDeque::with_capacity(64),
+            rx_packets: 0,
         }
     }
 }
@@ -192,6 +222,8 @@ struct PendingDns {
     handle: QueryHandle,
     name: String,
     fallback_query: Option<DnsQueryType>,
+    query_started: Instant,
+    rx_packets_at_start: u64,
     reply: oneshot::Sender<io::Result<Vec<IpAddr>>>,
 }
 
@@ -773,12 +805,14 @@ async fn run_reactor(
     install_routes(&mut iface, local_v4, local_v6, &allowed_ips, &slot_id);
 
     let mut sockets = SocketSet::new(Vec::new());
-    let dns_handle: Option<SocketHandle> = if !dns_servers.is_empty() {
-        let servers: Vec<IpAddress> = dns_servers.iter().map(|&ip| to_smol_ip(ip)).collect();
-        let dns_sock = dns::Socket::new(&servers, (0..64).map(|_| None).collect::<Vec<_>>());
-        Some(sockets.add(dns_sock))
-    } else {
-        None
+    let dns_handle: Option<SocketHandle> = {
+        let servers = filter_dns_servers(&dns_servers, local_v4.is_some(), local_v6.is_some());
+        if servers.is_empty() {
+            None
+        } else {
+            let dns_sock = dns::Socket::new(&servers, (0..64).map(|_| None).collect::<Vec<_>>());
+            Some(sockets.add(dns_sock))
+        }
     };
 
     if initiate_handshake && let Some(init_pkt) = tunn.format_handshake_initiation(false) {
@@ -813,7 +847,13 @@ async fn run_reactor(
 
         // 3. Pump in-tunnel DNS queries.
         if let Some(dh) = dns_handle {
-            pump_dns(&mut iface, &mut sockets, dh, &mut dns_queries);
+            pump_dns(
+                &mut iface,
+                &mut sockets,
+                dh,
+                &mut dns_queries,
+                device.rx_packets,
+            );
         }
 
         // 4. Poll again if pumping queued new TCP data/FINs/DNS queries.
@@ -922,6 +962,7 @@ async fn run_reactor(
                     &mut next_ephemeral_port,
                     local_v4,
                     local_v6,
+                    device.rx_packets,
                 );
                 // Drain any immediately queued commands to batch work before polling.
                 while let Ok(more) = cmd_rx.try_recv() {
@@ -936,6 +977,7 @@ async fn run_reactor(
                         &mut next_ephemeral_port,
                         local_v4,
                         local_v6,
+                        device.rx_packets,
                     );
                     if shutdown.load(Ordering::Acquire) {
                         break;
@@ -968,6 +1010,7 @@ async fn run_reactor(
                         &mut next_ephemeral_port,
                         local_v4,
                         local_v6,
+                        device.rx_packets,
                     );
                     if shutdown.load(Ordering::Acquire) {
                         break;
@@ -1007,6 +1050,7 @@ fn handle_cmd(
     next_ephemeral_port: &mut u16,
     local_v4: Option<Ipv4Addr>,
     local_v6: Option<Ipv6Addr>,
+    rx_packets: u64,
 ) {
     match cmd {
         Cmd::DialTcp { remote, reply } => {
@@ -1145,6 +1189,8 @@ fn handle_cmd(
                         handle,
                         name,
                         fallback_query,
+                        query_started: Instant::now(),
+                        rx_packets_at_start: rx_packets,
                         reply,
                     });
                 }
@@ -1377,11 +1423,35 @@ fn pump_streams(
     }
 }
 
+fn filter_dns_servers(dns_servers: &[IpAddr], has_v4: bool, has_v6: bool) -> Vec<IpAddress> {
+    dns_servers
+        .iter()
+        .copied()
+        .filter(|ip| {
+            !ip.is_unspecified()
+                && match ip {
+                    IpAddr::V4(_) => has_v4,
+                    IpAddr::V6(_) => has_v6,
+                }
+        })
+        .map(to_smol_ip)
+        .collect()
+}
+
+fn is_authoritative_dns_not_found(
+    elapsed: Duration,
+    rx_packets_before: u64,
+    rx_packets_now: u64,
+) -> bool {
+    rx_packets_now != rx_packets_before && elapsed < SMOLTCP_DNS_AUTHORITATIVE_MAX_ELAPSED
+}
+
 fn pump_dns(
     iface: &mut Interface,
     sockets: &mut SocketSet<'static>,
     dns_handle: SocketHandle,
     queries: &mut Vec<PendingDns>,
+    rx_packets: u64,
 ) {
     let mut i = 0;
     while i < queries.len() {
@@ -1398,7 +1468,7 @@ fn pump_dns(
                 if out.is_empty() {
                     let _ = q.reply.send(Err(io::Error::new(
                         io::ErrorKind::NotFound,
-                        "in-tunnel DNS returned no addresses",
+                        InTunnelDnsNotFound::new("in-tunnel DNS returned no addresses"),
                     )));
                 } else {
                     let _ = q.reply.send(Ok(out));
@@ -1408,20 +1478,35 @@ fn pump_dns(
                 i += 1;
             }
             Err(GetQueryResultError::Failed) => {
-                if let Some(next_qtype) = queries[i].fallback_query.take() {
+                let elapsed = queries[i].query_started.elapsed();
+                let authoritative = is_authoritative_dns_not_found(
+                    elapsed,
+                    queries[i].rx_packets_at_start,
+                    rx_packets,
+                );
+                if authoritative && let Some(next_qtype) = queries[i].fallback_query.take() {
                     let name = queries[i].name.clone();
                     if let Ok(new_handle) = dns_sock.start_query(iface.context(), &name, next_qtype)
                     {
                         queries[i].handle = new_handle;
+                        queries[i].query_started = Instant::now();
+                        queries[i].rx_packets_at_start = rx_packets;
                         i += 1;
                         continue;
                     }
                 }
                 let q = queries.swap_remove(i);
-                let _ = q.reply.send(Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "in-tunnel DNS lookup failed",
-                )));
+                let err = if authoritative {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        InTunnelDnsNotFound::new("in-tunnel DNS lookup failed"),
+                    )
+                } else if elapsed >= SMOLTCP_DNS_AUTHORITATIVE_MAX_ELAPSED {
+                    io::Error::new(io::ErrorKind::TimedOut, "in-tunnel DNS timed out")
+                } else {
+                    io::Error::new(io::ErrorKind::NotFound, "in-tunnel DNS lookup failed")
+                };
+                let _ = q.reply.send(Err(err));
             }
         }
     }
@@ -1452,6 +1537,7 @@ async fn handle_udp_packet(
                 if handshake_tx.borrow().is_none() && tunn.stats().0.is_some() {
                     let _ = handshake_tx.send(Some(Instant::now()));
                 }
+                device.rx_packets = device.rx_packets.wrapping_add(1);
                 device.rx_queue.push_back(ip_pkt.into_bytes());
             }
             TunnResult::Done => {}
@@ -1756,6 +1842,7 @@ mod tests {
             &mut next_ephemeral_port,
             Some(local_v4),
             None,
+            0,
         );
         assert_eq!(streams.len(), 1);
         assert_eq!(sockets.iter().count(), 1);
@@ -1817,5 +1904,54 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), watcher.closed())
             .await
             .expect("reactor should shut down via AtomicBool+Notify even when cmd_tx is full");
+    }
+
+    #[test]
+    fn authoritative_dns_not_found_distinguishes_reply_from_timeout_and_local_errors() {
+        // Fast failure after decrypted WG packet arrived => authoritative NXDOMAIN/empty answer.
+        assert!(is_authoritative_dns_not_found(
+            Duration::from_millis(120),
+            10,
+            11
+        ));
+        // Wrapping counter increment is still detected.
+        assert!(is_authoritative_dns_not_found(
+            Duration::from_millis(120),
+            u64::MAX,
+            0
+        ));
+        // Zero decrypted packets arrived => local failure, NOT authoritative server reply.
+        assert!(!is_authoritative_dns_not_found(
+            Duration::from_millis(1),
+            10,
+            10
+        ));
+        // Elapsed >= 9s => smoltcp RETRANSMIT_TIMEOUT (10s), NOT authoritative reply.
+        assert!(!is_authoritative_dns_not_found(
+            Duration::from_secs(10),
+            10,
+            25
+        ));
+    }
+
+    #[test]
+    fn filter_dns_servers_drops_unspecified_and_unmatched_families() {
+        let servers = vec![
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            IpAddr::V4(Ipv4Addr::new(10, 64, 0, 1)),
+            IpAddr::V6("fc00:bbbb:bbbb:bb01::1".parse().unwrap()),
+        ];
+        assert_eq!(
+            filter_dns_servers(&servers, true, false),
+            vec![IpAddress::Ipv4(Ipv4Address::new(10, 64, 0, 1))]
+        );
+        assert_eq!(
+            filter_dns_servers(&servers, false, true),
+            vec![to_smol_ip(
+                "fc00:bbbb:bbbb:bb01::1".parse::<IpAddr>().unwrap()
+            )]
+        );
+        assert!(filter_dns_servers(&servers, false, false).is_empty());
     }
 }

@@ -1423,6 +1423,7 @@ mod tests {
             EntryTimeout,
             DestinationRefused,
             ConnectTimeout,
+            RelayDnsNotFound,
         }
 
         struct RecordingDialer {
@@ -1455,6 +1456,10 @@ mod tests {
                     DialOutcome::ConnectTimeout => Some(io::Error::new(
                         io::ErrorKind::TimedOut,
                         SocksDialError::ConnectTimeout,
+                    )),
+                    DialOutcome::RelayDnsNotFound => Some(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        crate::wgtunnel::InTunnelDnsNotFound::new("in-tunnel DNS lookup failed"),
                     )),
                 };
                 Box::pin(async move {
@@ -1735,6 +1740,134 @@ mod tests {
                 vec!["jp-tyo-wg-201".to_string()],
                 "should not retry the same failed entry when no alternate healthy entry exists"
             );
+        }
+
+        #[tokio::test]
+        async fn sticky_session_fails_over_immediately_on_dead_relay_dns_without_penalizing_entry()
+        {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let log_clone = Arc::clone(&log);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_clone = Arc::clone(&calls);
+
+            let opts = PoolOptions {
+                rng_seed: Some(7),
+                entry_explore_rate: 0.0,
+                failure_threshold: 3,
+                failure_cooldown: Duration::from_secs(60),
+                entry_dialer_factory: Some(Arc::new(move |entry| {
+                    let n = calls_clone.fetch_add(1, Ordering::SeqCst);
+                    let outcome = if n == 0 {
+                        DialOutcome::RelayDnsNotFound
+                    } else {
+                        DialOutcome::Ok
+                    };
+                    Ok(Arc::new(RecordingDialer {
+                        label: entry.id.clone(),
+                        log: Arc::clone(&log_clone),
+                        outcome,
+                    }))
+                })),
+                ..PoolOptions::default()
+            };
+
+            let pool = Pool::new_with_specs(
+                jp_relay_specs(),
+                vec![
+                    dummy_entry("jp-tyo-wg-201", "jp"),
+                    dummy_entry("us-lax-wg-001", "us"),
+                    dummy_entry("nl-ams-wg-004", "nl"),
+                ],
+                opts,
+            )
+            .unwrap();
+
+            let deps = test_deps(pool.clone(), 3);
+            let pol = Policy::parse("cc=jp;sess=sticky-nxdomain;ttl=10m").unwrap();
+            let (lease, _conn) = deps
+                .connect_upstream(&pol, "example.com", 443)
+                .await
+                .expect("sticky session should fail over to healthy exit on dead relay NXDOMAIN");
+
+            // Both attempts used the SAME healthy local entry (no spurious entry failover).
+            assert_eq!(
+                *log.lock().unwrap(),
+                vec!["jp-tyo-wg-201".to_string(), "jp-tyo-wg-201".to_string()]
+            );
+            let jp_entry = pool
+                .entries()
+                .into_iter()
+                .find(|e| e.id == "jp-tyo-wg-201")
+                .unwrap();
+            assert_eq!(jp_entry.failures, 0);
+
+            // Exactly one relay slot is disabled (the dead one) and the session
+            // is now bound to the healthy alternate slot.
+            let slots = pool.slots(&SlotFilter::default());
+            let disabled: Vec<_> = slots
+                .iter()
+                .filter(|s| s.disabled_until.is_some())
+                .collect();
+            assert_eq!(disabled.len(), 1);
+            assert_ne!(disabled[0].id, lease.slot.id);
+            let sess = pool.session("sticky-nxdomain").unwrap();
+            assert_eq!(sess.slot, lease.slot.id);
+            lease.release();
+        }
+
+        #[tokio::test]
+        async fn pinned_relay_socks_slot_fails_fast_on_dead_relay_dns_without_burning_entries() {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let log_clone = Arc::clone(&log);
+
+            let opts = PoolOptions {
+                rng_seed: Some(8),
+                entry_explore_rate: 0.0,
+                failure_threshold: 3,
+                failure_cooldown: Duration::from_secs(60),
+                entry_dialer_factory: Some(Arc::new(move |entry| {
+                    Ok(Arc::new(RecordingDialer {
+                        label: entry.id.clone(),
+                        log: Arc::clone(&log_clone),
+                        outcome: DialOutcome::RelayDnsNotFound,
+                    }))
+                })),
+                ..PoolOptions::default()
+            };
+
+            let pool = Pool::new_with_specs(
+                jp_relay_specs(),
+                vec![
+                    dummy_entry("jp-tyo-wg-201", "jp"),
+                    dummy_entry("us-lax-wg-001", "us"),
+                    dummy_entry("nl-ams-wg-004", "nl"),
+                ],
+                opts,
+            )
+            .unwrap();
+
+            let deps = test_deps(pool.clone(), 3);
+            let pol = Policy::parse("slot=jp-tyo-wg-socks5-201").unwrap();
+            let err = deps
+                .connect_upstream(&pol, "example.com", 443)
+                .await
+                .err()
+                .expect("pinned dead relay should fail immediately");
+            assert!(matches!(err, UpstreamError::Dial(_)));
+            assert_eq!(
+                *log.lock().unwrap(),
+                vec!["jp-tyo-wg-201".to_string()],
+                "must fail fast in 1 attempt instead of burning 3 healthy entries"
+            );
+            assert!(pool.entries().iter().all(|e| e.failures == 0));
+            let pinned = pool
+                .slots(&SlotFilter::default())
+                .into_iter()
+                .find(|s| s.id == "jp-tyo-wg-socks5-201")
+                .unwrap();
+            assert!(pinned.disabled_until.is_some());
         }
 
         #[tokio::test]

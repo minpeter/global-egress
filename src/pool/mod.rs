@@ -1997,6 +1997,14 @@ impl Pool {
     }
 
     fn note_slot_failure(&self, sid: &str, err: &str) {
+        self.note_slot_failure_inner(sid, err, false);
+    }
+
+    fn trip_slot_immediately(&self, sid: &str, err: &str) {
+        self.note_slot_failure_inner(sid, err, true);
+    }
+
+    fn note_slot_failure_inner(&self, sid: &str, err: &str, force_trip: bool) {
         let now = Instant::now();
         let mut st = self.inner.state.lock().unwrap();
         st.failures += 1;
@@ -2004,7 +2012,11 @@ impl Pool {
         let base_cd = self.inner.opts.failure_cooldown;
         let mut tripped = false;
         if let Some(slot) = st.slot_by_id_mut(sid) {
-            slot.failures += 1;
+            slot.failures = if force_trip {
+                (slot.failures + 1).max(threshold)
+            } else {
+                slot.failures + 1
+            };
             slot.last_error = err.to_string();
             if slot.failures >= threshold {
                 tripped = true;
@@ -2052,7 +2064,12 @@ impl Pool {
 
     /// Attributes an upstream dial failure on a leased slot to either the shared
     /// entry tunnel (when entry-side fault) or the exit slot (when
-    /// [`SocksDialError::proved_proxy_alive`] proves the entry worked).
+    /// [`proved_entry_alive`] proves the entry worked).
+    ///
+    /// An authoritative in-tunnel DNS `NXDOMAIN`/empty-answer on a `relay-socks`
+    /// hostname proves the entry tunnel's DNS resolver is alive while the exit
+    /// relay hostname itself no longer exists, so the exit slot is immediately
+    /// tripped and any bound sticky sessions are evicted for clean failover.
     pub fn note_dial_failure(&self, lease: &Lease, err: &io::Error) {
         let entry_proved_alive = proved_entry_alive(err);
 
@@ -2069,6 +2086,10 @@ impl Pool {
                     self.inner.opts.failure_cooldown,
                 );
             }
+            return;
+        }
+        if lease.slot.kind == Kind::RelaySocks && is_relay_exit_not_found(err) {
+            self.trip_slot_immediately(&lease.slot.id, "relay hostname not found");
             return;
         }
         self.note_slot_failure(&lease.slot.id, "dial failure");
@@ -2967,15 +2988,20 @@ impl Pool {
                     error: String::new(),
                 }
             }
-            Err(e) => ProbeResult {
-                slot: spec.id.clone(),
-                country: spec.country.clone(),
-                city: spec.city.clone(),
-                endpoint: spec.target(),
-                public_ip: String::new(),
-                latency_ms: started.elapsed().as_millis() as u64,
-                error: e.to_string(),
-            },
+            Err(e) => {
+                if spec.kind == Kind::RelaySocks && is_relay_exit_not_found(&e) {
+                    self.trip_slot_immediately(&spec.id, "relay hostname not found");
+                }
+                ProbeResult {
+                    slot: spec.id.clone(),
+                    country: spec.country.clone(),
+                    city: spec.city.clone(),
+                    endpoint: spec.target(),
+                    public_ip: String::new(),
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    error: e.to_string(),
+                }
+            }
         }
     }
 
@@ -3767,10 +3793,17 @@ impl Pool {
     }
 }
 
+pub(crate) fn is_relay_exit_not_found(err: &io::Error) -> bool {
+    err.get_ref()
+        .and_then(|inner| inner.downcast_ref::<crate::wgtunnel::InTunnelDnsNotFound>())
+        .is_some()
+}
+
 pub(crate) fn proved_entry_alive(err: &io::Error) -> bool {
     err.get_ref()
         .and_then(|inner| inner.downcast_ref::<SocksDialError>())
         .is_some_and(SocksDialError::proved_proxy_alive)
+        || is_relay_exit_not_found(err)
 }
 
 fn socks_dial_error_to_io(err: SocksDialError) -> io::Error {
@@ -4578,6 +4611,103 @@ mod tests {
         assert!(proved_entry_alive(&unreachable_err));
 
         lease.release();
+    }
+
+    #[tokio::test]
+    async fn relay_dns_not_found_trips_exit_slot_immediately_without_blaming_entry() {
+        let mut opts = test_opts();
+        opts.failure_threshold = 3;
+        opts.failure_cooldown = Duration::from_secs(30);
+        let pool =
+            Pool::new_with_specs(relay_specs(), vec![dummy_entry("de-entry", "de")], opts).unwrap();
+
+        let pol = Policy::parse("cc=de;sess=sticky-dead-relay;ttl=10m").unwrap();
+        let lease = pool.acquire(&pol, "").await.unwrap();
+        let dead_slot_id = lease.slot.id.clone();
+
+        // Plain NotFound without InTunnelDnsNotFound marker (e.g. missing DNS
+        // config) still attributes to the entry tunnel.
+        let plain_not_found = io::Error::new(io::ErrorKind::NotFound, "no dns configured");
+        assert!(!proved_entry_alive(&plain_not_found));
+
+        // Authoritative in-tunnel DNS NXDOMAIN proves the entry tunnel answered
+        // while the exit relay hostname does not exist: must NOT penalize entry,
+        // MUST immediately trip/disable the exit slot and evict its sticky session.
+        let relay_nxdomain = io::Error::new(
+            io::ErrorKind::NotFound,
+            crate::wgtunnel::InTunnelDnsNotFound::new("in-tunnel DNS lookup failed"),
+        );
+        assert!(proved_entry_alive(&relay_nxdomain));
+        assert!(is_relay_exit_not_found(&relay_nxdomain));
+
+        pool.note_dial_failure(&lease, &relay_nxdomain);
+        lease.release();
+
+        assert_eq!(
+            pool.entries()[0].failures,
+            0,
+            "authoritative relay NXDOMAIN must not penalize the healthy entry tunnel"
+        );
+        let dead_slot = pool
+            .slots(&SlotFilter::default())
+            .into_iter()
+            .find(|s| s.id == dead_slot_id)
+            .unwrap();
+        assert_eq!(dead_slot.failures, 3);
+        assert!(
+            dead_slot.disabled_until.is_some(),
+            "decommissioned relay slot must be immediately disabled"
+        );
+        assert_eq!(dead_slot.last_error, "relay hostname not found");
+        assert!(
+            pool.session("sticky-dead-relay").is_none(),
+            "sticky session bound to tripped dead relay must be evicted"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_trips_relay_slot_on_in_tunnel_dns_not_found() {
+        struct NxDomainDialer;
+        impl Dialer for NxDomainDialer {
+            fn dial<'a>(
+                &'a self,
+                _host: &'a str,
+                _port: u16,
+                _timeout: Duration,
+            ) -> DialFuture<'a> {
+                Box::pin(async {
+                    Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        crate::wgtunnel::InTunnelDnsNotFound::new("in-tunnel DNS lookup failed"),
+                    ))
+                })
+            }
+        }
+
+        let mut opts = test_opts();
+        opts.dialer_factory = None;
+        opts.failure_threshold = 3;
+        opts.failure_cooldown = Duration::from_secs(60);
+        opts.ip_check_url = "https://example.invalid/ip".into();
+        opts.entry_dialer_factory = Some(Arc::new(|_| Ok(Arc::new(NxDomainDialer))));
+        let pool =
+            Pool::new_with_specs(relay_specs(), vec![dummy_entry("de-entry", "de")], opts).unwrap();
+
+        let target_id = pool.slots(&SlotFilter::default())[0].id.clone();
+        let res = pool.probe(&target_id).await;
+        assert!(!res.error.is_empty());
+        assert_eq!(pool.entries()[0].failures, 0);
+
+        let slot = pool
+            .slots(&SlotFilter::default())
+            .into_iter()
+            .find(|s| s.id == target_id)
+            .unwrap();
+        assert!(slot.disabled_until.is_some());
+        assert!(
+            !pool.stale_ip_slots(Duration::ZERO).contains(&target_id),
+            "tripped dead slot must be skipped by background IP refresh while disabled"
+        );
     }
 
     #[test]
